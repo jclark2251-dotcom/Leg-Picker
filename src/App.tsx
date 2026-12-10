@@ -608,9 +608,9 @@ export default function App() {
       }
       if (!silent) setSyncMsg('Syncing…');
       try {
-        const result = await syncWithSheet(silent);
+        const result = await syncWithSheet(silent, allBetsRef.current, Boolean(authUser));
         if (result) {
-          setAllBets(result.merged);
+          persistBetsState(result.merged);
           if (!silent) setSyncMsg(`Synced at ${result.syncedAt}`);
         }
       } catch (e) {
@@ -622,7 +622,7 @@ export default function App() {
         }
       }
     },
-    [addLog, showToast]
+    [addLog, authUser, persistBetsState, showToast]
   );
 
   const handlePickGame = useCallback(
@@ -921,8 +921,7 @@ export default function App() {
     if (!m) return;
     const bet = makeSavedBet(m, index, stake, actualOdds);
     const updated = [bet, ...allBets];
-    saveAllBetsRaw(updated);
-    setAllBets(updated);
+    persistBetsState(updated, [bet]);
     if (m.manual) {
       setCands((prev) => prev.map((c) => ({ ...c, pick: false })));
     }
@@ -945,9 +944,9 @@ export default function App() {
       })
       .filter((v): v is SavedBet => Boolean(v));
     if (!created.length) return;
-    const updated = [...created.reverse(), ...allBets];
-    saveAllBetsRaw(updated);
-    setAllBets(updated);
+    const orderedCreated = [...created].reverse();
+    const updated = [...orderedCreated, ...allBets];
+    persistBetsState(updated, created);
     setSlipOpen(false);
     setBetsView('bets');
     setPrevStage(stage);
@@ -957,7 +956,7 @@ export default function App() {
 
   // Settlement & Live Polling
   const handleSettle = useCallback(async () => {
-    const currentAll = getAllBetsRaw();
+    const currentAll = allBetsRef.current;
     const pend = currentAll.filter((x) => !x.del && x.status === 'pending');
     if (!pend.length) {
       setSyncMsg('No pending bets to check.');
@@ -977,6 +976,7 @@ export default function App() {
       ...b,
       legs: b.legs.map((l) => ({ ...l })),
     }));
+    const changedBets: SavedBet[] = [];
 
     for (const x of updatedAll) {
       if (x.del || x.status !== 'pending') continue;
@@ -1003,6 +1003,7 @@ export default function App() {
         const liveLegs = x.legs.filter((l) => l.res !== 'void');
         x.status = liveLegs.some((l) => l.res === false) ? 'lost' : !liveLegs.length ? 'void' : 'won';
         x.upd = Date.now();
+        changedBets.push(x);
         if (x.status === 'won' || x.status === 'lost') {
           const miss = x.legs
             .filter((l) => l.res === false)
@@ -1025,8 +1026,7 @@ export default function App() {
       }
     }
 
-    saveAllBetsRaw(updatedAll);
-    setAllBets(updatedAll);
+    persistBetsState(updatedAll, changedBets);
     setSettling(false);
 
     const parts: string[] = [];
@@ -1040,13 +1040,13 @@ export default function App() {
     }
     setSyncMsg(parts.join(' ') || 'Nothing changed.');
     void syncNow(true);
-  }, [addLog, showBanner, showToast, syncNow]);
+  }, [addLog, persistBetsState, showBanner, showToast, syncNow]);
 
   const refreshLive = useCallback(async () => {
     if (document.hidden) return;
     const now = Date.now();
-    const pendBets = getActiveBets().filter((x) => {
-      if (x.status !== 'pending' || !x.eid) return false;
+    const pendBets = allBetsRef.current.filter((x) => {
+      if (x.del || x.status !== 'pending' || !x.eid) return false;
       if (stage === 4) return true;
       const t = x.start ? new Date(x.start).getTime() : 0;
       return t && t <= now + 300000 && t >= now - 8 * 36e5;
@@ -1124,15 +1124,16 @@ export default function App() {
   }, [refreshLive]);
 
   const updateBet = (id: number, fn: (bet: SavedBet) => void) => {
+    let changedBet: SavedBet | undefined;
     const next = allBets.map((b) => {
       if (b.id !== id) return b;
       const copy = { ...b };
       fn(copy);
       copy.upd = Date.now();
+      changedBet = copy;
       return copy;
     });
-    saveAllBetsRaw(next);
-    setAllBets(next);
+    persistBetsState(next, changedBet ? [changedBet] : undefined);
     void syncNow(true);
   };
 
@@ -1238,6 +1239,39 @@ export default function App() {
                 <RefreshCw className={`w-4 h-4 ${gamesLoading ? 'animate-spin' : ''}`} />
               </button>
             )}
+            {authReady && (
+              <button
+                type="button"
+                onClick={() => setAuthOpen(true)}
+                aria-label={authUser ? 'Account and sync settings' : 'Sign in'}
+                className="min-h-[40px] px-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
+              >
+                {authUser ? (
+                  <>
+                    {authUser.photoURL ? (
+                      <img
+                        src={authUser.photoURL}
+                        alt={authUser.displayName || 'Account'}
+                        referrerPolicy="no-referrer"
+                        className="w-6 h-6 rounded-full object-cover"
+                      />
+                    ) : (
+                      <span className="w-6 h-6 rounded-full bg-[#ff5a1f]/15 text-[#ff5a1f] font-extrabold flex items-center justify-center">
+                        {(authUser.displayName || authUser.email || 'U').slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                    <span className="hidden sm:inline max-w-[110px] truncate">
+                      {authUser.displayName?.split(' ')[0] || 'Account'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <LogIn className="w-4 h-4 text-[#ff5a1f]" />
+                    <span>Sign in</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -1279,6 +1313,8 @@ export default function App() {
 
         {stage === 0 && (
           <HomeScreen
+            user={authUser}
+            authReady={authReady}
             bets={activeBets}
             todayGames={todayGames}
             todayGamesLoading={todayGamesLoading}
@@ -1288,6 +1324,7 @@ export default function App() {
             hotN={hotN}
             photosOn={photosOnState}
             isDark={isDark}
+            onOpenAuth={() => setAuthOpen(true)}
             onSetHotN={setHotN}
             onScanHot={() => void handleScanHot()}
             onPickGame={(t, n, eid, d) => void handlePickGame(t, n, eid, d)}
@@ -1411,6 +1448,7 @@ export default function App() {
 
         {stage === 5 && (
           <SettingsScreen
+            user={authUser}
             oddsKeySaved={oddsKeySaved}
             learnOn={learnOnState}
             confSizeOn={confSizeState}
@@ -1422,22 +1460,26 @@ export default function App() {
             bankroll={bankrollState}
             stakePct={stakePctState}
             sheetConnected={sheetConnected}
+            onOpenAuth={() => setAuthOpen(true)}
             onOpenHelp={() => navigate(6)}
             onOpenOddsKey={() => setModal({ type: 'oddsKey', initial: getOddsApiKey() })}
             onToggleLearn={() => {
               const next = !learnOnState;
               setLearnOn(next);
               setLearnOnState(next);
+              persistProfilePatch({ learnOn: next });
             }}
             onToggleConfSize={() => {
               const next = !confSizeState;
               setConfSizeOn(next);
               setConfSizeState(next);
+              persistProfilePatch({ confSizeOn: next });
             }}
             onToggleAlerts={() => {
               const next = !alertsOnState;
               setAlertsOn(next);
               setAlertsOnState(next);
+              persistProfilePatch({ alertsOn: next });
             }}
             onOpenNtfy={() => setModal({ type: 'ntfy', initial: getNtfyTopic() })}
             onAskNotify={async () => {
@@ -1470,11 +1512,13 @@ export default function App() {
               const next = !photosOnState;
               setPhotosOn(next);
               setPhotosOnState(next);
+              persistProfilePatch({ photosOn: next });
             }}
             onCycleTheme={() => {
               const next: ThemeMode = themeMode === 'system' ? 'light' : themeMode === 'light' ? 'dark' : 'system';
               setThemeMode(next);
               setThemeModeState(next);
+              persistProfilePatch({ themeMode: next });
             }}
             onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
             onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
@@ -1599,23 +1643,30 @@ export default function App() {
         onSaveOddsKey={(k) => {
           setOddsApiKey(k);
           setOddsKeySaved(Boolean(k.trim()));
+          persistProfilePatch({ oddsApiKey: k.trim() });
         }}
         onSaveSheet={(url, token) => {
           setSheetConfig(url, token);
           setSheetConnected(Boolean(url.trim()));
+          persistProfilePatch({ sheetUrl: url.trim(), sheetToken: token.trim() });
           void syncNow(false);
         }}
         onSaveBankroll={(amount) => {
           setStartingBankroll(amount);
-          setBankrollState(getStartingBankroll());
+          const nextBankroll = getStartingBankroll();
+          setBankrollState(nextBankroll);
+          persistProfilePatch({ startingBankroll: nextBankroll });
         }}
         onSaveStakePct={(pctVal) => {
           setStakePct(pctVal);
-          setStakePctState(getStakePct());
+          const nextPct = getStakePct();
+          setStakePctState(nextPct);
+          persistProfilePatch({ stakePct: nextPct });
         }}
         onSaveNtfy={async (topic) => {
           setNtfyTopic(topic);
           setNtfySaved(Boolean(topic.trim()));
+          persistProfilePatch({ ntfyTopic: topic.trim() });
           if (topic.trim()) {
             try {
               await sendNtfyTest(topic.trim());
@@ -1641,14 +1692,29 @@ export default function App() {
             const parsed = JSON.parse(json) as SavedBet[];
             if (!Array.isArray(parsed)) throw new Error('Invalid');
             const merged = mergeBets(parsed, allBets);
-            saveAllBetsRaw(merged);
-            setAllBets(merged);
+            persistBetsState(merged, parsed);
             void syncNow(true);
             setSyncMsg('Backup restored.');
           } catch {
             showToast('That is not a valid backup');
           }
         }}
+      />
+
+      <AuthModal
+        open={authOpen}
+        user={authUser}
+        authLoading={authLoading}
+        authError={authError}
+        guestBetsCount={guestBetsToImport.length}
+        betsCount={activeBets.length}
+        onClose={() => {
+          setAuthOpen(false);
+          setAuthError('');
+        }}
+        onSignInGoogle={() => void handleSignInGoogle()}
+        onSignOut={() => void handleSignOut()}
+        onImportGuestBets={() => void handleImportGuestBets()}
       />
     </div>
   );
