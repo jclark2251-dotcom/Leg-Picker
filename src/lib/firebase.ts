@@ -1,8 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  setPersistence,
   signInWithPopup,
   signOut,
   User,
@@ -29,9 +32,6 @@ import type { SavedBet, SavedLeg, ThemeMode } from '../types';
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
-
-const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -198,8 +198,27 @@ function sanitizeBetPayload(bet: SavedBet, uid: string): Record<string, unknown>
   return out;
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const cred = await signInWithPopup(auth, googleProvider);
+export interface GoogleSignInOptions {
+  rememberMe?: boolean;
+  loginHint?: string;
+  forceSelectAccount?: boolean;
+}
+
+export async function signInWithGoogle(options: GoogleSignInOptions = {}): Promise<User> {
+  const { rememberMe = true, loginHint, forceSelectAccount = true } = options;
+  await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+  const provider = new GoogleAuthProvider();
+  const params: Record<string, string> = {};
+  if (forceSelectAccount) {
+    params.prompt = 'select_account';
+  }
+  if (loginHint) {
+    params.login_hint = loginHint;
+  }
+  if (Object.keys(params).length > 0) {
+    provider.setCustomParameters(params);
+  }
+  const cred = await signInWithPopup(auth, provider);
   return cred.user;
 }
 

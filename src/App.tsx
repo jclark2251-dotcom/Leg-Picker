@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   CircleDot,
   Home,
+  Loader2,
   LogIn,
   Receipt,
   RefreshCw,
@@ -81,6 +82,7 @@ import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAler
 import {
   batchUpsertUserBetsToCloud,
   ensureUserProfile,
+  GoogleSignInOptions,
   saveUserBetToCloud,
   signInWithGoogle,
   signOutUser,
@@ -90,11 +92,27 @@ import {
   updateUserProfilePatch,
   UserProfileSettings,
 } from './lib/firebase';
+import {
+  checkPlatformBiometricAvailable,
+  disableBiometric,
+  enrollBiometric,
+  getBiometricLabel,
+  getLastAccount,
+  getRememberMePref,
+  getStoredBiometric,
+  LastAccountInfo,
+  saveLastAccount,
+  setRememberMePref,
+  setStoredBiometricAutoLock,
+  StoredBiometricConfig,
+  verifyBiometric,
+} from './lib/biometrics';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SlipSheet } from './components/SlipSheet';
 import { ShareSlipModal } from './components/ShareSlipModal';
 import { AuthModal } from './components/AuthModal';
+import { LoginScreen } from './components/LoginScreen';
 import { ConfigModal, ModalState } from './components/ConfigModal';
 import { ShareableSlip } from './lib/shareSlip';
 import { HomeScreen } from './screens/HomeScreen';
@@ -140,14 +158,24 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
-  // Auth & Cloud Sync State
+  // Auth, Remember Me, Face ID Lock & Cloud Sync State
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authOpen, setAuthOpen] = useState<boolean>(false);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string>('');
+  const [rememberMe, setRememberMe] = useState<boolean>(() => getRememberMePref());
+  const [lastAccount, setLastAccount] = useState<LastAccountInfo | null>(() => getLastAccount());
+  const [biometricAvailable, setBiometricAvailable] = useState<boolean>(false);
+  const biometricLabel = useMemo(() => getBiometricLabel(), []);
+  const [biometricConfig, setBiometricConfig] = useState<StoredBiometricConfig | null>(null);
+  const [appLocked, setAppLocked] = useState<boolean>(false);
+  const [biometricBusy, setBiometricBusy] = useState<boolean>(false);
+  const [biometricError, setBiometricError] = useState<string>('');
   const [cloudError, setCloudError] = useState<Error | null>(null);
   const cloudBetIdsRef = useRef<Set<number>>(new Set());
+  const initialAuthCheckRef = useRef<boolean>(true);
+  const hiddenSinceRef = useRef<number | null>(null);
 
   // Persistent bets & settings state
   const [allBets, setAllBets] = useState<SavedBet[]>(() => getAllBetsRaw());
@@ -198,17 +226,58 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void checkPlatformBiometricAvailable().then((avail) => setBiometricAvailable(avail));
+  }, []);
+
+  useEffect(() => {
     return subscribeAuth((u) => {
+      const isInitial = initialAuthCheckRef.current;
+      initialAuthCheckRef.current = false;
       setAuthUser(u);
+      if (u) {
+        const info: LastAccountInfo = {
+          uid: u.uid,
+          email: u.email || '',
+          displayName: u.displayName || u.email || 'Leg Picker User',
+          photoURL: u.photoURL || undefined,
+        };
+        saveLastAccount(info);
+        setLastAccount(info);
+        const bio = getStoredBiometric(u.uid);
+        setBiometricConfig(bio);
+        if (isInitial && bio?.enabled) {
+          setAppLocked(true);
+        }
+      } else {
+        setBiometricConfig(null);
+        setAppLocked(false);
+      }
       setAuthReady(true);
     });
   }, []);
 
   useEffect(() => {
+    const onVisLock = () => {
+      if (document.hidden) {
+        hiddenSinceRef.current = Date.now();
+      } else {
+        const awayMs = hiddenSinceRef.current ? Date.now() - hiddenSinceRef.current : 0;
+        hiddenSinceRef.current = null;
+        if (awayMs > 60_000 && authUser && biometricConfig?.enabled && biometricConfig.autoLockOnHide) {
+          setBiometricError('');
+          setAppLocked(true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisLock);
+    return () => document.removeEventListener('visibilitychange', onVisLock);
+  }, [authUser, biometricConfig]);
+
+  useEffect(() => {
     if (!authReady) return;
-    if (!authUser) {
+    if (!authUser || appLocked) {
       cloudBetIdsRef.current = new Set();
-      setAllBets(getAllBetsRaw());
+      if (!authUser) setAllBets(getAllBetsRaw());
       return;
     }
 
@@ -281,7 +350,7 @@ export default function App() {
       unsubProfile?.();
       unsubBets?.();
     };
-  }, [authReady, authUser, getLocalProfileDefaults]);
+  }, [authReady, authUser, appLocked, getLocalProfileDefaults]);
 
   const persistProfilePatch = useCallback(
     (patch: Partial<UserProfileSettings>) => {
@@ -341,11 +410,22 @@ export default function App() {
     }
   };
 
-  const handleSignInGoogle = async () => {
+  const handleToggleRememberMe = (next: boolean) => {
+    setRememberMe(next);
+    setRememberMePref(next);
+  };
+
+  const handleSignInGoogle = async (opts?: Omit<GoogleSignInOptions, 'rememberMe'>) => {
     setAuthLoading(true);
     setAuthError('');
+    setBiometricError('');
     try {
-      await signInWithGoogle();
+      await signInWithGoogle({
+        rememberMe,
+        loginHint: opts?.loginHint,
+        forceSelectAccount: opts?.forceSelectAccount ?? true,
+      });
+      setAppLocked(false);
       setAuthOpen(false);
       setSyncMsg('Signed in and synced.');
     } catch (e) {
@@ -361,8 +441,10 @@ export default function App() {
   const handleSignOut = async () => {
     setAuthLoading(true);
     setAuthError('');
+    setBiometricError('');
     try {
       await signOutUser();
+      setAppLocked(false);
       setAuthOpen(false);
       setSyncMsg('Signed out.');
     } catch (e) {
@@ -370,6 +452,72 @@ export default function App() {
     } finally {
       setAuthLoading(false);
     }
+  };
+
+  const handleEnableBiometric = async () => {
+    if (!authUser) return;
+    setBiometricBusy(true);
+    setBiometricError('');
+    try {
+      const cfg = await enrollBiometric({
+        uid: authUser.uid,
+        email: authUser.email,
+        displayName: authUser.displayName,
+        photoURL: authUser.photoURL,
+      });
+      setBiometricConfig(cfg);
+      setSyncMsg(`${biometricLabel} lock enabled.`);
+    } catch (e) {
+      const msg = (e as Error)?.message || 'Could not enable biometric lock.';
+      setBiometricError(msg);
+      showToast(msg);
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleDisableBiometric = () => {
+    if (!authUser) return;
+    disableBiometric(authUser.uid);
+    setBiometricConfig(null);
+    setBiometricError('');
+    setAppLocked(false);
+    setSyncMsg(`${biometricLabel} lock turned off.`);
+  };
+
+  const handleToggleBiometric = () => {
+    if (biometricConfig?.enabled) {
+      handleDisableBiometric();
+    } else {
+      void handleEnableBiometric();
+    }
+  };
+
+  const handleToggleAutoLock = (next: boolean) => {
+    if (!authUser) return;
+    const updated = setStoredBiometricAutoLock(authUser.uid, next);
+    if (updated) setBiometricConfig(updated);
+  };
+
+  const handleUnlockBiometric = async () => {
+    if (!authUser) return;
+    setBiometricBusy(true);
+    setBiometricError('');
+    try {
+      await verifyBiometric(authUser.uid);
+      setAppLocked(false);
+    } catch (e) {
+      setBiometricError((e as Error)?.message || 'Biometric verification failed.');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleLockNow = () => {
+    if (!authUser || !biometricConfig?.enabled) return;
+    setAuthOpen(false);
+    setBiometricError('');
+    setAppLocked(true);
   };
 
   // Toast, Banner, Sync message, Debug log
@@ -466,7 +614,7 @@ export default function App() {
       try {
         const injMap = await fetchInjuries();
         injMap.forEach((st, pid) => {
-          if (/out/i.test(st)) inj.add(pid);
+          if (/out|susp/i.test(st)) inj.add(pid);
         });
       } catch (e) {
         addLog(`Injuries failed: ${(e as Error).message}`);
@@ -481,7 +629,7 @@ export default function App() {
         const rosters = await Promise.all(t.map((x) => fetchTeamRoster(x.id, new Map())));
         rosters.forEach((plist, k) =>
           plist.forEach((a) => {
-            if (!inj.has(a.id)) {
+            if (!inj.has(a.id) && !/out|susp/i.test(a.st)) {
               todo.push({
                 id: a.id,
                 name: a.name,
@@ -654,20 +802,20 @@ export default function App() {
       try {
         let inj = new Map<string, string>();
         try {
-          inj = await fetchInjuries();
+          inj = await fetchInjuries(eid);
         } catch (e) {
           addLog(`Injuries failed: ${(e as Error).message}`);
         }
 
-        const loadedTeams: TeamInfo[] = [];
+        const rosterLists = await Promise.all(rawTeams.map((tm) => fetchTeamRoster(tm.id, inj)));
         const preOut = new Set<string>();
-        for (const tm of rawTeams) {
-          const players = await fetchTeamRoster(tm.id, inj);
+        const loadedTeams: TeamInfo[] = rawTeams.map((tm, idx) => {
+          const players = rosterLists[idx] || [];
           players.forEach((p) => {
-            if (/out/i.test(p.st)) preOut.add(p.id);
+            if (/out|susp/i.test(p.st)) preOut.add(p.id);
           });
-          loadedTeams.push({ ...tm, players });
-        }
+          return { ...tm, players };
+        });
         setTeams(loadedTeams);
         setOutSet(preOut);
       } catch (e) {
@@ -823,7 +971,7 @@ export default function App() {
     setInjLoading(true);
     setNewOuts([]);
     try {
-      const st = await fetchInjuries();
+      const st = await fetchInjuries(curGame.eid);
       const teamIds = new Set(teams.flatMap((t) => t.players.map((p) => p.id)));
       const findName = (id: string) => {
         for (const t of teams) {
@@ -832,7 +980,7 @@ export default function App() {
         }
         return id;
       };
-      const nowOut = [...st].filter(([id, v]) => teamIds.has(id) && /out/i.test(v)).map(([id]) => id);
+      const nowOut = [...st].filter(([id, v]) => teamIds.has(id) && /out|susp/i.test(v)).map(([id]) => id);
       const newlyOut = nowOut.filter((id) => !analysedOutSet.has(id));
       setNewOuts(newlyOut);
       setCands((prev) => prev.map((c) => ({ ...c, inj: st.get(c.pid) || '' })));
@@ -1043,7 +1191,7 @@ export default function App() {
   }, [addLog, persistBetsState, showBanner, showToast, syncNow]);
 
   const refreshLive = useCallback(async () => {
-    if (document.hidden) return;
+    if (document.hidden || !authUser || appLocked) return;
     const now = Date.now();
     const pendBets = allBetsRef.current.filter((x) => {
       if (x.del || x.status !== 'pending' || !x.eid) return false;
@@ -1103,7 +1251,7 @@ export default function App() {
       todo.forEach((id) => triedAutoSettle.current.add(id));
       await handleSettle();
     }
-  }, [addLog, handleSettle, showBanner, stage]);
+  }, [addLog, appLocked, authUser, handleSettle, showBanner, stage]);
 
   useEffect(() => {
     void refreshLive();
@@ -1209,6 +1357,43 @@ export default function App() {
 
   const headerTitle = stage === 4 ? (betsView === 'stats' ? 'Stats' : 'Bets') : STAGE_TITLES[stage];
   const showBack = stage === 2 || stage === 3 || stage === 6;
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-[#eef1f7] flex flex-col items-center justify-center gap-3 px-4">
+        <img
+          src="/assets/aistudio/IMG_7144_daba7416.png"
+          alt="Leg Picker"
+          className="w-14 h-14 rounded-2xl shadow-md shadow-[#ff5a1f]/20 object-cover"
+        />
+        <div className="flex items-center gap-2 text-sm font-bold text-slate-700 dark:text-slate-200">
+          <Loader2 className="w-4 h-4 animate-spin text-[#ff5a1f]" />
+          <span>Loading Leg Picker…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser || appLocked) {
+    const savedBioForLast = Boolean(lastAccount && getStoredBiometric(lastAccount.uid)?.enabled);
+    return (
+      <LoginScreen
+        mode={authUser && appLocked ? 'lock' : 'signin'}
+        user={authUser}
+        lastAccount={lastAccount}
+        rememberMe={rememberMe}
+        biometricLabel={biometricLabel}
+        biometricAvailable={biometricAvailable}
+        hasSavedBiometricForLastAccount={savedBioForLast}
+        loading={authLoading || biometricBusy}
+        error={appLocked ? biometricError || authError : authError}
+        onToggleRememberMe={handleToggleRememberMe}
+        onSignInGoogle={(opts) => void handleSignInGoogle(opts)}
+        onUnlockBiometric={() => void handleUnlockBiometric()}
+        onSwitchAccount={() => void handleSignOut()}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-[#eef1f7]">
@@ -1324,6 +1509,11 @@ export default function App() {
             hotN={hotN}
             photosOn={photosOnState}
             isDark={isDark}
+            biometricAvailable={biometricAvailable}
+            biometricLabel={biometricLabel}
+            biometricEnabled={Boolean(biometricConfig?.enabled)}
+            biometricBusy={biometricBusy}
+            onEnableBiometric={() => void handleEnableBiometric()}
             onOpenAuth={() => setAuthOpen(true)}
             onSetHotN={setHotN}
             onScanHot={() => void handleScanHot()}
@@ -1449,6 +1639,10 @@ export default function App() {
         {stage === 5 && (
           <SettingsScreen
             user={authUser}
+            biometricAvailable={biometricAvailable}
+            biometricLabel={biometricLabel}
+            biometricEnabled={Boolean(biometricConfig?.enabled)}
+            biometricBusy={biometricBusy}
             oddsKeySaved={oddsKeySaved}
             learnOn={learnOnState}
             confSizeOn={confSizeState}
@@ -1461,6 +1655,8 @@ export default function App() {
             stakePct={stakePctState}
             sheetConnected={sheetConnected}
             onOpenAuth={() => setAuthOpen(true)}
+            onToggleBiometric={handleToggleBiometric}
+            onLockNow={handleLockNow}
             onOpenHelp={() => navigate(6)}
             onOpenOddsKey={() => setModal({ type: 'oddsKey', initial: getOddsApiKey() })}
             onToggleLearn={() => {
@@ -1708,13 +1904,23 @@ export default function App() {
         authError={authError}
         guestBetsCount={guestBetsToImport.length}
         betsCount={activeBets.length}
+        biometricAvailable={biometricAvailable}
+        biometricLabel={biometricLabel}
+        biometricConfig={biometricConfig}
+        biometricBusy={biometricBusy}
+        biometricError={biometricError}
         onClose={() => {
           setAuthOpen(false);
           setAuthError('');
+          setBiometricError('');
         }}
         onSignInGoogle={() => void handleSignInGoogle()}
         onSignOut={() => void handleSignOut()}
         onImportGuestBets={() => void handleImportGuestBets()}
+        onEnableBiometric={() => void handleEnableBiometric()}
+        onDisableBiometric={handleDisableBiometric}
+        onToggleAutoLock={handleToggleAutoLock}
+        onLockNow={handleLockNow}
       />
     </div>
   );

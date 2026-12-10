@@ -91,7 +91,7 @@ export const OutPlayersScreen: React.FC<OutPlayersScreenProps> = ({
                   {tm.players.map((p) => {
                     const isOut = outSet.has(p.id);
                     const isMaybe = Boolean(p.st) && !isOut;
-                    const showStatus = p.st && !/out/i.test(p.st);
+                    const showStatus = p.st && !/out|susp/i.test(p.st);
 
                     return (
                       <button
@@ -138,7 +138,7 @@ export const OutPlayersScreen: React.FC<OutPlayersScreenProps> = ({
 
                         {isOut ? (
                           <span className="mt-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
-                            Out
+                            {/susp/i.test(p.st) ? 'Suspended' : 'Out'}
                           </span>
                         ) : showStatus ? (
                           <span className="mt-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400 line-clamp-1">

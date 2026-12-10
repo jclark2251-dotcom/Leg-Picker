@@ -1,7 +1,8 @@
 import React from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Cloud, Loader2, LogIn, LogOut, ShieldCheck, Upload, X } from 'lucide-react';
+import { Cloud, Loader2, Lock, LogIn, LogOut, ScanFace, ShieldCheck, Upload, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
+import type { StoredBiometricConfig } from '../lib/biometrics';
 
 interface AuthModalProps {
   open: boolean;
@@ -10,10 +11,19 @@ interface AuthModalProps {
   authError: string;
   guestBetsCount: number;
   betsCount: number;
+  biometricAvailable: boolean;
+  biometricLabel: string;
+  biometricConfig: StoredBiometricConfig | null;
+  biometricBusy: boolean;
+  biometricError: string;
   onClose: () => void;
   onSignInGoogle: () => void;
   onSignOut: () => void;
   onImportGuestBets: () => void;
+  onEnableBiometric: () => void;
+  onDisableBiometric: () => void;
+  onToggleAutoLock: (next: boolean) => void;
+  onLockNow: () => void;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -23,12 +33,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   authError,
   guestBetsCount,
   betsCount,
+  biometricAvailable,
+  biometricLabel,
+  biometricConfig,
+  biometricBusy,
+  biometricError,
   onClose,
   onSignInGoogle,
   onSignOut,
   onImportGuestBets,
+  onEnableBiometric,
+  onDisableBiometric,
+  onToggleAutoLock,
+  onLockNow,
 }) => {
   const shouldReduceMotion = useReducedMotion();
+  const bioEnabled = Boolean(biometricConfig?.enabled);
 
   return (
     <AnimatePresence>
@@ -52,19 +72,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             transition={
               shouldReduceMotion ? { duration: 0.05 } : { duration: 0.25, ease: [0.16, 1, 0.3, 1] }
             }
-            className="bg-[#f4f5f8] dark:bg-[#0b0e14] w-full max-w-md rounded-t-3xl sm:rounded-3xl px-5 pt-3.5 pb-[calc(20px+env(safe-area-inset-bottom))] shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800"
+            className="bg-[#f4f5f8] dark:bg-[#0b0e14] w-full max-w-md rounded-t-3xl sm:rounded-3xl px-5 pt-3.5 pb-[calc(20px+env(safe-area-inset-bottom))] shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800 max-h-[90vh] overflow-y-auto"
           >
             <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-3.5" />
 
             <div className="flex items-center justify-between gap-2 mb-4">
               <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-                {user ? 'Your account' : 'Sign in to Leg Picker'}
+                {user ? 'Account & Security' : 'Sign in to Leg Picker'}
               </h2>
               <button
                 type="button"
                 onClick={onClose}
                 aria-label="Close account dialog"
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300"
+                className="min-w-[44px] min-h-[44px] rounded-xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -97,6 +117,86 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 </div>
 
+                {/* Face ID / Biometric App Lock */}
+                <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <ScanFace className="w-5 h-5 text-[#ff5a1f] shrink-0 mt-0.5" />
+                      <div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white">
+                          {biometricLabel}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {!biometricAvailable
+                            ? 'Not available in this browser. Open your live site in Safari or Chrome on a biometric device.'
+                            : bioEnabled
+                              ? 'Required when opening the app on this device.'
+                              : 'Require device biometrics before showing your bets and bankroll.'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {biometricError && (
+                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-500/40 p-2.5 text-xs text-rose-700 dark:text-rose-300">
+                      {biometricError}
+                    </div>
+                  )}
+
+                  {biometricAvailable && (
+                    <div className="space-y-2">
+                      {!bioEnabled ? (
+                        <button
+                          type="button"
+                          onClick={onEnableBiometric}
+                          disabled={biometricBusy}
+                          className="w-full min-h-[44px] rounded-xl bg-[#ff5a1f]/12 text-[#ff5a1f] font-bold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-60"
+                        >
+                          {biometricBusy ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <ScanFace className="w-4 h-4" />
+                          )}
+                          <span>Turn on {biometricLabel}</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onToggleAutoLock(!biometricConfig?.autoLockOnHide)}
+                            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 text-left"
+                          >
+                            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              Auto-lock after leaving app
+                            </span>
+                            <span className="text-xs font-bold text-[#ff5a1f]">
+                              {biometricConfig?.autoLockOnHide ? 'On' : 'Off'}
+                            </span>
+                          </button>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={onLockNow}
+                              className="min-h-[44px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-semibold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>Lock now</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onDisableBiometric}
+                              className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold text-xs flex items-center justify-center active:scale-[0.98] transition-transform"
+                            >
+                              Turn off
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 {guestBetsCount > 0 && (
                   <div className="rounded-2xl bg-white dark:bg-[#141922] border border-[#ff5a1f]/35 p-4 space-y-2.5">
                     <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -107,7 +207,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       type="button"
                       onClick={onImportGuestBets}
                       disabled={authLoading}
-                      className="w-full min-h-[42px] rounded-xl bg-[#ff5a1f]/12 text-[#ff5a1f] font-bold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-60"
+                      className="w-full min-h-[44px] rounded-xl bg-[#ff5a1f]/12 text-[#ff5a1f] font-bold text-xs flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-60"
                     >
                       <Upload className="w-3.5 h-3.5" />
                       <span>Import local bets into my account</span>
@@ -138,13 +238,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <ShieldCheck className="w-4 h-4 text-[#ff5a1f] shrink-0 mt-0.5" />
                     <span>
                       Each person gets their own private bets, bankroll, and stats synced across devices.
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-2.5 text-xs text-slate-500 dark:text-slate-400">
-                    <Cloud className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
-                    <span>
-                      Works alongside your phone Home Screen bookmark. You can also continue using the app locally
-                      without signing in.
                     </span>
                   </div>
                 </div>

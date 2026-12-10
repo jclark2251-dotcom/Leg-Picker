@@ -83,38 +83,110 @@ export async function fetchGamesForDay(day: string): Promise<GameEvent[]> {
     }));
 }
 
+interface RawInjuryEntry {
+  athlete?: {
+    id?: string | number;
+    uid?: string;
+    links?: Array<{ href?: string }>;
+    headshot?: { href?: string };
+  };
+  status?: string;
+  type?: { description?: string };
+  details?: { fantasyStatus?: { description?: string; displayDescription?: string } };
+}
+
 interface RawInjuries {
   injuries?: Array<{
-    injuries?: Array<{
-      athlete?: { id?: string | number };
-      status?: string;
-    }>;
+    injuries?: RawInjuryEntry[];
   }>;
 }
 
-export async function fetchInjuries(): Promise<Map<string, string>> {
+interface RawSummaryInjuries {
+  injuries?: Array<{
+    injuries?: RawInjuryEntry[];
+  }>;
+}
+
+function extractAthleteId(athlete?: RawInjuryEntry['athlete']): string {
+  if (!athlete) return '';
+  if (athlete.id != null && String(athlete.id).trim()) {
+    return String(athlete.id).trim();
+  }
+  if (athlete.uid) {
+    const m = String(athlete.uid).match(/~a:(\d+)/);
+    if (m) return m[1];
+  }
+  for (const link of athlete.links || []) {
+    const href = link?.href || '';
+    const m = href.match(/\/id\/(\d+)/) || href.match(/~a:(\d+)/);
+    if (m) return m[1];
+  }
+  if (athlete.headshot?.href) {
+    const m = athlete.headshot.href.match(/\/(\d+)\.png/);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function extractInjuryStatus(entry: RawInjuryEntry): string {
+  return (
+    entry.status ||
+    entry.details?.fantasyStatus?.displayDescription ||
+    entry.type?.description ||
+    ''
+  ).trim();
+}
+
+export async function fetchInjuries(eid?: string): Promise<Map<string, string>> {
   const inj = new Map<string, string>();
-  const data = await fetchJson<RawInjuries>(`${ESPN_BASE}/injuries`);
-  (data.injuries || []).forEach((tm) =>
-    (tm.injuries || []).forEach((i) => {
-      if (i.athlete?.id) inj.set(String(i.athlete.id), i.status || '');
-    })
-  );
+  const [leagueRes, summaryRes] = await Promise.allSettled([
+    fetchJson<RawInjuries>(`${ESPN_BASE}/injuries`),
+    eid ? fetchJson<RawSummaryInjuries>(`${ESPN_BASE}/summary?event=${eid}`) : Promise.resolve(null),
+  ]);
+
+  if (leagueRes.status === 'fulfilled') {
+    (leagueRes.value.injuries || []).forEach((tm) =>
+      (tm.injuries || []).forEach((i) => {
+        const pid = extractAthleteId(i.athlete);
+        const st = extractInjuryStatus(i);
+        if (pid && st) inj.set(pid, st);
+      })
+    );
+  }
+
+  if (summaryRes.status === 'fulfilled' && summaryRes.value) {
+    (summaryRes.value.injuries || []).forEach((tm) =>
+      (tm.injuries || []).forEach((i) => {
+        const pid = extractAthleteId(i.athlete);
+        const st = extractInjuryStatus(i);
+        if (pid && st) inj.set(pid, st);
+      })
+    );
+  }
+
+  if (leagueRes.status === 'rejected' && (!eid || summaryRes.status === 'rejected')) {
+    throw leagueRes.reason;
+  }
   return inj;
 }
 
 interface RawRoster {
-  athletes?: Array<{ id: string | number; displayName: string }>;
+  athletes?: Array<{
+    id: string | number;
+    displayName: string;
+    injuries?: Array<{ status?: string }>;
+  }>;
 }
 
 export async function fetchTeamRoster(teamId: string, injuries: Map<string, string>): Promise<PlayerInfo[]> {
   const r = await fetchJson<RawRoster>(`${ESPN_BASE}/teams/${teamId}/roster`);
   return (r.athletes || []).map((a) => {
     const id = String(a.id);
+    const rosterStatus = a.injuries?.find((x) => x?.status)?.status || '';
     return {
       id,
       name: a.displayName,
-      st: injuries.get(id) || '',
+      st: injuries.get(id) || rosterStatus,
     };
   });
 }

@@ -1,11 +1,15 @@
 import React from 'react';
-import { ChevronRight, Cloud, LogIn } from 'lucide-react';
+import { ChevronRight, Cloud, Lock, LogIn, ScanFace } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { ThemeMode } from '../types';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 
 interface SettingsScreenProps {
   user: User | null;
+  biometricAvailable: boolean;
+  biometricLabel: string;
+  biometricEnabled: boolean;
+  biometricBusy: boolean;
   oddsKeySaved: boolean;
   learnOn: boolean;
   confSizeOn: boolean;
@@ -18,6 +22,8 @@ interface SettingsScreenProps {
   stakePct: number;
   sheetConnected: boolean;
   onOpenAuth: () => void;
+  onToggleBiometric: () => void;
+  onLockNow: () => void;
   onOpenHelp: () => void;
   onOpenOddsKey: () => void;
   onToggleLearn: () => void;
@@ -40,6 +46,10 @@ interface SettingsScreenProps {
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   user,
+  biometricAvailable,
+  biometricLabel,
+  biometricEnabled,
+  biometricBusy,
   oddsKeySaved,
   learnOn,
   confSizeOn,
@@ -52,6 +62,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   stakePct,
   sheetConnected,
   onOpenAuth,
+  onToggleBiometric,
+  onLockNow,
   onOpenHelp,
   onOpenOddsKey,
   onToggleLearn,
@@ -80,9 +92,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     <div className="space-y-5 max-w-2xl mx-auto">
       <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Account
+          Account & Security
         </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
           <button onClick={onOpenAuth} className={rowBtn}>
             <div className="flex items-center gap-3 min-w-0 pr-3">
               {user?.photoURL ? (
@@ -108,6 +120,50 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
             <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
           </button>
+
+          {user && (
+            <button onClick={onToggleBiometric} disabled={biometricBusy} className={rowBtn}>
+              <div className="flex items-center gap-3 min-w-0 pr-3">
+                <div className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                  <ScanFace className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
+                    {biometricLabel} lock
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {!biometricAvailable
+                      ? 'Unavailable in this browser'
+                      : biometricEnabled
+                        ? 'Required when opening the app'
+                        : 'Require device biometrics on launch'}
+                  </div>
+                </div>
+              </div>
+              <span className="text-sm font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                {biometricBusy ? 'Checking…' : !biometricAvailable ? 'Unavailable' : biometricEnabled ? 'On' : 'Off'}
+              </span>
+            </button>
+          )}
+
+          {user && biometricEnabled && (
+            <button onClick={onLockNow} className={rowBtn}>
+              <div className="flex items-center gap-3 min-w-0 pr-3">
+                <div className="w-9 h-9 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
+                    Lock app now
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    Require {biometricLabel} before showing your bets
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+            </button>
+          )}
         </div>
       </section>
 
