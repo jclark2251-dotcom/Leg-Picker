@@ -1,0 +1,205 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile, bankroll settings, and preferences stored per authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the account menu.",
+          "maxLength": 80
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional avatar URL from the sign-in provider.",
+          "maxLength": 500
+        },
+        "startingBankroll": {
+          "type": "number",
+          "description": "Starting bankroll amount in AUD/USD."
+        },
+        "stakePct": {
+          "type": "number",
+          "description": "Target stake percentage of bankroll per bet (0.1 to 100)."
+        },
+        "learnOn": {
+          "type": "boolean",
+          "description": "Whether historical learning warnings/filters are enabled."
+        },
+        "confSizeOn": {
+          "type": "boolean",
+          "description": "Whether confidence-based stake sizing is enabled."
+        },
+        "alertsOn": {
+          "type": "boolean",
+          "description": "Whether live hit/miss alerts are enabled."
+        },
+        "photosOn": {
+          "type": "boolean",
+          "description": "Whether NBA player headshots are displayed."
+        },
+        "themeMode": {
+          "type": "string",
+          "description": "UI theme preference.",
+          "enum": ["system", "light", "dark"],
+          "maxLength": 10
+        },
+        "oddsApiKey": {
+          "type": "string",
+          "description": "Optional user-supplied The Odds API key.",
+          "maxLength": 128
+        },
+        "sheetUrl": {
+          "type": "string",
+          "description": "Optional Google Apps Script web app URL.",
+          "maxLength": 500
+        },
+        "sheetToken": {
+          "type": "string",
+          "description": "Optional Google Sheet sync token.",
+          "maxLength": 128
+        },
+        "ntfyTopic": {
+          "type": "string",
+          "description": "Optional ntfy push notification topic.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "startingBankroll",
+        "stakePct",
+        "learnOn",
+        "confSizeOn",
+        "alertsOn",
+        "photosOn",
+        "themeMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserBet": {
+      "title": "UserBet",
+      "description": "A saved multi wager belonging exclusively to an authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the bet owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "betId": {
+          "type": "number",
+          "description": "Client-assigned numeric identifier (epoch ms) used for bet ordering and Sheets merge."
+        },
+        "upd": {
+          "type": "number",
+          "description": "Last modification epoch timestamp in ms."
+        },
+        "game": {
+          "type": "string",
+          "description": "Matchup title such as PHI @ BOS.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "eid": {
+          "type": "string",
+          "description": "Optional ESPN event ID.",
+          "maxLength": 40
+        },
+        "start": {
+          "type": "string",
+          "description": "Optional ISO start time of the game.",
+          "maxLength": 40
+        },
+        "stake": {
+          "type": "number",
+          "description": "Wager stake amount (>= 0)."
+        },
+        "odds": {
+          "type": "number",
+          "description": "Combined decimal odds (> 0)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Settlement state of the wager.",
+          "enum": ["pending", "won", "lost", "void"],
+          "maxLength": 16
+        },
+        "calc": {
+          "type": "number",
+          "description": "Calculated simple-multiply odds before bookmaker adjustment."
+        },
+        "conf": {
+          "type": "number",
+          "description": "Calculated multi confidence score (0-100)."
+        },
+        "del": {
+          "type": "boolean",
+          "description": "Soft-delete flag used for synchronization."
+        },
+        "legs": {
+          "type": "array",
+          "description": "Bounded array (1 to 12) of SavedLeg objects.",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "betId",
+        "game",
+        "stake",
+        "odds",
+        "status",
+        "legs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile, bankroll settings, and app preferences accessible only to the owning user."
+    },
+    "/users/{userId}/bets/{betId}": {
+      "schema": {
+        "$ref": "#/entities/UserBet"
+      },
+      "description": "Private subcollection of saved multi wagers accessible only to the owning user."
+    }
+  }
+}

@@ -1,15 +1,22 @@
 import { SavedBet } from '../types';
 import { getAllBetsRaw, getSheetConfig, mergeBets, saveAllBetsRaw } from './storage';
 
-export async function syncWithSheet(silent = false): Promise<{ merged: SavedBet[]; syncedAt: string } | null> {
+export async function syncWithSheet(
+  silent = false,
+  currentBets?: SavedBet[],
+  skipLocalWrite = false
+): Promise<{ merged: SavedBet[]; syncedAt: string } | null> {
   const { u, t } = getSheetConfig();
   if (!u) return null;
   const res = await fetch(`${u}?token=${encodeURIComponent(t)}`);
   const remote = (await res.json()) as { error?: string; bets?: SavedBet[] };
   if (remote.error) throw new Error(remote.error);
 
-  const merged = mergeBets(remote.bets || [], getAllBetsRaw());
-  saveAllBetsRaw(merged);
+  const base = currentBets ?? getAllBetsRaw();
+  const merged = mergeBets(remote.bets || [], base);
+  if (!skipLocalWrite) {
+    saveAllBetsRaw(merged);
+  }
   await fetch(u, {
     method: 'POST',
     mode: 'no-cors',

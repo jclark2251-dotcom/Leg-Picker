@@ -1,9 +1,11 @@
 import React from 'react';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, Cloud, LogIn } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import { ThemeMode } from '../types';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 
 interface SettingsScreenProps {
+  user: User | null;
   oddsKeySaved: boolean;
   learnOn: boolean;
   confSizeOn: boolean;
@@ -15,6 +17,7 @@ interface SettingsScreenProps {
   bankroll: number;
   stakePct: number;
   sheetConnected: boolean;
+  onOpenAuth: () => void;
   onOpenHelp: () => void;
   onOpenOddsKey: () => void;
   onToggleLearn: () => void;
@@ -36,6 +39,7 @@ interface SettingsScreenProps {
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
+  user,
   oddsKeySaved,
   learnOn,
   confSizeOn,
@@ -47,6 +51,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   bankroll,
   stakePct,
   sheetConnected,
+  onOpenAuth,
   onOpenHelp,
   onOpenOddsKey,
   onToggleLearn,
@@ -73,6 +78,39 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   return (
     <div className="space-y-5 max-w-2xl mx-auto">
+      <section>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+          Account
+        </h2>
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <button onClick={onOpenAuth} className={rowBtn}>
+            <div className="flex items-center gap-3 min-w-0 pr-3">
+              {user?.photoURL ? (
+                <img
+                  src={user.photoURL}
+                  alt={user.displayName || 'Account'}
+                  referrerPolicy="no-referrer"
+                  className="w-9 h-9 rounded-full object-cover shrink-0 bg-slate-100 dark:bg-slate-800"
+                />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-[#ff5a1f]/12 text-[#ff5a1f] flex items-center justify-center shrink-0">
+                  {user ? <Cloud className="w-4 h-4" /> : <LogIn className="w-4 h-4" />}
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="font-semibold text-[15px] text-slate-900 dark:text-white truncate">
+                  {user ? user.displayName || user.email || 'Signed in' : 'Sign in for cloud sync'}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {user ? `${user.email} · Private account synced` : 'Sync your bets & stats across devices'}
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+          </button>
+        </div>
+      </section>
+
       <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
         <button onClick={onOpenHelp} className={rowBtn}>
           <div>
@@ -221,7 +259,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       </section>
 
       <div className="text-center text-xs text-slate-500 dark:text-slate-400 py-2">
-        Leg Picker · your bets stay on this phone
+        {user ? `Leg Picker · synced to ${user.email || 'your account'}` : 'Leg Picker · saved on this device'}
       </div>
     </div>
   );

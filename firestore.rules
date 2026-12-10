@@ -1,0 +1,220 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'startingBankroll',
+        'stakePct',
+        'learnOn',
+        'confSizeOn',
+        'alertsOn',
+        'photosOn',
+        'themeMode',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'displayName',
+        'photoUrl',
+        'startingBankroll',
+        'stakePct',
+        'learnOn',
+        'confSizeOn',
+        'alertsOn',
+        'photosOn',
+        'themeMode',
+        'oddsApiKey',
+        'sheetUrl',
+        'sheetToken',
+        'ntfyTopic',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && isValidId(data.ownerId)
+      && data.startingBankroll is number
+      && data.startingBankroll >= 0
+      && data.startingBankroll <= 10000000
+      && data.stakePct is number
+      && data.stakePct > 0
+      && data.stakePct <= 100
+      && data.learnOn is bool
+      && data.confSizeOn is bool
+      && data.alertsOn is bool
+      && data.photosOn is bool
+      && data.themeMode is string
+      && data.themeMode.size() <= 10
+      && data.themeMode in ['system', 'light', 'dark']
+      && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
+      && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+      && (!('oddsApiKey' in data) || (data.oddsApiKey is string && data.oddsApiKey.size() <= 128))
+      && (!('sheetUrl' in data) || (data.sheetUrl is string && data.sheetUrl.size() <= 500))
+      && (!('sheetToken' in data) || (data.sheetToken is string && data.sheetToken.size() <= 128))
+      && (!('ntfyTopic' in data) || (data.ntfyTopic is string && data.ntfyTopic.size() <= 128))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserBet(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'betId',
+        'game',
+        'stake',
+        'odds',
+        'status',
+        'legs',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'betId',
+        'upd',
+        'game',
+        'eid',
+        'start',
+        'stake',
+        'odds',
+        'status',
+        'calc',
+        'conf',
+        'del',
+        'legs',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && isValidId(data.ownerId)
+      && data.betId is number
+      && data.betId > 0
+      && data.game is string
+      && data.game.size() >= 1
+      && data.game.size() <= 80
+      && data.stake is number
+      && data.stake >= 0
+      && data.stake <= 1000000
+      && data.odds is number
+      && data.odds >= 0
+      && data.odds <= 100000
+      && data.status is string
+      && data.status.size() <= 16
+      && data.status in ['pending', 'won', 'lost', 'void']
+      && data.legs is list
+      && data.legs.size() >= 1
+      && data.legs.size() <= 12
+      && data.legs[0] is map
+      && (!('upd' in data) || (data.upd is number && data.upd >= 0))
+      && (!('eid' in data) || (data.eid is string && data.eid.size() <= 40))
+      && (!('start' in data) || (data.start is string && data.start.size() <= 40))
+      && (!('calc' in data) || (data.calc is number && data.calc >= 0))
+      && (!('conf' in data) || (data.conf is number && data.conf >= 0 && data.conf <= 100))
+      && (!('del' in data) || data.del is bool)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoUrl',
+          'startingBankroll',
+          'stakePct',
+          'learnOn',
+          'confSizeOn',
+          'alertsOn',
+          'photosOn',
+          'themeMode',
+          'oddsApiKey',
+          'sheetUrl',
+          'sheetToken',
+          'ntfyTopic',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /bets/{betId} {
+        allow get: if isValidId(userId)
+          && isValidId(betId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(betId)
+          && isValidUserBet(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(betId)
+          && isValidUserBet(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().betId == existing().betId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'upd',
+            'game',
+            'eid',
+            'start',
+            'stake',
+            'odds',
+            'status',
+            'calc',
+            'conf',
+            'del',
+            'legs',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(betId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

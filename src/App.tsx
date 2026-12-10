@@ -4,10 +4,12 @@ import {
   ChevronLeft,
   CircleDot,
   Home,
+  LogIn,
   Receipt,
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import {
   Bookmaker,
   BoxScoreResult,
@@ -77,10 +79,23 @@ import {
 } from './lib/storage';
 import { sendNtfyTest, syncWithSheet, triggerMorningDigest } from './lib/sync';
 import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
+import {
+  batchUpsertUserBetsToCloud,
+  ensureUserProfile,
+  saveUserBetToCloud,
+  signInWithGoogle,
+  signOutUser,
+  subscribeAuth,
+  subscribeToUserBets,
+  subscribeToUserProfile,
+  updateUserProfilePatch,
+  UserProfileSettings,
+} from './lib/firebase';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SlipSheet } from './components/SlipSheet';
 import { ShareSlipModal } from './components/ShareSlipModal';
+import { AuthModal } from './components/AuthModal';
 import { ConfigModal, ModalState } from './components/ConfigModal';
 import { ShareableSlip } from './lib/shareSlip';
 import { HomeScreen } from './screens/HomeScreen';
@@ -126,8 +141,22 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
+  // Auth & Cloud Sync State
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authOpen, setAuthOpen] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string>('');
+  const [cloudError, setCloudError] = useState<Error | null>(null);
+  const cloudBetIdsRef = useRef<Set<number>>(new Set());
+
   // Persistent bets & settings state
   const [allBets, setAllBets] = useState<SavedBet[]>(() => getAllBetsRaw());
+  const allBetsRef = useRef<SavedBet[]>(allBets);
+  useEffect(() => {
+    allBetsRef.current = allBets;
+  }, [allBets]);
+
   const activeBets = useMemo(() => allBets.filter((x) => !x.del), [allBets]);
 
   const [oddsKeySaved, setOddsKeySaved] = useState<boolean>(() => Boolean(getOddsApiKey()));
@@ -147,6 +176,202 @@ export default function App() {
         ? 'Blocked'
         : 'Tap to allow';
   });
+
+  if (cloudError) {
+    throw cloudError;
+  }
+
+  const getLocalProfileDefaults = useCallback((): UserProfileSettings => {
+    const cfg = getSheetConfig();
+    return {
+      startingBankroll: getStartingBankroll(),
+      stakePct: getStakePct(),
+      learnOn: isLearnOn(),
+      confSizeOn: isConfSizeOn(),
+      alertsOn: isAlertsOn(),
+      photosOn: isPhotosOn(),
+      themeMode: getThemeMode(),
+      oddsApiKey: getOddsApiKey(),
+      sheetUrl: cfg.u,
+      sheetToken: cfg.t,
+      ntfyTopic: getNtfyTopic(),
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeAuth((u) => {
+      setAuthUser(u);
+      setAuthReady(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!authUser) {
+      cloudBetIdsRef.current = new Set();
+      setAllBets(getAllBetsRaw());
+      return;
+    }
+
+    let cancelled = false;
+    let unsubProfile: (() => void) | null = null;
+    let unsubBets: (() => void) | null = null;
+    let firstBetsSnap = true;
+    const uid = authUser.uid;
+
+    void (async () => {
+      try {
+        await ensureUserProfile(authUser, getLocalProfileDefaults());
+        if (cancelled) return;
+
+        unsubProfile = subscribeToUserProfile(
+          uid,
+          (prof) => {
+            setStartingBankroll(prof.startingBankroll);
+            setBankrollState(prof.startingBankroll);
+            setStakePct(prof.stakePct);
+            setStakePctState(prof.stakePct);
+            setLearnOn(prof.learnOn);
+            setLearnOnState(prof.learnOn);
+            setConfSizeOn(prof.confSizeOn);
+            setConfSizeState(prof.confSizeOn);
+            setAlertsOn(prof.alertsOn);
+            setAlertsOnState(prof.alertsOn);
+            setPhotosOn(prof.photosOn);
+            setPhotosOnState(prof.photosOn);
+            setThemeMode(prof.themeMode);
+            setThemeModeState(prof.themeMode);
+            setOddsApiKey(prof.oddsApiKey || '');
+            setOddsKeySaved(Boolean((prof.oddsApiKey || '').trim()));
+            setSheetConfig(prof.sheetUrl || '', prof.sheetToken || '');
+            setSheetConnected(Boolean((prof.sheetUrl || '').trim()));
+            setNtfyTopic(prof.ntfyTopic || '');
+            setNtfySaved(Boolean((prof.ntfyTopic || '').trim()));
+          },
+          (err) => setCloudError(err)
+        );
+
+        unsubBets = subscribeToUserBets(
+          uid,
+          (cloudBets) => {
+            cloudBetIdsRef.current = new Set(cloudBets.map((b) => b.id));
+            if (firstBetsSnap) {
+              firstBetsSnap = false;
+              const guestLocal = getAllBetsRaw();
+              const migratedOwner = localStorage.getItem('lp_migrated_owner');
+              if (!cloudBets.length && guestLocal.length > 0 && !migratedOwner) {
+                localStorage.setItem('lp_migrated_owner', uid);
+                setAllBets(guestLocal);
+                void batchUpsertUserBetsToCloud(uid, guestLocal, new Set()).catch((err: Error) =>
+                  setCloudError(err)
+                );
+                return;
+              }
+            }
+            setAllBets(cloudBets);
+          },
+          (err) => setCloudError(err)
+        );
+      } catch (err) {
+        if (!cancelled) setCloudError(err as Error);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubProfile?.();
+      unsubBets?.();
+    };
+  }, [authReady, authUser, getLocalProfileDefaults]);
+
+  const persistProfilePatch = useCallback(
+    (patch: Partial<UserProfileSettings>) => {
+      if (authUser) {
+        void updateUserProfilePatch(authUser.uid, patch).catch((err: Error) => setCloudError(err));
+      }
+    },
+    [authUser]
+  );
+
+  const persistBetsState = useCallback(
+    (next: SavedBet[], changedBets?: SavedBet[]) => {
+      setAllBets(next);
+      if (authUser) {
+        const list = changedBets || next;
+        if (list.length === 1) {
+          const single = list[0];
+          const isExisting = cloudBetIdsRef.current.has(single.id);
+          cloudBetIdsRef.current.add(single.id);
+          void saveUserBetToCloud(authUser.uid, single, isExisting).catch((err: Error) =>
+            setCloudError(err)
+          );
+        } else if (list.length > 1) {
+          const existingSet = new Set(cloudBetIdsRef.current);
+          list.forEach((b) => cloudBetIdsRef.current.add(b.id));
+          void batchUpsertUserBetsToCloud(authUser.uid, list, existingSet).catch((err: Error) =>
+            setCloudError(err)
+          );
+        }
+      } else {
+        saveAllBetsRaw(next);
+      }
+    },
+    [authUser]
+  );
+
+  const guestBetsToImport = useMemo(() => {
+    if (!authUser) return [];
+    const local = getAllBetsRaw().filter((b) => !b.del);
+    const cloudIds = new Set(allBets.map((b) => b.id));
+    return local.filter((b) => !cloudIds.has(b.id));
+  }, [authUser, allBets]);
+
+  const handleImportGuestBets = async () => {
+    if (!authUser || !guestBetsToImport.length) return;
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      const merged = mergeBets(guestBetsToImport, allBets);
+      localStorage.setItem('lp_migrated_owner', authUser.uid);
+      persistBetsState(merged, guestBetsToImport);
+      setSyncMsg(`Imported ${guestBetsToImport.length} local bet${guestBetsToImport.length > 1 ? 's' : ''}.`);
+    } catch (e) {
+      setAuthError((e as Error).message || 'Could not import local bets');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignInGoogle = async () => {
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      await signInWithGoogle();
+      setAuthOpen(false);
+      setSyncMsg('Signed in and synced.');
+    } catch (e) {
+      const msg = (e as Error)?.message || 'Sign-in cancelled or failed';
+      if (!/popup-closed-by-user/i.test(msg)) {
+        setAuthError(msg);
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      await signOutUser();
+      setAuthOpen(false);
+      setSyncMsg('Signed out.');
+    } catch (e) {
+      setAuthError((e as Error)?.message || 'Could not sign out');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
 
   // Toast, Banner, Sync message, Debug log
   const [toastMsg, setToastMsg] = useState<string>('');
