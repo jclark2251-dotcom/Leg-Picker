@@ -50,7 +50,6 @@ import {
   streakOf,
 } from './lib/analytics';
 import {
-  getActiveBets,
   getAllBetsRaw,
   getHotScanData,
   getNtfyTopic,
