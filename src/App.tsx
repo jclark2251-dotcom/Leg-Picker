@@ -80,7 +80,9 @@ import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAler
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SlipSheet } from './components/SlipSheet';
+import { ShareSlipModal } from './components/ShareSlipModal';
 import { ConfigModal, ModalState } from './components/ConfigModal';
+import { ShareableSlip } from './lib/shareSlip';
 import { HomeScreen } from './screens/HomeScreen';
 import { GamesScreen } from './screens/GamesScreen';
 import { OutPlayersScreen } from './screens/OutPlayersScreen';
@@ -357,6 +359,7 @@ export default function App() {
 
   // Modal State
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
+  const [shareSlip, setShareSlip] = useState<ShareableSlip | null>(null);
 
   // Live Boxscores & Settlement
   const [liveBoxes, setLiveBoxes] = useState<Record<string, BoxScoreResult>>({});
@@ -1101,6 +1104,7 @@ export default function App() {
             analyzing={analyzing}
             analyzeProgress={analyzeProgress}
             isDark={isDark}
+            photosOn={photosOnState}
             onToggleOut={(id) =>
               setOutSet((prev) => {
                 const next = new Set(prev);
@@ -1175,6 +1179,7 @@ export default function App() {
             onMarkStatus={(id, status) => updateBet(id, (x) => (x.status = status))}
             onEditBet={(bet) => setModal({ type: 'editBet', bet })}
             onDeleteBet={(bet) => setModal({ type: 'deleteBet', bet })}
+            onShareBet={(slip) => setShareSlip(slip)}
           />
         )}
 
@@ -1353,10 +1358,15 @@ export default function App() {
         ctx={gameCtx}
         insights={currentInsights}
         photosOn={photosOnState}
+        gameName={curGame.name}
+        gameStart={curGame.start}
         onClose={() => setSlipOpen(false)}
         onSaveBet={handleSaveBet}
         onSaveAll={handleSaveAllMultis}
+        onShareSlip={(slip) => setShareSlip(slip)}
       />
+
+      <ShareSlipModal slip={shareSlip} defaultDark={isDark} onClose={() => setShareSlip(null)} />
 
       {/* Config / Edit / Backup Modals */}
       <ConfigModal

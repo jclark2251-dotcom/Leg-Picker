@@ -255,6 +255,53 @@ export function confidenceOf(
   };
 }
 
+export interface MultiWinProbResult {
+  winPct: number;
+  avgLegPct: number;
+  perLeg: Array<{ hits: number; total: number; pct: number }>;
+}
+
+export function estimateMultiWinProb(legs: CandidateLeg[], bets: SavedBet[]): MultiWinProbResult {
+  if (!legs.length) {
+    return { winPct: 0, avgLegPct: 0, perLeg: [] };
+  }
+
+  const playerHist = buildPlayerStatHistory(bets);
+  const perLeg: Array<{ hits: number; total: number; pct: number }> = [];
+  let multiProb = 1;
+  let sumLegRates = 0;
+
+  legs.forEach((c) => {
+    const sample = c.v && c.v.length > 0 ? c.v : c.n || [];
+    const total = sample.length;
+    const hits = sample.filter((val) => val >= c.sel).length;
+    const rawRate = total > 0 ? hits / total : 0.7;
+    const pLog = total > 0 ? (hits + 0.5) / (total + 1) : 0.7;
+
+    const tracked = playerHist[`${c.pid}|${c.stat}`];
+    let pLeg = pLog;
+    if (tracked && tracked.n >= 2) {
+      const pTracked = (tracked.w + 1) / (tracked.n + 2);
+      const alpha = Math.min(0.25, tracked.n / (tracked.n + 8));
+      pLeg = pLog * (1 - alpha) + pTracked * alpha;
+    }
+
+    perLeg.push({
+      hits,
+      total,
+      pct: Math.round(rawRate * 100),
+    });
+    sumLegRates += rawRate;
+    multiProb *= pLeg;
+  });
+
+  return {
+    winPct: Math.max(1, Math.min(99, Math.round(multiProb * 100))),
+    avgLegPct: Math.round((sumLegRates / legs.length) * 100),
+    perLeg,
+  };
+}
+
 export function stakeForMulti(
   legs: CandidateLeg[],
   totalMultis: number,

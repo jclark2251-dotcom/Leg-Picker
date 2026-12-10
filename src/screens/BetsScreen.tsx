@@ -1,10 +1,15 @@
-import React, { useMemo } from 'react';
-import { Loader2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Calendar, Loader2, Search, Share2, X } from 'lucide-react';
 import { BoxScoreResult, SavedBet, SavedLeg } from '../types';
-import { fmtAuDateTime } from '../lib/dates';
+import { addDays, auDay, betDay, fmtAuDateTime } from '../lib/dates';
 import { plOf } from '../lib/analytics';
+import { ShareableSlip, slipFromSavedBet } from '../lib/shareSlip';
 import { MatchupLabel } from '../components/TeamLogo';
 import { PlayerPhoto } from '../components/PlayerPhoto';
+
+type StatusFilter = 'all' | 'pending' | 'won' | 'lost';
+type DatePreset = 'all' | 'today' | '7d' | 'custom';
 
 interface BetsScreenProps {
   bets: SavedBet[];
@@ -16,50 +21,66 @@ interface BetsScreenProps {
   onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending') => void;
   onEditBet: (bet: SavedBet) => void;
   onDeleteBet: (bet: SavedBet) => void;
+  onShareBet: (slip: ShareableSlip) => void;
 }
 
-export const BetsScreen: React.FC<BetsScreenProps> = ({
-  bets,
-  liveBoxes,
-  settling,
+interface BetCardProps {
+  bet: SavedBet;
+  index: number;
+  lv?: BoxScoreResult;
+  photosOn: boolean;
+  isDark: boolean;
+  prefersReduced: boolean;
+  onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending') => void;
+  onEditBet: (bet: SavedBet) => void;
+  onDeleteBet: (bet: SavedBet) => void;
+  onShareBet: (slip: ShareableSlip) => void;
+}
+
+const getBetTag = (bet: SavedBet, lv?: BoxScoreResult) => {
+  if (bet.status === 'pending' && lv && lv.state === 'in') {
+    const hit = bet.legs.filter((l) => {
+      const a = lv.m[l.pid];
+      return a && !a.dnp && a[l.stat] >= l.line;
+    }).length;
+    return hit === bet.legs.length ? 'ALL HIT' : `LIVE ${hit}/${bet.legs.length}`;
+  }
+  return bet.status.toUpperCase();
+};
+
+const BetCard: React.FC<BetCardProps> = ({
+  bet,
+  index,
+  lv,
   photosOn,
   isDark,
-  onSettle,
+  prefersReduced,
   onMarkStatus,
   onEditBet,
   onDeleteBet,
+  onShareBet,
 }) => {
-  const { won, lost, settledCount, staked, pl, roi, pend } = useMemo(() => {
-    const w = bets.filter((x) => x.status === 'won');
-    const l = bets.filter((x) => x.status === 'lost');
-    const st = [...w, ...l];
-    const stk = st.reduce((a, x) => a + x.stake, 0);
-    const p = st.reduce((a, x) => a + plOf(x), 0);
-    return {
-      won: w.length,
-      lost: l.length,
-      settledCount: st.length,
-      staked: stk,
-      pl: p,
-      roi: stk ? (p / stk) * 100 : 0,
-      pend: bets.filter((x) => x.status === 'pending').length,
-    };
-  }, [bets]);
+  const prevStatusRef = useRef(bet.status);
+  const [pulseKey, setPulseKey] = useState(0);
 
-  const getTag = (x: SavedBet) => {
-    const lv = x.eid ? liveBoxes[x.eid] : undefined;
-    if (x.status === 'pending' && lv && lv.state === 'in') {
-      const hit = x.legs.filter((l) => {
-        const a = lv.m[l.pid];
-        return a && !a.dnp && a[l.stat] >= l.line;
-      }).length;
-      return hit === x.legs.length ? 'ALL HIT' : `LIVE ${hit}/${x.legs.length}`;
+  useEffect(() => {
+    if (prevStatusRef.current !== bet.status) {
+      prevStatusRef.current = bet.status;
+      if (!prefersReduced) {
+        setPulseKey((k) => k + 1);
+      }
     }
-    return x.status.toUpperCase();
-  };
+  }, [bet.status, prefersReduced]);
 
-  const renderLeg = (x: SavedBet, l: SavedLeg, idx: number) => {
-    const lv = x.eid ? liveBoxes[x.eid] : undefined;
+  const tag = getBetTag(bet, lv);
+  const gameSubtitle =
+    lv && lv.state === 'in'
+      ? `🔴 ${lv.detail} · ${lv.score}`
+      : lv && lv.state === 'post' && bet.status === 'pending'
+        ? `Final · ${lv.score}`
+        : fmtAuDateTime(bet.start);
+
+  const renderLeg = (l: SavedLeg, idx: number) => {
     const a = lv?.m[l.pid];
     let ic = '⏳';
     let tx = '';
@@ -88,7 +109,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
     return (
       <div key={`${l.pid}-${l.stat}-${idx}`} className="mt-2.5">
         <div
-          className={`flex items-center gap-2 text-sm flex-wrap ${
+          className={`flex items-center gap-2 text-sm flex-wrap transition-colors duration-200 ${
             l.res === false ? 'text-rose-600 dark:text-rose-400 font-medium' : 'text-slate-900 dark:text-slate-100'
           }`}
         >
@@ -104,11 +125,223 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
         </div>
         {pctBar !== null && (
           <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden mt-1.5">
-            <div className="h-full bg-[#ff5a1f] rounded-full" style={{ width: `${pctBar}%` }} />
+            <div
+              className="h-full bg-[#ff5a1f] rounded-full transition-all duration-500 ease-out"
+              style={{ width: `${pctBar}%` }}
+            />
           </div>
         )}
       </div>
     );
+  };
+
+  const borderTone =
+    bet.status === 'won'
+      ? 'border-emerald-500/40 dark:border-emerald-500/35'
+      : bet.status === 'lost'
+        ? 'border-rose-500/40 dark:border-rose-500/35'
+        : 'border-slate-200 dark:border-slate-800';
+
+  const pulseRingTone =
+    bet.status === 'won'
+      ? 'ring-emerald-500/35'
+      : bet.status === 'lost'
+        ? 'ring-rose-500/35'
+        : 'ring-[#ff5a1f]/35';
+
+  return (
+    <motion.div
+      layout={prefersReduced ? false : 'position'}
+      initial={prefersReduced ? false : { opacity: 0, y: 12, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.96 }}
+      transition={
+        prefersReduced
+          ? { duration: 0.01 }
+          : {
+              opacity: { duration: 0.22, delay: Math.min(index, 8) * 0.025 },
+              y: { duration: 0.26, delay: Math.min(index, 8) * 0.025, ease: [0.22, 1, 0.36, 1] },
+              scale: { duration: 0.24, delay: Math.min(index, 8) * 0.025, ease: [0.22, 1, 0.36, 1] },
+              layout: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+            }
+      }
+      className={`relative rounded-2xl bg-white dark:bg-[#141922] border ${borderTone} p-4 transition-colors duration-300`}
+    >
+      {pulseKey > 0 && !prefersReduced && (
+        <motion.div
+          key={pulseKey}
+          initial={{ opacity: 0.75, scale: 0.99 }}
+          animate={{ opacity: 0, scale: 1.02 }}
+          transition={{ duration: 0.55, ease: 'easeOut' }}
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 rounded-2xl ring-2 ${pulseRingTone}`}
+        />
+      )}
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="font-bold text-slate-900 dark:text-white">
+          <MatchupLabel name={bet.game} size={18} isDark={isDark} />
+        </div>
+
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.span
+            key={tag}
+            initial={prefersReduced ? false : { opacity: 0, scale: 0.86, y: -2 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, scale: 0.86, y: 2 }}
+            transition={{ duration: prefersReduced ? 0.01 : 0.16, ease: [0.22, 1, 0.36, 1] }}
+            className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md whitespace-nowrap transition-colors duration-200 ${
+              bet.status === 'won' || tag === 'ALL HIT'
+                ? 'bg-emerald-600 text-white'
+                : bet.status === 'lost'
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
+            }`}
+          >
+            {tag}
+          </motion.span>
+        </AnimatePresence>
+      </div>
+
+      {gameSubtitle && <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">{gameSubtitle}</div>}
+
+      <div>{bet.legs.map((l, idx) => renderLeg(l, idx))}</div>
+
+      <div className="text-xs text-slate-500 dark:text-slate-400 mt-3 font-mono-num">
+        ${bet.stake.toFixed(2)} stake at ${(+bet.odds).toFixed(2)}
+      </div>
+
+      <div className="flex flex-wrap gap-1.5 mt-3">
+        <button
+          onClick={() => onMarkStatus(bet.id, 'won')}
+          aria-pressed={bet.status === 'won'}
+          className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition-all active:scale-95 ${
+            bet.status === 'won'
+              ? 'border-emerald-600/50 bg-emerald-600/12 text-emerald-700 dark:text-emerald-300'
+              : 'border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          Won
+        </button>
+        <button
+          onClick={() => onMarkStatus(bet.id, 'lost')}
+          aria-pressed={bet.status === 'lost'}
+          className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition-all active:scale-95 ${
+            bet.status === 'lost'
+              ? 'border-rose-600/50 bg-rose-600/12 text-rose-700 dark:text-rose-300'
+              : 'border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          Lost
+        </button>
+        <button
+          onClick={() => onMarkStatus(bet.id, 'pending')}
+          aria-pressed={bet.status === 'pending'}
+          className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition-all active:scale-95 ${
+            bet.status === 'pending'
+              ? 'border-[#ff5a1f]/45 bg-[#ff5a1f]/10 text-[#ff5a1f]'
+              : 'border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          Pending
+        </button>
+        <button
+          onClick={() => onShareBet(slipFromSavedBet(bet, lv))}
+          className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition-transform active:scale-95"
+        >
+          <Share2 className="w-3.5 h-3.5 text-[#ff5a1f]" />
+          <span>Share</span>
+        </button>
+        <button
+          onClick={() => onEditBet(bet)}
+          className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200 transition-transform active:scale-95"
+        >
+          Edit
+        </button>
+        <button
+          onClick={() => onDeleteBet(bet)}
+          className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-rose-600 dark:text-rose-400 transition-transform active:scale-95"
+        >
+          Delete
+        </button>
+      </div>
+    </motion.div>
+  );
+};
+
+export const BetsScreen: React.FC<BetsScreenProps> = ({
+  bets,
+  liveBoxes,
+  settling,
+  photosOn,
+  isDark,
+  onSettle,
+  onMarkStatus,
+  onEditBet,
+  onDeleteBet,
+  onShareBet,
+}) => {
+  const prefersReduced = Boolean(useReducedMotion());
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [datePreset, setDatePreset] = useState<DatePreset>('all');
+  const [customDate, setCustomDate] = useState('');
+
+  const { won, lost, settledCount, staked, pl, roi, pend } = useMemo(() => {
+    const w = bets.filter((x) => x.status === 'won');
+    const l = bets.filter((x) => x.status === 'lost');
+    const st = [...w, ...l];
+    const stk = st.reduce((a, x) => a + x.stake, 0);
+    const p = st.reduce((a, x) => a + plOf(x), 0);
+    return {
+      won: w.length,
+      lost: l.length,
+      settledCount: st.length,
+      staked: stk,
+      pl: p,
+      roi: stk ? (p / stk) * 100 : 0,
+      pend: bets.filter((x) => x.status === 'pending').length,
+    };
+  }, [bets]);
+
+  const todayAu = auDay(new Date());
+  const sevenDaysAgo = addDays(todayAu, -6);
+
+  const filteredBets = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return bets.filter((x) => {
+      if (statusFilter !== 'all' && x.status !== statusFilter) return false;
+
+      if (datePreset !== 'all') {
+        const d = betDay(x.start, x.id);
+        if (datePreset === 'today' && d !== todayAu) return false;
+        if (datePreset === '7d' && (d < sevenDaysAgo || d > todayAu)) return false;
+        if (datePreset === 'custom' && customDate && d !== customDate) return false;
+      }
+
+      if (q) {
+        const gameMatch = x.game.toLowerCase().includes(q);
+        const legMatch = x.legs.some(
+          (l) =>
+            l.name.toLowerCase().includes(q) ||
+            l.stat.toLowerCase().includes(q) ||
+            `${l.stat} ${l.line}+`.toLowerCase().includes(q)
+        );
+        if (!gameMatch && !legMatch) return false;
+      }
+
+      return true;
+    });
+  }, [bets, search, statusFilter, datePreset, customDate, todayAu, sevenDaysAgo]);
+
+  const hasActiveFilter =
+    search.trim().length > 0 || statusFilter !== 'all' || (datePreset !== 'all' && (datePreset !== 'custom' || Boolean(customDate)));
+
+  const clearFilters = () => {
+    setSearch('');
+    setStatusFilter('all');
+    setDatePreset('all');
+    setCustomDate('');
   };
 
   return (
@@ -148,87 +381,148 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
         <span>{settling ? 'Checking results…' : 'Check results'}</span>
       </button>
 
+      {bets.length > 0 && (
+        <div className="space-y-2.5 pt-0.5">
+          {/* Search Input */}
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search player, team, or stat…"
+              aria-label="Search bets"
+              className="w-full h-11 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] pl-10 pr-10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-2 focus:outline-[#ff5a1f]"
+            />
+            {search && (
+              <button
+                onClick={() => setSearch('')}
+                className="min-w-[36px] min-h-[36px] absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                aria-label="Clear search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {/* Status & Date Filter Row */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="flex gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+              {(
+                [
+                  { id: 'all', label: `All (${bets.length})` },
+                  { id: 'pending', label: `Pending (${pend})` },
+                  { id: 'won', label: `Won (${won})` },
+                  { id: 'lost', label: `Lost (${lost})` },
+                ] as const
+              ).map(({ id, label }) => (
+                <button
+                  key={id}
+                  onClick={() => setStatusFilter(id)}
+                  className={`min-h-[38px] px-3.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    statusFilter === id
+                      ? 'bg-[#ff5a1f] border-[#ff5a1f] text-white'
+                      : 'bg-white dark:bg-[#141922] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+              {(
+                [
+                  { id: 'all', label: 'Any date' },
+                  { id: 'today', label: 'Today' },
+                  { id: '7d', label: 'Last 7d' },
+                ] as const
+              ).map(({ id, label }) => (
+                <button
+                  key={id}
+                  onClick={() => {
+                    setDatePreset(id);
+                    setCustomDate('');
+                  }}
+                  className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    datePreset === id
+                      ? 'bg-slate-900 dark:bg-white border-slate-900 dark:border-white text-white dark:text-slate-900'
+                      : 'bg-white dark:bg-[#141922] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+
+              <label
+                className={`relative min-h-[38px] px-2.5 rounded-xl border inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  datePreset === 'custom' && customDate
+                    ? 'bg-slate-900 dark:bg-white border-slate-900 dark:border-white text-white dark:text-slate-900'
+                    : 'bg-white dark:bg-[#141922] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5 shrink-0" />
+                <input
+                  type="date"
+                  value={customDate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomDate(val);
+                    setDatePreset(val ? 'custom' : 'all');
+                  }}
+                  aria-label="Filter by specific date"
+                  className="bg-transparent text-xs font-medium outline-none w-[112px] cursor-pointer"
+                />
+              </label>
+            </div>
+          </div>
+
+          {hasActiveFilter && (
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
+              <span>
+                Showing {filteredBets.length} of {bets.length} bets
+              </span>
+              <button onClick={clearFilters} className="font-semibold text-[#ff5a1f] hover:underline">
+                Reset filters
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {!bets.length ? (
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-500 dark:text-slate-400">
           No saved bets yet. Build a slip and tap Save this bet.
         </div>
+      ) : !filteredBets.length ? (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3">
+          <span className="text-sm text-slate-500 dark:text-slate-400">No bets match your search or filters.</span>
+          <button
+            onClick={clearFilters}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#ff5a1f] text-white text-xs font-bold whitespace-nowrap shrink-0"
+          >
+            Clear filters
+          </button>
+        </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {bets.map((x) => {
-            const tag = getTag(x);
-            const lv = x.eid ? liveBoxes[x.eid] : undefined;
-            const gameSubtitle =
-              lv && lv.state === 'in'
-                ? `🔴 ${lv.detail} · ${lv.score}`
-                : lv && lv.state === 'post' && x.status === 'pending'
-                  ? `Final · ${lv.score}`
-                  : fmtAuDateTime(x.start);
-
-            return (
-              <div
+        <div className="relative grid grid-cols-1 md:grid-cols-2 gap-3">
+          <AnimatePresence mode="popLayout">
+            {filteredBets.map((x, index) => (
+              <BetCard
                 key={x.id}
-                className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="font-bold text-slate-900 dark:text-white">
-                    <MatchupLabel name={x.game} size={18} isDark={isDark} />
-                  </div>
-                  <span
-                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md whitespace-nowrap ${
-                      x.status === 'won' || tag === 'ALL HIT'
-                        ? 'bg-emerald-600 text-white'
-                        : x.status === 'lost'
-                          ? 'bg-rose-600 text-white'
-                          : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
-                    }`}
-                  >
-                    {tag}
-                  </span>
-                </div>
-
-                {gameSubtitle && <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">{gameSubtitle}</div>}
-
-                <div>{x.legs.map((l, idx) => renderLeg(x, l, idx))}</div>
-
-                <div className="text-xs text-slate-500 dark:text-slate-400 mt-3 font-mono-num">
-                  ${x.stake.toFixed(2)} stake at ${(+x.odds).toFixed(2)}
-                </div>
-
-                <div className="flex flex-wrap gap-1.5 mt-3">
-                  <button
-                    onClick={() => onMarkStatus(x.id, 'won')}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Won
-                  </button>
-                  <button
-                    onClick={() => onMarkStatus(x.id, 'lost')}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Lost
-                  </button>
-                  <button
-                    onClick={() => onMarkStatus(x.id, 'pending')}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Pending
-                  </button>
-                  <button
-                    onClick={() => onEditBet(x)}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    onClick={() => onDeleteBet(x)}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-rose-600 dark:text-rose-400"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                bet={x}
+                index={index}
+                lv={x.eid ? liveBoxes[x.eid] : undefined}
+                photosOn={photosOn}
+                isDark={isDark}
+                prefersReduced={prefersReduced}
+                onMarkStatus={onMarkStatus}
+                onEditBet={onEditBet}
+                onDeleteBet={onDeleteBet}
+                onShareBet={onShareBet}
+              />
+            ))}
+          </AnimatePresence>
         </div>
       )}
     </div>

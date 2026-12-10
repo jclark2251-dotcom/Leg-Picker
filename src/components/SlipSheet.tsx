@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Share2 } from 'lucide-react';
 import {
   CandidateLeg,
   GameContext,
@@ -8,12 +10,14 @@ import {
 } from '../types';
 import {
   confidenceOf,
+  estimateMultiWinProb,
   InsightsResult,
   marginOf,
   sgmFactor,
   stakeForMulti,
 } from '../lib/analytics';
 import { getStakePct } from '../lib/storage';
+import { ShareableSlip, slipFromMulti } from '../lib/shareSlip';
 import { PlayerPhoto } from './PlayerPhoto';
 
 interface SlipSheetProps {
@@ -27,9 +31,12 @@ interface SlipSheetProps {
   ctx: GameContext | null;
   insights: InsightsResult | null;
   photosOn: boolean;
+  gameName: string;
+  gameStart: string;
   onClose: () => void;
   onSaveBet: (index: number, stake: number, actualOdds: number) => void;
   onSaveAll: (entries: Array<{ index: number; stake: number; actualOdds: number }>) => void;
+  onShareSlip: (slip: ShareableSlip) => void;
 }
 
 export const SlipSheet: React.FC<SlipSheetProps> = ({
@@ -43,9 +50,12 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   ctx,
   insights,
   photosOn,
+  gameName,
+  gameStart,
   onClose,
   onSaveBet,
   onSaveAll,
+  onShareSlip,
 }) => {
   const [stakes, setStakes] = useState<Record<number, string>>({});
   const [actualOdds, setActualOdds] = useState<Record<number, string>>({});
@@ -65,7 +75,7 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
     setSavedIndexes({});
   }, [open, multis, bets, teams, ctx, insights]);
 
-  if (!open) return null;
+  const shouldReduceMotion = useReducedMotion();
 
   const sgmF = sgmFactor(bets);
   const pricedCount = cands.filter((c) => c.odds >= 1.2).length;
@@ -95,13 +105,31 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="bg-[#f4f5f8] dark:bg-[#0b0e14] w-full max-w-xl rounded-t-3xl sm:rounded-3xl px-4 pt-3 pb-[calc(18px+env(safe-area-inset-bottom))] max-h-[90vh] overflow-y-auto shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800">
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="slip-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: shouldReduceMotion ? 0 : 0.2, ease: 'easeOut' }}
+          className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+        >
+          <motion.div
+            key="slip-panel"
+            initial={shouldReduceMotion ? { opacity: 0 } : { y: '100%', opacity: 0.9 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={shouldReduceMotion ? { opacity: 0 } : { y: '100%', opacity: 0.9 }}
+            transition={
+              shouldReduceMotion
+                ? { duration: 0.05 }
+                : { duration: 0.28, ease: [0.16, 1, 0.3, 1] }
+            }
+            className="bg-[#f4f5f8] dark:bg-[#0b0e14] w-full max-w-xl rounded-t-3xl sm:rounded-3xl px-4 pt-3 pb-[calc(18px+env(safe-area-inset-bottom))] max-h-[90vh] overflow-y-auto shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800 will-change-transform"
+          >
         <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-3.5" />
 
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
@@ -131,14 +159,31 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
 
             {multis.map((m, i) => {
               const cf = confidenceOf(m.legs, teams, ctx, insights);
+              const winProb = estimateMultiWinProb(m.legs, bets);
               const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights);
               const actVal = parseFloat(actualOdds[i] || '');
+              const effectiveOdds = actVal > 0 ? actVal : m.total;
+              const impliedPct = effectiveOdds > 1 ? Math.round((100 / effectiveOdds)) : 0;
               const diffPct =
                 actVal > 0 && Math.abs(actVal - m.total) > 0.005
                   ? actVal < m.total
                     ? `${Math.round((1 - actVal / m.total) * 100)}% below the simple multiply ($${m.total.toFixed(2)})`
                     : `${Math.round((actVal / m.total - 1) * 100)}% above the simple multiply ($${m.total.toFixed(2)})`
                   : '';
+
+              const probToneText =
+                winProb.winPct >= 55
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : winProb.winPct >= 35
+                    ? 'text-[#ff5a1f]'
+                    : 'text-rose-600 dark:text-rose-400';
+
+              const probToneBar =
+                winProb.winPct >= 55
+                  ? 'bg-emerald-500'
+                  : winProb.winPct >= 35
+                    ? 'bg-linear-to-r from-[#ff5a1f] to-[#ff8a3d]'
+                    : 'bg-rose-500';
 
               return (
                 <div
@@ -166,24 +211,67 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                   </div>
 
                   <div className="mt-3 divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {m.legs.map((c, li) => (
-                      <div key={`${c.pid}-${c.stat}-${li}`} className="flex items-center justify-between gap-2 py-2.5">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
-                          <div className="min-w-0">
-                            <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
-                              {c.name}
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                              {c.stat} {c.sel}+ · ${c.odds.toFixed(2)}
+                    {m.legs.map((c, li) => {
+                      const legHist = winProb.perLeg[li];
+                      return (
+                        <div key={`${c.pid}-${c.stat}-${li}`} className="flex items-center justify-between gap-2 py-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                                {c.name}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                                {c.stat} {c.sel}+ · ${c.odds.toFixed(2)}
+                                {legHist && legHist.total > 0 ? ` · ${legHist.hits}/${legHist.total} (${legHist.pct}%)` : ''}
+                              </div>
                             </div>
                           </div>
+                          <span className="text-xs font-semibold font-mono-num text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg shrink-0">
+                            {marginOf(c).toFixed(2)}x
+                          </span>
                         </div>
-                        <span className="text-xs font-semibold font-mono-num text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg shrink-0">
-                          {marginOf(c).toFixed(2)}x
+                      );
+                    })}
+                  </div>
+
+                  {/* Estimated Win Probability Meter */}
+                  <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Est. win probability
+                      </span>
+                      <span className={`text-lg font-extrabold font-mono-num tabular-nums ${probToneText}`}>
+                        {winProb.winPct}%
+                      </span>
+                    </div>
+                    <div
+                      className="h-2.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden mt-1.5"
+                      role="progressbar"
+                      aria-valuenow={winProb.winPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="Estimated multi win probability"
+                    >
+                      <motion.div
+                        initial={shouldReduceMotion ? false : { width: 0 }}
+                        animate={{ width: `${winProb.winPct}%` }}
+                        transition={{
+                          duration: shouldReduceMotion ? 0 : 0.55,
+                          ease: [0.22, 1, 0.36, 1],
+                        }}
+                        className={`h-full rounded-full ${probToneBar}`}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                      <span>Avg leg hit rate: {winProb.avgLegPct}%</span>
+                      {impliedPct > 0 && (
+                        <span>
+                          Book implied: {impliedPct}%
+                          {winProb.winPct > impliedPct ? ` (+${winProb.winPct - impliedPct}% edge)` : ''}
                         </span>
-                      </div>
-                    ))}
+                      )}
+                    </div>
                   </div>
 
                   <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -256,17 +344,40 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                     {diffPct && <div className="text-xs text-slate-500 dark:text-slate-400">{diffPct}</div>}
                   </div>
 
-                  <button
-                    onClick={() => handleSaveOne(i)}
-                    disabled={savedIndexes[i]}
-                    className={`mt-4 w-full min-h-[48px] rounded-2xl font-bold text-base text-white transition-all ${
-                      savedIndexes[i]
-                        ? 'bg-emerald-600 opacity-70 cursor-default'
-                        : 'bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98]'
-                    }`}
-                  >
-                    {savedIndexes[i] ? 'Saved ✓' : 'Save this bet'}
-                  </button>
+                  <div className="mt-4 flex items-center gap-2">
+                    <button
+                      onClick={() => handleSaveOne(i)}
+                      disabled={savedIndexes[i]}
+                      className={`flex-1 min-h-[48px] rounded-2xl font-bold text-base text-white transition-all ${
+                        savedIndexes[i]
+                          ? 'bg-emerald-600 opacity-70 cursor-default'
+                          : 'bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98]'
+                      }`}
+                    >
+                      {savedIndexes[i] ? 'Saved ✓' : 'Save this bet'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onShareSlip(
+                          slipFromMulti(m, {
+                            gameName,
+                            gameStart,
+                            stake: parseFloat(stakes[i] || '0') || 0,
+                            actualOdds: parseFloat(actualOdds[i] || '') || m.total,
+                            confidenceTier: cf.tier,
+                            label: m.manual ? 'Your multi' : multis.length > 1 ? `Multi ${i + 1}` : 'Suggested multi',
+                          })
+                        )
+                      }
+                      aria-label="Share multi slip"
+                      className="min-h-[48px] px-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-800 dark:text-slate-100 font-semibold text-sm inline-flex items-center justify-center gap-1.5 active:scale-[0.97] transition-transform shrink-0"
+                    >
+                      <Share2 className="w-4 h-4 text-[#ff5a1f]" />
+                      <span>Share</span>
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -294,7 +405,9 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
         >
           Close
         </button>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };
