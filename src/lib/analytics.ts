@@ -1,0 +1,422 @@
+import {
+  CandidateLeg,
+  GameContext,
+  MultiSlip,
+  SavedBet,
+  SavedLeg,
+  StatKey,
+  TeamInfo,
+} from '../types';
+import { addDays, auDay, betDay } from './dates';
+import {
+  getActiveBets,
+  getStakePct,
+  getStartingBankroll,
+  isConfSizeOn,
+  isLearnOn,
+} from './storage';
+
+export function marginOf(c: CandidateLeg): number {
+  return Math.min(...c.n, ...c.w) / c.sel;
+}
+
+export function streakOf(c: CandidateLeg): number {
+  let k = 0;
+  const v = c.v || [];
+  while (k < v.length && v[k] >= c.sel) k++;
+  return k;
+}
+
+export const plOf = (x: SavedBet): number =>
+  x.status === 'won' ? x.stake * (x.odds - 1) : x.status === 'lost' ? -x.stake : 0;
+
+export function getMoneySummary(bets: SavedBet[]): { bal: number; risk: number } {
+  let pl = 0;
+  let risk = 0;
+  bets.forEach((x) => {
+    if (x.status === 'won') pl += x.stake * (x.odds - 1);
+    else if (x.status === 'lost') pl -= x.stake;
+    else if (x.status === 'pending') risk += x.stake;
+  });
+  return { bal: getStartingBankroll() + pl, risk };
+}
+
+export function getSettledSorted(bets: SavedBet[]): SavedBet[] {
+  return bets
+    .filter((x) => x.status === 'won' || x.status === 'lost')
+    .sort((a, b) => new Date(a.start || a.id).getTime() - new Date(b.start || b.id).getTime());
+}
+
+export function getBalancePoints(bets: SavedBet[]): Array<{ v: number }> {
+  let bal = getStartingBankroll();
+  const pts = [{ v: bal }];
+  getSettledSorted(bets).forEach((x) => {
+    bal += plOf(x);
+    pts.push({ v: bal });
+  });
+  return pts;
+}
+
+export function getRunStats(settled: SavedBet[]): {
+  bw: number;
+  bl: number;
+  dd: number;
+  best: { p: number } | null;
+  worst: { p: number } | null;
+} {
+  let w = 0;
+  let l = 0;
+  let bw = 0;
+  let bl = 0;
+  let bal = 0;
+  let peak = 0;
+  let dd = 0;
+  let best: { p: number } | null = null;
+  let worst: { p: number } | null = null;
+
+  settled.forEach((x) => {
+    const p = plOf(x);
+    bal += p;
+    peak = Math.max(peak, bal);
+    dd = Math.max(dd, peak - bal);
+    if (x.status === 'won') {
+      w++;
+      l = 0;
+      bw = Math.max(bw, w);
+      if (!best || p > best.p) best = { p };
+    } else {
+      l++;
+      w = 0;
+      bl = Math.max(bl, l);
+      if (!worst || p < worst.p) worst = { p };
+    }
+  });
+  return { bw, bl, dd, best, worst };
+}
+
+export function buildPlayerStatHistory(bets: SavedBet[]): Record<string, { n: number; w: number }> {
+  const H: Record<string, { n: number; w: number }> = {};
+  bets.forEach((x) =>
+    x.legs.forEach((l) => {
+      if (l.res !== true && l.res !== false) return;
+      const key = `${l.pid}|${l.stat}`;
+      const h = H[key] || (H[key] = { n: 0, w: 0 });
+      h.n++;
+      if (l.res) h.w++;
+    })
+  );
+  return H;
+}
+
+const OLAB = ['Legs priced $1.20 to $1.39', 'Legs priced $1.40 to $1.69', 'Legs priced $1.70 and over'];
+const KLAB = ['Streak under 6', 'Streak 6 to 9', 'Streak 10 to 14', 'Streak 15 or more'];
+const MLAB = ['Margin under 1.15x', 'Margin 1.15x to 1.39x', 'Margin 1.4x to 1.79x', 'Margin 1.8x and over'];
+const ob = (o: number) => (o < 1.4 ? 0 : o < 1.7 ? 1 : 2);
+const kb = (k: number) => (k < 6 ? 0 : k < 10 ? 1 : k < 15 ? 2 : 3);
+const mb = (m: number) => (m < 1.15 ? 0 : m < 1.4 ? 1 : m < 1.8 ? 2 : 3);
+
+export function legKeys(
+  l: { stat: StatKey; odds: number },
+  k?: number | null,
+  m?: number | null
+): Array<[string, string]> {
+  const a: Array<[string, string]> = [[`stat|${l.stat}`, `${l.stat} legs`]];
+  if (l.odds > 0) a.push([`odds|${ob(l.odds)}`, OLAB[ob(l.odds)]]);
+  if (k != null) a.push([`streak|${kb(k)}`, KLAB[kb(k)]]);
+  if (m != null) a.push([`margin|${mb(m)}`, MLAB[mb(m)]]);
+  return a;
+}
+
+export interface InsightRow {
+  k: string;
+  lab: string;
+  n: number;
+  hit: number;
+  imp: number;
+  e: number;
+}
+
+export interface InsightsResult {
+  map: Record<string, InsightRow>;
+  bad: InsightRow[];
+  good: InsightRow[];
+}
+
+export function computeInsights(bets: SavedBet[]): InsightsResult {
+  const Gs: Record<string, { lab: string; n: number; w: number; imp: number }> = {};
+  const P: Record<string, { lab: string; n: number; w: number; imp: number }> = {};
+
+  bets.forEach((x) =>
+    x.legs.forEach((l) => {
+      if (l.res !== true && l.res !== false) return;
+      legKeys(l, l.k, l.m).forEach(([k, lab]) => {
+        const g = Gs[k] || (Gs[k] = { lab, n: 0, w: 0, imp: 0 });
+        g.n++;
+        if (l.res) g.w++;
+        g.imp += 1 / l.odds;
+      });
+      const pk = `p|${l.pid}|${l.stat}`;
+      const p = P[pk] || (P[pk] = { lab: `${l.name} ${l.stat}`, n: 0, w: 0, imp: 0 });
+      p.n++;
+      if (l.res) p.w++;
+      p.imp += 1 / l.odds;
+    })
+  );
+
+  const o: InsightsResult = { map: {}, bad: [], good: [] };
+  const add = (
+    k: string,
+    g: { lab: string; n: number; w: number; imp: number },
+    min: number,
+    badE: number,
+    goodE: number
+  ) => {
+    if (g.n < min) return;
+    const e = g.w / g.n - g.imp / g.n;
+    const r: InsightRow = {
+      k,
+      lab: g.lab,
+      n: g.n,
+      hit: Math.round((100 * g.w) / g.n),
+      imp: Math.round((100 * g.imp) / g.n),
+      e,
+    };
+    if (e <= badE) {
+      o.bad.push(r);
+      o.map[k] = r;
+    } else if (e >= goodE) {
+      o.good.push(r);
+    }
+  };
+
+  Object.entries(Gs).forEach(([k, g]) => add(k, g, 8, -0.1, 0.08));
+  Object.entries(P).forEach(([k, g]) => add(k, g, 4, -0.15, 0.15));
+  o.bad.sort((a, b) => a.e - b.e);
+  o.good.sort((a, b) => b.e - a.e);
+  return o;
+}
+
+export function getCandidateFlags(c: CandidateLeg, ins: InsightsResult | null): InsightRow[] {
+  if (!ins) return [];
+  const ks = legKeys(c, c.v ? streakOf(c) : null, c.v ? marginOf(c) : null).map((x) => x[0]);
+  ks.push(`p|${c.pid}|${c.stat}`);
+  return ks.map((k) => ins.map[k]).filter((v): v is InsightRow => Boolean(v));
+}
+
+export function sgmFactor(bets: SavedBet[]): number {
+  const r = bets.filter((x) => (x.calc || 0) > 0 && x.odds > 0).map((x) => x.odds / (x.calc || 1));
+  return r.length < 3 ? 1 : Math.min(1, Math.max(0.6, r.reduce((a, b) => a + b, 0) / r.length));
+}
+
+export function targetPrice(bets: SavedBet[]): number {
+  return 2.5 / sgmFactor(bets);
+}
+
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+
+export function oppDefRatio(c: CandidateLeg, teams: TeamInfo[], ctx: GameContext | null): number | null {
+  if (!ctx?.def) return null;
+  const opp = teams.find((t) => t.abbr !== c.team)?.abbr;
+  const d = opp && ctx.def[opp]?.[c.stat];
+  return d ? d.r : null;
+}
+
+export function legScore(
+  c: CandidateLeg,
+  teams: TeamInfo[],
+  ctx: GameContext | null,
+  ins: InsightsResult | null
+): number {
+  let sc = 55 * clamp((marginOf(c) - 1) / 0.6, 0, 1) + 30 * clamp((streakOf(c) - 5) / 10, 0, 1);
+  if (c.small) sc -= 10;
+  sc -= Math.min(30, 15 * getCandidateFlags(c, ins).length);
+  if (c.inj && !/out/i.test(c.inj)) sc -= 10;
+  const r = oppDefRatio(c, teams, ctx);
+  if (r != null) sc += r >= 1.05 ? 5 : r <= 0.95 ? -5 : 0;
+  if (ctx) {
+    if (ctx.b2b[c.team]) sc -= 5;
+    if (ctx.spread != null && ctx.spread >= 10) sc -= 5;
+  }
+  return clamp(sc, 0, 100);
+}
+
+export function confidenceOf(
+  legs: CandidateLeg[],
+  teams: TeamInfo[],
+  ctx: GameContext | null,
+  ins: InsightsResult | null
+): { score: number; tier: 'High' | 'Medium' | 'Low' } {
+  const sc = legs.map((l) => legScore(l, teams, ctx, ins));
+  const mean = sc.reduce((a, b) => a + b, 0) / sc.length;
+  const score = 0.6 * mean + 0.4 * Math.min(...sc);
+  return {
+    score,
+    tier: score >= 60 ? 'High' : score >= 35 ? 'Medium' : 'Low',
+  };
+}
+
+export function stakeForMulti(
+  legs: CandidateLeg[],
+  totalMultis: number,
+  bets: SavedBet[],
+  teams: TeamInfo[],
+  ctx: GameContext | null,
+  ins: InsightsResult | null
+): { stake: number; mult: number; cf: { score: number; tier: 'High' | 'Medium' | 'Low' } } | null {
+  if (!getStartingBankroll()) return null;
+  const bal = getMoneySummary(bets).bal;
+  const cf = confidenceOf(legs, teams, ctx, ins);
+  const pctVal = getStakePct();
+  const base = (bal * pctVal) / 100 / (totalMultis || 1);
+  const mult = isConfSizeOn() ? clamp(0.5 + (cf.score - 20) / 60, 0.5, 1.5) : 1;
+  const cap = (bal * pctVal * 1.5) / 100;
+  return {
+    stake: Math.max(1, Math.round(Math.min(base * mult, cap))),
+    mult,
+    cf,
+  };
+}
+
+function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): MultiSlip | null {
+  const s: CandidateLeg[] = [];
+  const used = new Set<string>();
+  let p = 1;
+  for (const c of pool) {
+    if (s.length === 4) break;
+    if (!relax && used.has(c.name)) continue;
+    s.push(c);
+    used.add(c.name);
+    p *= c.odds;
+    if (s.length >= 3 && p >= target) break;
+  }
+  while (p < target && s.length) {
+    const lo = s.reduce((a, b) => (a.odds < b.odds ? a : b));
+    const rest = pool.filter((c) => !s.includes(c) && (relax || !s.some((x) => x !== lo && x.name === c.name)));
+    if (!rest.length) break;
+    const hi = rest.reduce((a, b) => (a.odds > b.odds ? a : b));
+    if (hi.odds <= lo.odds) break;
+    s[s.indexOf(lo)] = hi;
+    p = s.reduce((a, c) => a * c.odds, 1);
+  }
+  return s.length >= 3
+    ? { legs: s, total: p, same: new Set(s.map((c) => c.name)).size < s.length }
+    : null;
+}
+
+export function buildAutoMultis(
+  cands: CandidateLeg[],
+  desiredCount: number,
+  bets: SavedBet[],
+  ins: InsightsResult | null
+): { multis: MultiSlip[]; skippedCount: number } {
+  const learn = isLearnOn();
+  const target = targetPrice(bets);
+  let pool = cands
+    .filter((c) => c.odds >= 1.2 && !/out/i.test(c.inj || '') && !(learn && getCandidateFlags(c, ins).length))
+    .sort(
+      (a, b) =>
+        Number(Boolean(a.small)) - Number(Boolean(b.small)) ||
+        Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
+        streakOf(b) - streakOf(a) ||
+        marginOf(b) - marginOf(a)
+    );
+
+  const multis: MultiSlip[] = [];
+  while (multis.length < desiredCount) {
+    const m = makeSingleMulti(pool, false, target) || makeSingleMulti(pool, true, target);
+    if (!m) break;
+    multis.push(m);
+    pool = pool.filter((c) => !m.legs.includes(c));
+  }
+  const skippedCount = learn ? cands.filter((c) => c.odds >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
+  return { multis, skippedCount };
+}
+
+export interface WeekSummary {
+  ws: string;
+  we: string;
+  bets: SavedBet[];
+  st: SavedBet[];
+  won: number;
+  staked: number;
+  pl: number;
+  legs: SavedLeg[];
+  gs: Array<{ lab: string; n: number; hit: number; imp: number; e: number }>;
+  pend: number;
+}
+
+export function getWeekData(ws: string, allBets: SavedBet[]): WeekSummary {
+  const we = addDays(ws, 6);
+  const bets = allBets.filter((x) => {
+    const d = betDay(x.start, x.id);
+    return d >= ws && d <= we;
+  });
+  const st = bets.filter((x) => x.status === 'won' || x.status === 'lost');
+  const legs: SavedLeg[] = [];
+  bets.forEach((x) =>
+    x.legs.forEach((l) => {
+      if (l.res === true || l.res === false) legs.push(l);
+    })
+  );
+  const grp: Record<string, { lab: string; n: number; w: number; i: number }> = {};
+  legs.forEach((l) =>
+    legKeys(l, l.k, l.m)
+      .slice(0, 2)
+      .forEach(([k, lab]) => {
+        const g = grp[k] || (grp[k] = { lab, n: 0, w: 0, i: 0 });
+        g.n++;
+        if (l.res) g.w++;
+        g.i += 1 / l.odds;
+      })
+  );
+  const gs = Object.values(grp)
+    .filter((g) => g.n >= 3)
+    .map((g) => ({ lab: g.lab, n: g.n, hit: g.w / g.n, imp: g.i / g.n, e: g.w / g.n - g.i / g.n }))
+    .sort((a, b) => b.e - a.e);
+
+  return {
+    ws,
+    we,
+    bets,
+    st,
+    won: st.filter((x) => x.status === 'won').length,
+    staked: st.reduce((a, x) => a + x.stake, 0),
+    pl: st.reduce((a, x) => a + plOf(x), 0),
+    legs,
+    gs,
+    pend: bets.filter((x) => x.status === 'pending').length,
+  };
+}
+
+export function buildBetsCsv(bets: SavedBet[]): string | null {
+  const q = (v: unknown) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+  const rows: Array<Array<unknown>> = [
+    ['Date', 'Game', 'Status', 'Stake', 'Odds', 'Profit', 'Player', 'Stat', 'Line', 'Leg odds', 'Leg result', 'Actual', 'Streak', 'Margin'],
+  ];
+  bets
+    .slice()
+    .reverse()
+    .forEach((x) => {
+      const pr = plOf(x);
+      x.legs.forEach((l, i) =>
+        rows.push([
+          auDay(new Date(x.start || x.id)),
+          x.game,
+          x.status,
+          i ? '' : x.stake,
+          i ? '' : x.odds,
+          i ? '' : pr.toFixed(2),
+          l.name,
+          l.stat,
+          l.line,
+          l.odds,
+          l.res === true ? 'hit' : l.res === false ? 'miss' : l.res === 'void' ? 'void' : 'pending',
+          l.act ?? '',
+          l.k ?? '',
+          l.m ?? '',
+        ])
+      );
+    });
+  if (rows.length === 1) return null;
+  return rows.map((r) => r.map(q).join(',')).join('\n');
+}

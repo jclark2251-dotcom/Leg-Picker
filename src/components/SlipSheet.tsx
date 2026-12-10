@@ -1,0 +1,300 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CandidateLeg,
+  GameContext,
+  MultiSlip,
+  SavedBet,
+  TeamInfo,
+} from '../types';
+import {
+  confidenceOf,
+  InsightsResult,
+  marginOf,
+  sgmFactor,
+  stakeForMulti,
+} from '../lib/analytics';
+import { getStakePct } from '../lib/storage';
+import { PlayerPhoto } from './PlayerPhoto';
+
+interface SlipSheetProps {
+  open: boolean;
+  multis: MultiSlip[];
+  requestedCount: number;
+  skippedCount: number;
+  cands: CandidateLeg[];
+  bets: SavedBet[];
+  teams: TeamInfo[];
+  ctx: GameContext | null;
+  insights: InsightsResult | null;
+  photosOn: boolean;
+  onClose: () => void;
+  onSaveBet: (index: number, stake: number, actualOdds: number) => void;
+  onSaveAll: (entries: Array<{ index: number; stake: number; actualOdds: number }>) => void;
+}
+
+export const SlipSheet: React.FC<SlipSheetProps> = ({
+  open,
+  multis,
+  requestedCount,
+  skippedCount,
+  cands,
+  bets,
+  teams,
+  ctx,
+  insights,
+  photosOn,
+  onClose,
+  onSaveBet,
+  onSaveAll,
+}) => {
+  const [stakes, setStakes] = useState<Record<number, string>>({});
+  const [actualOdds, setActualOdds] = useState<Record<number, string>>({});
+  const [savedIndexes, setSavedIndexes] = useState<Record<number, boolean>>({});
+
+  useEffect(() => {
+    if (!open) return;
+    const initStakes: Record<number, string> = {};
+    const initOdds: Record<number, string> = {};
+    multis.forEach((m, i) => {
+      const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights);
+      initStakes[i] = sg?.stake ? String(sg.stake) : '';
+      initOdds[i] = m.total.toFixed(2);
+    });
+    setStakes(initStakes);
+    setActualOdds(initOdds);
+    setSavedIndexes({});
+  }, [open, multis, bets, teams, ctx, insights]);
+
+  if (!open) return null;
+
+  const sgmF = sgmFactor(bets);
+  const pricedCount = cands.filter((c) => c.odds >= 1.2).length;
+  const underCount = cands.filter((c) => c.odds > 0 && c.odds < 1.2).length;
+  const isManual = Boolean(multis[0]?.manual);
+
+  const handleSaveOne = (i: number) => {
+    const m = multis[i];
+    if (!m || savedIndexes[i]) return;
+    const st = parseFloat(stakes[i] || '0') || 0;
+    const od = parseFloat(actualOdds[i] || '') || m.total;
+    setSavedIndexes((prev) => ({ ...prev, [i]: true }));
+    onSaveBet(i, st, od);
+  };
+
+  const handleSaveAll = () => {
+    const entries = multis
+      .map((m, i) => ({
+        index: i,
+        stake: parseFloat(stakes[i] || '0') || 0,
+        actualOdds: parseFloat(actualOdds[i] || '') || m.total,
+      }))
+      .filter((e) => !savedIndexes[e.index]);
+    if (entries.length) {
+      onSaveAll(entries);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="bg-[#f4f5f8] dark:bg-[#0b0e14] w-full max-w-xl rounded-t-3xl sm:rounded-3xl px-4 pt-3 pb-[calc(18px+env(safe-area-inset-bottom))] max-h-[90vh] overflow-y-auto shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800">
+        <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-3.5" />
+
+        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+          {isManual ? 'Your slip' : multis.length > 1 ? `${multis.length} multis` : 'Suggested slip'}
+        </h2>
+
+        {skippedCount > 0 && !isManual && (
+          <p className="text-xs text-slate-500 dark:text-slate-400 px-1 mb-2.5">
+            {skippedCount} leg{skippedCount > 1 ? 's were' : ' was'} skipped because your history says to avoid{' '}
+            {skippedCount > 1 ? 'them' : 'it'}. You can turn this off in Settings.
+          </p>
+        )}
+
+        {!multis.length ? (
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300">
+            You have {pricedCount} leg{pricedCount === 1 ? '' : 's'} priced at $1.20 or more
+            {underCount > 0 ? ` (${underCount} under $1.20 left out)` : ''}. A multi needs at least 3.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {multis.length < requestedCount && (
+              <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300">
+                Only enough priced legs for {multis.length} multi{multis.length > 1 ? 's' : ''}. Each needs 3–4 legs
+                from different players, and no leg is used twice. Price more legs to get more.
+              </div>
+            )}
+
+            {multis.map((m, i) => {
+              const cf = confidenceOf(m.legs, teams, ctx, insights);
+              const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights);
+              const actVal = parseFloat(actualOdds[i] || '');
+              const diffPct =
+                actVal > 0 && Math.abs(actVal - m.total) > 0.005
+                  ? actVal < m.total
+                    ? `${Math.round((1 - actVal / m.total) * 100)}% below the simple multiply ($${m.total.toFixed(2)})`
+                    : `${Math.round((actVal / m.total - 1) * 100)}% above the simple multiply ($${m.total.toFixed(2)})`
+                  : '';
+
+              return (
+                <div
+                  key={i}
+                  className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {m.manual ? 'Your multi' : multis.length > 1 ? `Multi ${i + 1}` : 'Slip'}
+                    </span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
+                      {m.legs.length} legs ·{' '}
+                      <strong
+                        className={
+                          cf.tier === 'High'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : cf.tier === 'Low'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-slate-900 dark:text-slate-100'
+                        }
+                      >
+                        {cf.tier} confidence
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="mt-3 divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {m.legs.map((c, li) => (
+                      <div key={`${c.pid}-${c.stat}-${li}`} className="flex items-center justify-between gap-2 py-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                              {c.name}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                              {c.stat} {c.sel}+ · ${c.odds.toFixed(2)}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-xs font-semibold font-mono-num text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg shrink-0">
+                          {marginOf(c).toFixed(2)}x
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Combined</div>
+                    <div className="text-3xl font-extrabold tracking-tight text-emerald-600 dark:text-emerald-400 font-mono-num">
+                      ${m.total.toFixed(2)}
+                    </div>
+                    {sgmF < 1 && (
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        Est. Sportsbet price about ${(m.total * sgmF).toFixed(2)}. Your multis pay{' '}
+                        {Math.round(sgmF * 100)}% of the simple multiply.
+                      </div>
+                    )}
+                    {m.total * sgmF < 2.5 && (
+                      <div className="text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1">
+                        Likely under $2.50 once Sportsbet prices it. Raise a line or swap a leg.
+                      </div>
+                    )}
+                    {m.same && (
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        Includes one player twice with different stats, so those legs are linked.
+                      </div>
+                    )}
+                    {m.manual && m.legs.some((c) => c.odds < 1.2) && (
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        Includes a leg under $1.20.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="text-sm text-slate-600 dark:text-slate-400" htmlFor={`stk-${i}`}>
+                        Stake $
+                      </label>
+                      <input
+                        id={`stk-${i}`}
+                        type="number"
+                        inputMode="decimal"
+                        placeholder="0"
+                        value={stakes[i] ?? ''}
+                        onChange={(e) => setStakes((p) => ({ ...p, [i]: e.target.value }))}
+                        className="w-32 h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-3 text-base font-semibold font-mono-num text-right text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
+                      />
+                    </div>
+                    {sg && (
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        Suggested ${sg.stake}: {getStakePct()}% of your balance
+                        {multis.length > 1 ? `, split across ${multis.length} multis` : ''}
+                        {sg.mult !== 1
+                          ? `, ${sg.mult > 1 ? 'raised' : 'cut'} to ${sg.mult.toFixed(1)}x for ${sg.cf.tier.toLowerCase()} confidence`
+                          : ''}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="text-sm text-slate-600 dark:text-slate-400" htmlFor={`aod-${i}`}>
+                        Actual odds
+                      </label>
+                      <input
+                        id={`aod-${i}`}
+                        type="number"
+                        inputMode="decimal"
+                        step="0.01"
+                        value={actualOdds[i] ?? ''}
+                        onChange={(e) => setActualOdds((p) => ({ ...p, [i]: e.target.value }))}
+                        className="w-32 h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-3 text-base font-semibold font-mono-num text-right text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
+                      />
+                    </div>
+                    {diffPct && <div className="text-xs text-slate-500 dark:text-slate-400">{diffPct}</div>}
+                  </div>
+
+                  <button
+                    onClick={() => handleSaveOne(i)}
+                    disabled={savedIndexes[i]}
+                    className={`mt-4 w-full min-h-[48px] rounded-2xl font-bold text-base text-white transition-all ${
+                      savedIndexes[i]
+                        ? 'bg-emerald-600 opacity-70 cursor-default'
+                        : 'bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98]'
+                    }`}
+                  >
+                    {savedIndexes[i] ? 'Saved ✓' : 'Save this bet'}
+                  </button>
+                </div>
+              );
+            })}
+
+            <p className="text-xs text-slate-500 dark:text-slate-400 px-1">
+              Simple multiply. Sportsbet&apos;s same game multi price can differ. The x number shows how far the
+              weakest recent game sat above the line. Legs are ranked by that margin, and a longer streak wins a close
+              call.
+            </p>
+
+            {multis.length > 1 && (
+              <button
+                onClick={handleSaveAll}
+                className="w-full min-h-[50px] rounded-2xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-base shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98] transition-transform"
+              >
+                Save all multis
+              </button>
+            )}
+          </div>
+        )}
+
+        <button
+          onClick={onClose}
+          className="mt-3 w-full min-h-[48px] rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 font-semibold text-sm active:scale-[0.98] transition-transform"
+        >
+          Close
+        </button>
+      </div>
+    </div>
+  );
+};

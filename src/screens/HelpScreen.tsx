@@ -1,0 +1,403 @@
+import React from 'react';
+import { ChevronRight } from 'lucide-react';
+
+interface HelpScreenProps {
+  logs: string[];
+  onClearLogs: () => void;
+}
+
+export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => {
+  const detailsCls =
+    'rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden group';
+  const summaryCls =
+    'list-none cursor-pointer px-4 py-3.5 font-semibold text-[15px] text-slate-900 dark:text-white flex items-center justify-between gap-2';
+  const bodyCls = 'px-4 pb-4 text-sm leading-relaxed text-slate-600 dark:text-slate-300 space-y-2';
+
+  return (
+    <div className="space-y-2.5 max-w-2xl mx-auto">
+      <div className="text-xs text-slate-500 dark:text-slate-400 px-1 mb-1">Tap a topic to open it.</div>
+
+      <details open className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Quick start: your daily routine</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ol className="list-decimal pl-5 space-y-1.5">
+            <li>
+              <strong>Home</strong> shows today&apos;s games in Sydney time. Tap one, or use the <strong>Picks</strong>{' '}
+              tab.
+            </li>
+            <li>
+              <strong>Who&apos;s out:</strong> red names are ruled out by ESPN. Tap anyone else who is out. Dashed names
+              are questionable, so tap them to treat them as out.
+            </li>
+            <li>
+              Tap <strong>Find legs</strong>. The page checks every player&apos;s recent games.
+            </li>
+            <li>
+              On <strong>Legs</strong>, tap <strong>Get odds</strong> or type Sportsbet&apos;s odds by hand. Leave
+              odds blank for legs Sportsbet doesn&apos;t offer.
+            </li>
+            <li>
+              Tap <strong>Build</strong> for automatic multis, or tap <strong>+ Add</strong> on legs and then{' '}
+              <strong>Build from my picks</strong>.
+            </li>
+            <li>
+              Enter your stake and Sportsbet&apos;s real price, then tap <strong>Save this bet</strong>. Place the bet
+              in Sportsbet yourself.
+            </li>
+            <li>
+              Follow it on the <strong>Bets</strong> tab. It settles on its own when the game ends.
+            </li>
+          </ol>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Who&apos;s out and Find legs</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            For every player, the page checks his last 5 games, and his last 5 games with your out players missing. A leg
+            only shows if he cleared the line in all of them.
+          </p>
+          <p>Lines checked: points 10 to 25, assists 2 to 8, rebounds 2 to 8, threes 1 to 3.</p>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Flag when fewer games:</strong> players with fewer games without your out players than this get a
+              &quot;small sample&quot; tag instead of being hidden.
+            </li>
+            <li>
+              <strong>Minimum minutes:</strong> set to Any to include bench players. Raise it to cut them out.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Reading a leg card</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Line buttons:</strong> swipe sideways. These are the lines he cleared every time. The darkest one
+              is selected.
+            </li>
+            <li>
+              <strong>Last 5 / Out:</strong> his stat in each recent game, and in games with your out players missing.
+            </li>
+            <li>
+              <strong>🔥 streak:</strong> games in a row at that line. It shows from 6, and turns green at your streak
+              setting (10 by default).
+            </li>
+            <li>
+              <strong>Amber or red tags:</strong> questionable or ruled out, back-to-back, or blowout risk (a spread of
+              10 or more).
+            </li>
+            <li>
+              <strong>&quot;BOS allow +18% PTS&quot;:</strong> how the opponent&apos;s defence compares with a typical
+              team. Green is soft, red is tough.
+            </li>
+            <li>
+              <strong>History:</strong> your own past results on that kind of leg. Red means it has been losing for you.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Odds and credits</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            Add your Odds API key under <strong>Settings → Odds API key</strong>. Then tap <strong>Get odds</strong> on
+            the Legs screen and pick a bookmaker from the dropdown. Prices fill in for matching lines, and you can still
+            edit them.
+          </p>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>Each tap uses about 4 credits (one per stat). The free plan has 500 a month, so tap once per game.</li>
+            <li>Switching bookmaker is free. It reuses the prices already downloaded.</li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Building multis</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            <strong>Automatic:</strong> choose 1 to 5 multis next to <strong>Build</strong>. Each gets 3 to 4 legs,
+            none under $1.20, aiming for $2.50 or more combined. The strongest legs go in first, and a longer streak
+            wins a close call.
+          </p>
+          <p>
+            Players ruled out are skipped, and so are legs your history says to avoid (you can turn that off in
+            Settings). After you have saved 3 bets, the target allows for Sportsbet&apos;s usual price cut.
+          </p>
+          <p>
+            <strong>Manual:</strong> tap <strong>+ Add</strong> on any legs, from any tab, then{' '}
+            <strong>Build from my picks</strong>. There are no limits, just warnings.
+          </p>
+          <p>
+            On the slip, check the stake and type Sportsbet&apos;s actual price, then <strong>Save this bet</strong>.
+            With several multis, <strong>Save all multis</strong> saves them together.
+          </p>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Confidence and stake sizing</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            Each multi gets a High, Medium or Low confidence rating. It looks at margins above the line, streaks, small
+            samples, injuries, defence, back-to-backs and your own history, and the weakest leg counts extra.
+          </p>
+          <p>
+            With a bankroll set, the suggested stake runs from half to one and a half times your normal stake, depending
+            on confidence. It is capped at 1.5 times your stake percentage. Turn this off in Settings for flat stakes.
+          </p>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Saving and tracking bets</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              The <strong>Bets</strong> tab updates every 45 seconds while the app is open. A leg turns 🟢 once it hits,
+              with a progress bar until then.
+            </li>
+            <li>
+              The tag reads <strong>LIVE 1/2</strong> while games run, and <strong>ALL HIT</strong> when every leg is
+              in.
+            </li>
+            <li>
+              When the game ends the bet settles by itself. Tap <strong>Check results</strong> to do it now. ✅ is a
+              hit, ❌ a miss, with the real number.
+            </li>
+            <li>
+              ⚪ means a player did not play, so Sportsbet usually removes the leg. Tap <strong>Edit</strong> and enter
+              the real odds.
+            </li>
+            <li>
+              <strong>Won, Lost, Pending, Edit, Delete</strong> let you fix anything by hand.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Stats explained</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Balance over time:</strong> your balance after each settled bet, with best and worst runs.
+            </li>
+            <li>
+              <strong>vs odds:</strong> your hit rate minus the chance the odds implied. Above zero means you beat the
+              price.
+            </li>
+            <li>
+              <strong>What your results suggest:</strong> groups of legs that keep losing or winning for you, once there
+              are enough legs.
+            </li>
+            <li>
+              <strong>Price check:</strong> how much Sportsbet pays compared with simply multiplying the legs.
+            </li>
+            <li>
+              <strong>By stat, odds, streak, margin, confidence:</strong> where your wins come from. Small samples are
+              noisy, so wait for about 20 legs before trusting them.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Bankroll and staking</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            Set your starting bankroll and stake percentage under <strong>Settings → Bankroll</strong>. Your balance is
+            your starting bankroll plus settled profit and loss. Top-ups are not counted, so change the starting
+            bankroll if you add funds.
+          </p>
+          <p>Home shows your balance and how much is at risk on pending bets.</p>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Alerts, notifications and the digest</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>In-app alerts:</strong> a banner and beep when a leg hits or a bet settles, while the app is open.
+            </li>
+            <li>
+              <strong>Phone notifications (no extra app):</strong> tap{' '}
+              <strong>Phone notifications</strong> in Settings after adding Leg Picker to your Home Screen (iOS 16.4+ or
+              Android/Desktop). Native OS notifications fire while the app is open.
+            </li>
+            <li>
+              <strong>Background alerts without ntfy:</strong> iOS pauses web apps when closed. To get alerts on your
+              lock screen while the app is closed without installing ntfy, add your email address to{' '}
+              <code>ALERT_EMAIL</code> (or a Discord/Slack webhook to <code>WEBHOOK_URL</code>) in your Google Apps
+              Script.
+            </li>
+            <li>
+              <strong>Morning digest:</strong> sent at 8am Sydney time with today&apos;s games, hot streaks and an
+              injury watch. Tap <strong>Send morning digest now</strong> in Settings to test it.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Home: hot streaks and weekly review</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <p>
+            <strong>Hot streaks:</strong> tap <strong>Scan today&apos;s games</strong>. It lists players who cleared a
+            line 5, 7, 10 or 15 games in a row, with the highest line each one cleared. Tap a player to open his game.
+          </p>
+          <p>
+            <strong>Weekly review:</strong> tap the card to open it. It covers last week or this week, with your
+            results, best and weakest groups and tips. It opens by itself on Mondays.
+          </p>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Sync, backup and export</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Google Sheet:</strong> Settings → Google Sheet. Paste your web app URL and secret word, and your
+              bets sync across devices.
+            </li>
+            <li>
+              <strong>Copy backup / Restore:</strong> copies everything as text you can paste into Notes, and puts it
+              back later.
+            </li>
+            <li>
+              <strong>Export bets (CSV):</strong> one row per leg, for a spreadsheet.
+            </li>
+            <li>The Home Screen app and Safari store data separately. Back up before deleting the app.</li>
+          </ul>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Troubleshooting</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Games won&apos;t load:</strong> check your connection and tap ↻. ESPN is sometimes down for a few
+              minutes.
+            </li>
+            <li>
+              <strong>A game is missing:</strong> dates use Sydney time. A game that tips off tomorrow Sydney time shows
+              tomorrow.
+            </li>
+            <li>
+              <strong>&quot;No legs hit every game&quot;:</strong> untick a player from the out list and set minimum
+              minutes to Any.
+            </li>
+            <li>
+              <strong>Get odds fails:</strong> check the key in Settings. The game&apos;s props may not be posted yet,
+              or your credits may be used up.
+            </li>
+            <li>
+              <strong>Logos or photos missing:</strong> they come from ESPN and are hidden if they can&apos;t load.
+              Photos can be turned off in Settings.
+            </li>
+            <li>
+              <strong>A bet won&apos;t settle:</strong> wait for ESPN&apos;s final box score, then tap Check results.
+              Otherwise tap Won or Lost.
+            </li>
+          </ul>
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Debug log (send me this if something looks wrong):
+              </span>
+              {logs.length > 0 && (
+                <button onClick={onClearLogs} className="text-xs font-semibold text-[#ff5a1f]">
+                  Clear
+                </button>
+              )}
+            </div>
+            <pre className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-all">
+              {logs.length ? logs.join('\n') : 'No errors logged.'}
+            </pre>
+          </div>
+        </div>
+      </details>
+
+      <details className={detailsCls}>
+        <summary className={summaryCls}>
+          <span>Glossary</span>
+          <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+        </summary>
+        <div className={bodyCls}>
+          <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Margin:</strong> his weakest recent game divided by the line. 1.5x means even his worst game
+              cleared it by half.
+            </li>
+            <li>
+              <strong>Streak:</strong> games in a row he cleared the line.
+            </li>
+            <li>
+              <strong>With-out:</strong> games where your selected out players did not play.
+            </li>
+            <li>
+              <strong>Simple multiply:</strong> the leg odds multiplied together. Sportsbet&apos;s same game multi price
+              is usually lower.
+            </li>
+            <li>
+              <strong>Hot Legs:</strong> Sportsbet&apos;s list of lines based on a player&apos;s last 5 games.
+            </li>
+            <li>
+              <strong>Void leg:</strong> a leg removed because the player did not play.
+            </li>
+          </ul>
+        </div>
+      </details>
+
+      <div className="text-center text-xs text-slate-500 dark:text-slate-400 py-3">
+        Leg Picker · your bets stay on this phone unless you sync them
+      </div>
+    </div>
+  );
+};

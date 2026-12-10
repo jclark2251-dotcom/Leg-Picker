@@ -1,0 +1,6 @@
+{
+  "name": "Leg Picker",
+  "description": "NBA same-game multi leg finder, hot-streak scanner, odds pricer, and bet tracker with Google Sheets sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

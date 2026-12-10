@@ -1,0 +1,375 @@
+import React, { useMemo } from 'react';
+import { SavedBet, SavedLeg } from '../types';
+import {
+  computeInsights,
+  getBalancePoints,
+  getRunStats,
+  getSettledSorted,
+  plOf,
+} from '../lib/analytics';
+import { getStartingBankroll } from '../lib/storage';
+import { BalanceChart } from '../components/BalanceChart';
+
+interface StatsScreenProps {
+  bets: SavedBet[];
+}
+
+interface AggStat {
+  n: number;
+  w: number;
+  r: number;
+  edge: number;
+}
+
+function aggregate(arr: SavedLeg[]): AggStat {
+  const n = arr.length;
+  const w = arr.filter((l) => l.res === true).length;
+  const imp = arr.reduce((t, l) => t + 1 / l.odds, 0) / n;
+  return { n, w, r: w / n, edge: w / n - imp };
+}
+
+function groupBy(arr: SavedLeg[], keyFn: (l: SavedLeg) => string, labelFn: (l: SavedLeg) => string) {
+  const m: Record<string, SavedLeg[]> = {};
+  arr.forEach((l) => {
+    const k = keyFn(l);
+    (m[k] || (m[k] = [])).push(l);
+  });
+  return Object.values(m).map((v) => ({ l: labelFn(v[0]), a: aggregate(v) }));
+}
+
+export const StatsScreen: React.FC<StatsScreenProps> = ({ bets }) => {
+  const settledBets = useMemo(() => getSettledSorted(bets), [bets]);
+  const balancePts = useMemo(() => getBalancePoints(bets), [bets]);
+  const runStats = useMemo(() => getRunStats(settledBets), [settledBets]);
+  const insights = useMemo(() => computeInsights(bets), [bets]);
+  const bank = getStartingBankroll();
+
+  const legs = useMemo(() => {
+    const arr: SavedLeg[] = [];
+    bets.forEach((x) =>
+      x.legs.forEach((l) => {
+        if (l.res === true || l.res === false) arr.push(l);
+      })
+    );
+    return arr;
+  }, [bets]);
+
+  const priceCheck = useMemo(() => {
+    const b = bets.filter((x) => (x.calc || 0) > 0 && x.odds > 0);
+    if (!b.length) return null;
+    const r = b.reduce((a, x) => a + x.odds / (x.calc || 1), 0) / b.length;
+    const ca = b.reduce((a, x) => a + (x.calc || 0), 0) / b.length;
+    const ac = b.reduce((a, x) => a + x.odds, 0) / b.length;
+    return { n: b.length, pct: Math.round(r * 100), ca, ac };
+  }, [bets]);
+
+  const confRows = useMemo(() => {
+    const b = settledBets.filter((x) => x.conf != null);
+    if (b.length < 3) return null;
+    const tiers: Array<[string, (x: SavedBet) => boolean]> = [
+      ['High', (x) => (x.conf ?? 0) >= 60],
+      ['Medium', (x) => (x.conf ?? 0) >= 35 && (x.conf ?? 0) < 60],
+      ['Low', (x) => (x.conf ?? 0) < 35],
+    ];
+    return tiers
+      .map(([name, fn]) => {
+        const a = b.filter(fn);
+        if (!a.length) return null;
+        const w = a.filter((x) => x.status === 'won').length;
+        const st = a.reduce((t, x) => t + x.stake, 0);
+        const pl = a.reduce((t, x) => t + plOf(x), 0);
+        return { name, n: a.length, w, pct: Math.round((100 * w) / a.length), st, roi: st ? (pl / st) * 100 : 0 };
+      })
+      .filter((v): v is NonNullable<typeof v> => Boolean(v));
+  }, [settledBets]);
+
+  const fmtMoney = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
+
+  const renderAggRow = (label: string, a: AggStat, flag?: string) => (
+    <div key={label} className="flex items-center justify-between py-2.5 border-t border-slate-100 dark:border-slate-800">
+      <div>
+        <div className="font-semibold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+          <span>{label}</span>
+          {flag && (
+            <span className="text-[11px] font-bold bg-rose-600 text-white px-1.5 py-0.5 rounded-md">{flag}</span>
+          )}
+        </div>
+        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+          {a.n} legs · {a.w} hit
+        </div>
+      </div>
+      <div className="text-right font-mono-num">
+        <div className="font-bold text-sm text-slate-900 dark:text-white">{Math.round(a.r * 100)}%</div>
+        <div
+          className={`text-xs font-semibold ${
+            a.edge >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+          }`}
+        >
+          {a.edge >= 0 ? '+' : ''}
+          {Math.round(a.edge * 100)} vs odds
+        </div>
+      </div>
+    </div>
+  );
+
+  const balanceCard = (
+    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+      <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        Balance over time
+      </div>
+      {settledBets.length < 2 ? (
+        <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
+          The chart appears after your second settled bet.
+        </div>
+      ) : (
+        <div className="mt-2">
+          <div className="flex items-baseline justify-between mb-2">
+            <span className="text-2xl font-extrabold font-mono-num text-slate-900 dark:text-white">
+              {fmtMoney(balancePts[balancePts.length - 1].v)}
+            </span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">{bank ? 'balance' : 'profit / loss'}</span>
+          </div>
+          <BalanceChart pts={balancePts} w={340} h={150} />
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Best run</div>
+              <div className="font-bold text-slate-900 dark:text-white">{runStats.bw} won in a row</div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Worst run</div>
+              <div className="font-bold text-slate-900 dark:text-white">{runStats.bl} lost in a row</div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Biggest win</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {runStats.best ? `+${fmtMoney(runStats.best.p)}` : '-'}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Biggest loss</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {runStats.worst ? fmtMoney(runStats.worst.p) : '-'}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Biggest drop</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">{fmtMoney(-runStats.dd)}</div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Bets settled</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">{settledBets.length}</div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const confidenceCard = confRows && (
+    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+      <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+        By confidence
+      </div>
+      {confRows.map((r) => (
+        <div
+          key={r.name}
+          className="flex items-center justify-between py-2.5 border-t border-slate-100 dark:border-slate-800"
+        >
+          <div>
+            <div className="font-semibold text-sm text-slate-900 dark:text-white">{r.name} confidence</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              {r.n} bets · {r.w} won
+            </div>
+          </div>
+          <div className="text-right font-mono-num">
+            <div className="font-bold text-sm text-slate-900 dark:text-white">{r.pct}%</div>
+            {r.st > 0 && <div className="text-xs text-slate-500 dark:text-slate-400">ROI {r.roi.toFixed(0)}%</div>}
+          </div>
+        </div>
+      ))}
+      <div className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+        Checks whether the page&apos;s confidence rating predicts your results.
+      </div>
+    </div>
+  );
+
+  if (!legs.length) {
+    return (
+      <div className="space-y-3">
+        {balanceCard}
+        {confidenceCard}
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-500 dark:text-slate-400">
+          Leg stats appear once some of your legs have results. Tap Check results after your games.
+        </div>
+      </div>
+    );
+  }
+
+  const bandLabel = (l: SavedLeg) =>
+    l.odds < 1.4 ? '$1.20 to $1.39' : l.odds < 1.7 ? '$1.40 to $1.69' : '$1.70 and over';
+
+  const kl = legs.filter((l) => l.k != null && l.m != null);
+  const KL = ['Under 6 in a row', '6 to 9 in a row', '10 to 14 in a row', '15 or more'];
+  const ML = ['Margin under 1.15x', '1.15x to 1.39x', '1.4x to 1.79x', '1.8x and over'];
+  const ki = (l: SavedLeg) => ((l.k ?? 0) < 6 ? 0 : (l.k ?? 0) < 10 ? 1 : (l.k ?? 0) < 15 ? 2 : 3);
+  const mi = (l: SavedLeg) => ((l.m ?? 0) < 1.15 ? 0 : (l.m ?? 0) < 1.4 ? 1 : (l.m ?? 0) < 1.8 ? 2 : 3);
+
+  const byStat = groupBy(
+    legs,
+    (l) => l.stat,
+    (l) => l.stat
+  ).sort((a, b) => b.a.n - a.a.n);
+
+  const byOdds = groupBy(legs, bandLabel, bandLabel).sort((a, b) => a.l.localeCompare(b.l));
+
+  const byStreak = groupBy(
+    kl,
+    (l) => String(ki(l)),
+    (l) => KL[ki(l)]
+  ).sort((a, b) => KL.indexOf(a.l) - KL.indexOf(b.l));
+
+  const byMargin = groupBy(
+    kl,
+    (l) => String(mi(l)),
+    (l) => ML[mi(l)]
+  ).sort((a, b) => ML.indexOf(a.l) - ML.indexOf(b.l));
+
+  const players = groupBy(
+    legs,
+    (l) => `${l.pid}|${l.stat}`,
+    (l) => `${l.name} · ${l.stat}`
+  )
+    .filter((g) => g.a.n >= 2)
+    .sort((a, b) => b.a.n - a.a.n)
+    .slice(0, 30);
+
+  return (
+    <div className="space-y-3">
+      {balanceCard}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            All legs
+          </div>
+          {renderAggRow('Every settled leg', aggregate(legs))}
+        </div>
+
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            What your results suggest
+          </div>
+          {!insights.bad.length && !insights.good.length ? (
+            <div className="text-sm text-slate-500 dark:text-slate-400">
+              Needs about 8 settled legs in a group (4 for a single player) before it can say anything. The page will
+              start skipping legs that keep losing for you.
+            </div>
+          ) : (
+            <div>
+              {insights.bad.slice(0, 5).map((x) => (
+                <div key={x.k} className="py-2.5 border-t border-slate-100 dark:border-slate-800 text-sm">
+                  <div>
+                    ⚠️ <strong>Consider skipping:</strong> {x.lab}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    hit {x.hit}% vs {x.imp}% expected · {x.n} legs
+                  </div>
+                </div>
+              ))}
+              {insights.good.slice(0, 4).map((x) => (
+                <div key={x.k} className="py-2.5 border-t border-slate-100 dark:border-slate-800 text-sm">
+                  <div>
+                    ✅ <strong>Working well:</strong> {x.lab}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                    hit {x.hit}% vs {x.imp}% expected · {x.n} legs
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {priceCheck && (
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Price check
+            </div>
+            <div className="mt-2 text-sm text-slate-900 dark:text-white">
+              <strong className="font-mono-num">{priceCheck.pct}%</strong> of the simple multiply
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono-num">
+                {priceCheck.n} bet{priceCheck.n > 1 ? 's' : ''} · simple price avg ${priceCheck.ca.toFixed(2)} ·
+                Sportsbet avg ${priceCheck.ac.toFixed(2)}
+                {priceCheck.n < 3 ? ' · needs 3 bets before the page adjusts for it' : ''}
+              </div>
+            </div>
+          </div>
+        )}
+        {confidenceCard}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            By stat
+          </div>
+          {byStat.map((g) => renderAggRow(g.l, g.a))}
+        </div>
+
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            By leg odds
+          </div>
+          {byOdds.map((g) => renderAggRow(g.l, g.a))}
+        </div>
+      </div>
+
+      {kl.length ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+              By streak length
+            </div>
+            {byStreak.map((g) => renderAggRow(g.l, g.a))}
+          </div>
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+              By margin
+            </div>
+            {byMargin.map((g) => renderAggRow(g.l, g.a))}
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Streak and margin
+          </div>
+          <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
+            This fills in once bets saved after this update are settled. It will show whether longer streaks and bigger
+            margins really win more for you.
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+        <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+          Players you have bet on twice or more
+        </div>
+        {players.length ? (
+          players.map((g) => renderAggRow(g.l, g.a, g.a.n >= 4 && g.a.edge < -0.1 ? 'Avoid?' : undefined))
+        ) : (
+          <div className="text-sm text-slate-500 dark:text-slate-400">
+            Nothing yet. Players show here after 2 settled legs.
+          </div>
+        )}
+      </div>
+
+      <p className="text-xs text-slate-500 dark:text-slate-400 px-1">
+        &quot;vs odds&quot; is your hit rate minus the chance the bookmaker odds imply. Above zero means you are
+        beating the price. Small samples are noisy, so treat anything under about 20 legs as a hint, not a rule.
+      </p>
+    </div>
+  );
+};

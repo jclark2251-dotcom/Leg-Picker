@@ -1,0 +1,1421 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  ChevronLeft,
+  CircleDot,
+  Home,
+  Receipt,
+  RefreshCw,
+  SlidersHorizontal,
+} from 'lucide-react';
+import {
+  Bookmaker,
+  BoxScoreResult,
+  CandidateLeg,
+  GameContext,
+  GameEvent,
+  GameLogEntry,
+  HotPlayer,
+  HotScanData,
+  HotScanGame,
+  MultiSlip,
+  NavTab,
+  RANGES,
+  SavedBet,
+  Stage,
+  STAT_KEYS,
+  StatKey,
+  TeamInfo,
+  ThemeMode,
+} from './types';
+import { auDay, shiftDateStr } from './lib/dates';
+import {
+  fetchBoxscore,
+  fetchGameContext,
+  fetchGamesForDay,
+  fetchInjuries,
+  fetchPlayerGamelog,
+  fetchTeamRoster,
+  runPool,
+} from './lib/espn';
+import { applyBookmakerPrices, fetchEventOdds } from './lib/odds';
+import {
+  buildAutoMultis,
+  buildBetsCsv,
+  computeInsights,
+  confidenceOf,
+  marginOf,
+  streakOf,
+} from './lib/analytics';
+import {
+  getActiveBets,
+  getAllBetsRaw,
+  getHotScanData,
+  getNtfyTopic,
+  getOddsApiKey,
+  getSheetConfig,
+  getStakePct,
+  getStartingBankroll,
+  getThemeMode,
+  isAlertsOn,
+  isConfSizeOn,
+  isLearnOn,
+  isPhotosOn,
+  mergeBets,
+  saveAllBetsRaw,
+  saveHotScanData,
+  setAlertsOn,
+  setConfSizeOn,
+  setLearnOn,
+  setNtfyTopic,
+  setOddsApiKey,
+  setPhotosOn,
+  setSheetConfig,
+  setStakePct,
+  setStartingBankroll,
+  setThemeMode,
+} from './lib/storage';
+import { sendNtfyTest, syncWithSheet, triggerMorningDigest } from './lib/sync';
+import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { SlipSheet } from './components/SlipSheet';
+import { ConfigModal, ModalState } from './components/ConfigModal';
+import { HomeScreen } from './screens/HomeScreen';
+import { GamesScreen } from './screens/GamesScreen';
+import { OutPlayersScreen } from './screens/OutPlayersScreen';
+import { LegsScreen } from './screens/LegsScreen';
+import { BetsScreen } from './screens/BetsScreen';
+import { StatsScreen } from './screens/StatsScreen';
+import { SettingsScreen } from './screens/SettingsScreen';
+import { HelpScreen } from './screens/HelpScreen';
+
+const STAGE_TITLES: Record<Stage, string> = {
+  0: 'Home',
+  1: 'Games',
+  2: "Who's out",
+  3: 'Legs',
+  4: 'Bets',
+  5: 'Settings',
+  6: 'Help',
+};
+
+export default function App() {
+  const [stage, setStage] = useState<Stage>(0);
+  const [pickStage, setPickStage] = useState<Stage>(1);
+  const [prevStage, setPrevStage] = useState<Stage>(1);
+  const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
+
+  // Theme
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false
+  );
+  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+  }, [isDark]);
+
+  // Persistent bets & settings state
+  const [allBets, setAllBets] = useState<SavedBet[]>(() => getAllBetsRaw());
+  const activeBets = useMemo(() => allBets.filter((x) => !x.del), [allBets]);
+
+  const [oddsKeySaved, setOddsKeySaved] = useState<boolean>(() => Boolean(getOddsApiKey()));
+  const [learnOnState, setLearnOnState] = useState<boolean>(() => isLearnOn());
+  const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
+  const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
+  const [ntfySaved, setNtfySaved] = useState<boolean>(() => Boolean(getNtfyTopic()));
+  const [photosOnState, setPhotosOnState] = useState<boolean>(() => isPhotosOn());
+  const [bankrollState, setBankrollState] = useState<number>(() => getStartingBankroll());
+  const [stakePctState, setStakePctState] = useState<number>(() => getStakePct());
+  const [sheetConnected, setSheetConnected] = useState<boolean>(() => Boolean(getSheetConfig().u));
+  const [notifPerm, setNotifPerm] = useState<string>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'Not supported';
+    return Notification.permission === 'granted'
+      ? 'Allowed'
+      : Notification.permission === 'denied'
+        ? 'Blocked'
+        : 'Tap to allow';
+  });
+
+  // Toast, Banner, Sync message, Debug log
+  const [toastMsg, setToastMsg] = useState<string>('');
+  const [bannerState, setBannerState] = useState<{ title: string; body: string; kind: 'ok' | 'bad' } | null>(null);
+  const [syncMsg, setSyncMsg] = useState<string>('');
+  const [logs, setLogs] = useState<string[]>([]);
+  const toastTimer = useRef<number | null>(null);
+  const bannerTimer = useRef<number | null>(null);
+
+  const addLog = useCallback((m: string) => {
+    setLogs((prev) => [...prev.slice(-150), m]);
+  }, []);
+
+  const showToast = useCallback(
+    (m: string) => {
+      addLog(m);
+      setToastMsg(m);
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToastMsg(''), 6000);
+    },
+    [addLog]
+  );
+
+  const showBanner = useCallback((title: string, body: string, kind: 'ok' | 'bad') => {
+    setBannerState({ title, body, kind });
+    if (bannerTimer.current) window.clearTimeout(bannerTimer.current);
+    bannerTimer.current = window.setTimeout(() => setBannerState(null), 9000);
+  }, []);
+
+  // Games & Today's games
+  const [dateStr, setDateStr] = useState<string>(() => auDay(new Date()));
+  const [games, setGames] = useState<GameEvent[]>([]);
+  const [gamesLoading, setGamesLoading] = useState<boolean>(true);
+  const [todayGames, setTodayGames] = useState<GameEvent[] | null>(null);
+  const [todayGamesLoading, setTodayGamesLoading] = useState<boolean>(true);
+
+  const loadGames = useCallback(
+    async (targetDay: string) => {
+      setGamesLoading(true);
+      try {
+        const ev = await fetchGamesForDay(targetDay);
+        setGames(ev);
+        if (targetDay === auDay(new Date())) {
+          setTodayGames(ev);
+          setTodayGamesLoading(false);
+        }
+      } catch (e) {
+        setGames([]);
+        showToast(`Could not load games (${(e as Error).message})`);
+      } finally {
+        setGamesLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    void loadGames(dateStr);
+  }, [dateStr, loadGames]);
+
+  useEffect(() => {
+    const today = auDay(new Date());
+    setTodayGamesLoading(true);
+    fetchGamesForDay(today)
+      .then((ev) => {
+        setTodayGames(ev);
+      })
+      .catch((e) => {
+        addLog(`Home games failed: ${(e as Error).message}`);
+      })
+      .finally(() => setTodayGamesLoading(false));
+  }, [addLog]);
+
+  // Hot Streaks Scanner
+  const [hotData, setHotData] = useState<HotScanData | null>(() => getHotScanData());
+  const [hotScanning, setHotScanning] = useState<boolean>(false);
+  const [hotScanMsg, setHotScanMsg] = useState<string>('');
+  const [hotN, setHotN] = useState<number>(10);
+
+  const handleScanHot = async () => {
+    const day = auDay(new Date());
+    setHotScanning(true);
+    setHotScanMsg('Finding games…');
+    try {
+      const ev = (await fetchGamesForDay(day)).filter((e) => !e.completed);
+      if (!ev.length) {
+        setHotScanMsg('No games left to scan today.');
+        setHotScanning(false);
+        return;
+      }
+
+      const inj = new Set<string>();
+      try {
+        const injMap = await fetchInjuries();
+        injMap.forEach((st, pid) => {
+          if (/out/i.test(st)) inj.add(pid);
+        });
+      } catch (e) {
+        addLog(`Injuries failed: ${(e as Error).message}`);
+      }
+
+      const scanGames: HotScanGame[] = [];
+      const todo: Array<{ id: string; name: string; team: string; opp: string; gi: number }> = [];
+      for (const e of ev) {
+        const t = e.teams.map((tm) => ({ ...tm, players: [] }));
+        const gi = scanGames.push({ eid: e.id, start: e.date, name: e.shortName, t }) - 1;
+        setHotScanMsg(`Loading rosters… ${gi + 1}/${ev.length}`);
+        const rosters = await Promise.all(t.map((x) => fetchTeamRoster(x.id, new Map())));
+        rosters.forEach((plist, k) =>
+          plist.forEach((a) => {
+            if (!inj.has(a.id)) {
+              todo.push({
+                id: a.id,
+                name: a.name,
+                team: t[k].abbr,
+                opp: t[1 - k].abbr,
+                gi,
+              });
+            }
+          })
+        );
+      }
+
+      let done = 0;
+      const players: HotPlayer[] = [];
+      await runPool(
+        todo,
+        async (p) => {
+          try {
+            const lg = await fetchPlayerGamelog(p.id);
+            const m = lg.slice(0, 20);
+            if (m.length >= 5 && m.reduce((a, g) => a + g.MIN, 0) / m.length >= 12) {
+              players.push({
+                pid: p.id,
+                name: p.name,
+                team: p.team,
+                opp: p.opp,
+                gi: p.gi,
+                v: {
+                  PTS: m.map((g) => g.PTS),
+                  AST: m.map((g) => g.AST),
+                  REB: m.map((g) => g.REB),
+                  '3PM': m.map((g) => g['3PM']),
+                },
+              });
+            }
+          } catch {
+            addLog(`Scan skipped ${p.name}`);
+          }
+          done++;
+          if (done % 5 === 0 || done === todo.length) {
+            setHotScanMsg(`Checking players… ${done}/${todo.length}`);
+          }
+        },
+        8
+      );
+
+      const nextHot: HotScanData = { day, ts: Date.now(), games: scanGames, players };
+      try {
+        saveHotScanData(nextHot);
+      } catch (e) {
+        showToast(`Could not save scan: ${(e as Error).message}`);
+      }
+      setHotData(nextHot);
+      setHotScanMsg('');
+    } catch (e) {
+      setHotScanMsg('');
+      showToast(`Scan failed: ${(e as Error).message}`);
+    } finally {
+      setHotScanning(false);
+    }
+  };
+
+  // Current Game & Pick Flow State
+  const [curGame, setCurGame] = useState<{ name: string; eid: string; start: string }>({
+    name: '',
+    eid: '',
+    start: '',
+  });
+  const [teams, setTeams] = useState<TeamInfo[]>([]);
+  const [rostersLoading, setRostersLoading] = useState<boolean>(false);
+  const [outSet, setOutSet] = useState<Set<string>>(new Set());
+  const [analysedOutSet, setAnalysedOutSet] = useState<Set<string>>(new Set());
+  const [minWo, setMinWo] = useState<number>(3);
+  const [minMin, setMinMin] = useState<number>(0);
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [analyzeProgress, setAnalyzeProgress] = useState<string>('');
+  const [gameCtx, setGameCtx] = useState<GameContext | null>(null);
+  const activeCtxGameId = useRef<string>('');
+
+  // Candidates & Legs Screen State
+  const [cands, setCands] = useState<CandidateLeg[]>([]);
+  const [diag, setDiag] = useState<{ n: number; short: number; mins: number }>({ n: 0, short: 0, mins: 0 });
+  const [statTab, setStatTab] = useState<StatKey>('PTS');
+  const [hotOnly, setHotOnly] = useState<boolean>(false);
+  const [bookmakers, setBookmakers] = useState<Bookmaker[] | null>(null);
+  const [selectedBkIdx, setSelectedBkIdx] = useState<number>(0);
+  const [oddsMsg, setOddsMsg] = useState<string>('');
+  const [oddsLoading, setOddsLoading] = useState<boolean>(false);
+  const [injMsg, setInjMsg] = useState<string>('');
+  const [injLoading, setInjLoading] = useState<boolean>(false);
+  const [newOuts, setNewOuts] = useState<string[]>([]);
+
+  // Multi Slip Sheet
+  const [numMultis, setNumMultis] = useState<number>(1);
+  const [slipOpen, setSlipOpen] = useState<boolean>(false);
+  const [slipMultis, setSlipMultis] = useState<MultiSlip[]>([]);
+  const [slipReqCount, setSlipReqCount] = useState<number>(1);
+  const [slipSkipped, setSlipSkipped] = useState<number>(0);
+
+  // Modal State
+  const [modal, setModal] = useState<ModalState>({ type: 'none' });
+
+  // Live Boxscores & Settlement
+  const [liveBoxes, setLiveBoxes] = useState<Record<string, BoxScoreResult>>({});
+  const [settling, setSettling] = useState<boolean>(false);
+  const triedAutoSettle = useRef<Set<string>>(new Set());
+
+  const navigate = useCallback((next: Stage) => {
+    setStage(next);
+    if (next >= 1 && next <= 3) setPickStage(next);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const syncNow = useCallback(
+    async (silent: boolean) => {
+      const { u } = getSheetConfig();
+      if (!u) {
+        if (!silent) {
+          const cfg = getSheetConfig();
+          setModal({ type: 'sheet', url: cfg.u, token: cfg.t });
+        }
+        return;
+      }
+      if (!silent) setSyncMsg('Syncing…');
+      try {
+        const result = await syncWithSheet(silent);
+        if (result) {
+          setAllBets(result.merged);
+          if (!silent) setSyncMsg(`Synced at ${result.syncedAt}`);
+        }
+      } catch (e) {
+        if (!silent) {
+          setSyncMsg('');
+          showToast(`Sync failed: ${(e as Error).message}`);
+        } else {
+          addLog(`Sync failed: ${(e as Error).message}`);
+        }
+      }
+    },
+    [addLog, showToast]
+  );
+
+  const handlePickGame = useCallback(
+    async (rawTeams: TeamInfo[], shortName: string, eid: string, start: string) => {
+      setCurGame({ name: shortName, eid, start });
+      setGameCtx(null);
+      activeCtxGameId.current = eid;
+      setBookmakers(null);
+      setOddsMsg('');
+      setInjMsg('');
+      setNewOuts([]);
+      setOutSet(new Set());
+      setRostersLoading(true);
+      navigate(2);
+
+      void fetchGameContext(
+        rawTeams,
+        eid,
+        start,
+        (base) => {
+          if (activeCtxGameId.current === eid) setGameCtx(base);
+        },
+        (full) => {
+          if (activeCtxGameId.current === eid) setGameCtx(full);
+        },
+        addLog
+      );
+
+      try {
+        let inj = new Map<string, string>();
+        try {
+          inj = await fetchInjuries();
+        } catch (e) {
+          addLog(`Injuries failed: ${(e as Error).message}`);
+        }
+
+        const loadedTeams: TeamInfo[] = [];
+        const preOut = new Set<string>();
+        for (const tm of rawTeams) {
+          const players = await fetchTeamRoster(tm.id, inj);
+          players.forEach((p) => {
+            if (/out/i.test(p.st)) preOut.add(p.id);
+          });
+          loadedTeams.push({ ...tm, players });
+        }
+        setTeams(loadedTeams);
+        setOutSet(preOut);
+      } catch (e) {
+        showToast(`Could not load rosters (${(e as Error).message})`);
+        navigate(1);
+      } finally {
+        setRostersLoading(false);
+      }
+    },
+    [addLog, navigate, showToast]
+  );
+
+  const runAnalysis = useCallback(
+    async (overrideOut?: Set<string>) => {
+      const targetOut = overrideOut || outSet;
+      setAnalysedOutSet(new Set(targetOut));
+      setAnalyzing(true);
+      const total = teams.reduce((a, t) => a + t.players.length, 0);
+      let done = 0;
+      setAnalyzeProgress(`Checking last 5 games… 0/${total}`);
+
+      const found: CandidateLeg[] = [];
+      const diagCounter = { n: 0, short: 0, mins: 0 };
+
+      try {
+        for (const tm of teams) {
+          const logsMap: Record<string, GameLogEntry[]> = {};
+          await runPool(
+            tm.players,
+            async (p) => {
+              try {
+                logsMap[p.id] = await fetchPlayerGamelog(p.id);
+              } catch {
+                addLog(`Gamelog failed: ${p.name}`);
+              }
+              done++;
+              setAnalyzeProgress(`Checking last 5 games… ${done}/${total}`);
+            },
+            6
+          );
+
+          const played: Record<string, Set<string>> = {};
+          Object.keys(logsMap).forEach((id) => {
+            played[id] = new Set(logsMap[id].map((g) => g.id));
+          });
+
+          const absent = [...targetOut].filter((id) => tm.players.some((p) => p.id === id));
+          const missing = absent.some((id) => !logsMap[id]);
+          if (missing) {
+            showToast(`${tm.abbr}: an out player's log failed, so with-out split was skipped`);
+          }
+
+          tm.players
+            .filter((p) => !targetOut.has(p.id) && logsMap[p.id])
+            .forEach((p) => {
+              const lg = logsMap[p.id];
+              const n5 = lg.slice(0, 5);
+              diagCounter.n++;
+              if (n5.length < 5) {
+                diagCounter.short++;
+                return;
+              }
+              if (n5.reduce((a, g) => a + g.MIN, 0) / 5 < minMin) {
+                diagCounter.mins++;
+                return;
+              }
+              const useWo = absent.length > 0 && !missing;
+              const wo = useWo
+                ? lg.filter((g) => absent.every((o) => !played[o]?.has(g.id))).slice(0, 5)
+                : n5;
+              const small = useWo && wo.length < minWo;
+
+              STAT_KEYS.forEach((s) => {
+                const [lo, hi] = RANGES[s];
+                const lines: number[] = [];
+                for (let t = lo; t <= hi; t++) {
+                  if (n5.every((g) => g[s] >= t) && wo.every((g) => g[s] >= t)) {
+                    lines.push(t);
+                  }
+                }
+                if (lines.length) {
+                  found.push({
+                    pid: p.id,
+                    name: p.name,
+                    team: tm.abbr,
+                    stat: s,
+                    lines,
+                    sel: lines[lines.length - 1],
+                    n: n5.map((g) => g[s]),
+                    w: wo.map((g) => g[s]),
+                    woOn: useWo,
+                    small,
+                    inj: p.st || '',
+                    v: lg.slice(0, 20).map((g) => g[s]),
+                    odds: 0,
+                  });
+                }
+              });
+            });
+        }
+
+        setCands(found);
+        setDiag(diagCounter);
+        setStatTab(STAT_KEYS.find((s) => found.some((c) => c.stat === s)) || 'PTS');
+        setAnalyzeProgress('');
+        navigate(3);
+      } finally {
+        setAnalyzing(false);
+      }
+    },
+    [addLog, minMin, minWo, navigate, outSet, showToast, teams]
+  );
+
+  // Odds API actions
+  const handleGetOdds = async () => {
+    const key = getOddsApiKey();
+    if (!key) {
+      showToast('Open Settings and paste your Odds API key first');
+      return;
+    }
+    setOddsLoading(true);
+    setOddsMsg('');
+    try {
+      const bks = await fetchEventOdds(key, teams);
+      setBookmakers(bks);
+      if (!bks.length) {
+        setOddsMsg('No bookmakers returned for this game.');
+        return;
+      }
+      const sbIdx = bks.findIndex((b) => /sportsbet/i.test(b.key));
+      const idx = sbIdx >= 0 ? sbIdx : 0;
+      setSelectedBkIdx(idx);
+      const { nextCands, pricedCount } = applyBookmakerPrices(cands, bks[idx]);
+      setCands(nextCands);
+      setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title}. Type any missing odds by hand.`);
+    } catch (e) {
+      showToast(`Odds failed: ${(e as Error).message}`);
+    } finally {
+      setOddsLoading(false);
+    }
+  };
+
+  const handleSelectBookmaker = (idx: number) => {
+    setSelectedBkIdx(idx);
+    if (!bookmakers || !bookmakers[idx]) return;
+    const { nextCands, pricedCount } = applyBookmakerPrices(cands, bookmakers[idx]);
+    setCands(nextCands);
+    setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bookmakers[idx].title}. Type any missing odds by hand.`);
+  };
+
+  // Injury recheck on Legs screen
+  const handleRecheckInjuries = async () => {
+    setInjLoading(true);
+    setNewOuts([]);
+    try {
+      const st = await fetchInjuries();
+      const teamIds = new Set(teams.flatMap((t) => t.players.map((p) => p.id)));
+      const findName = (id: string) => {
+        for (const t of teams) {
+          const p = t.players.find((x) => x.id === id);
+          if (p) return p.name;
+        }
+        return id;
+      };
+      const nowOut = [...st].filter(([id, v]) => teamIds.has(id) && /out/i.test(v)).map(([id]) => id);
+      const newlyOut = nowOut.filter((id) => !analysedOutSet.has(id));
+      setNewOuts(newlyOut);
+      setCands((prev) => prev.map((c) => ({ ...c, inj: st.get(c.pid) || '' })));
+      const when = new Date().toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit' });
+      if (newlyOut.length) {
+        setInjMsg(
+          `${newlyOut.map(findName).join(', ')} ${newlyOut.length > 1 ? 'are' : 'is'} now ruled out. Checked ${when}.`
+        );
+      } else {
+        setInjMsg(`No new players ruled out. Checked ${when}. Questionable players are tagged on their cards.`);
+      }
+    } catch (e) {
+      setInjMsg('Could not check injuries.');
+      showToast(`Injury check failed: ${(e as Error).message}`);
+    } finally {
+      setInjLoading(false);
+    }
+  };
+
+  const handleRerunWithoutNewOuts = async () => {
+    const combined = new Set([...analysedOutSet, ...newOuts]);
+    setOutSet(combined);
+    setNewOuts([]);
+    setInjMsg('Rebuilding legs…');
+    await runAnalysis(combined);
+    setInjMsg('Legs rebuilt without the new outs.');
+  };
+
+  // Build Multis
+  const currentInsights = useMemo(() => computeInsights(activeBets), [activeBets]);
+
+  const handleBuildAuto = () => {
+    const { multis, skippedCount } = buildAutoMultis(cands, numMultis, activeBets, currentInsights);
+    setSlipMultis(multis);
+    setSlipReqCount(numMultis);
+    setSlipSkipped(skippedCount);
+    setSlipOpen(true);
+  };
+
+  const handleBuildManual = () => {
+    const picked = cands.filter((c) => c.pick);
+    if (!picked.length) return;
+    const missing = picked.filter((c) => !(c.odds > 0));
+    if (missing.length) {
+      showToast(`Add odds for ${missing.map((c) => c.name).join(', ')} first`);
+      return;
+    }
+    setSlipMultis([
+      {
+        legs: picked,
+        total: picked.reduce((a, c) => a * c.odds, 1),
+        same: new Set(picked.map((c) => c.name)).size < picked.length,
+        manual: true,
+      },
+    ]);
+    setSlipReqCount(1);
+    setSlipSkipped(0);
+    setSlipOpen(true);
+  };
+
+  const makeSavedBet = (m: MultiSlip, index: number, stake: number, actualOdds: number): SavedBet => ({
+    id: Date.now() + index,
+    upd: Date.now(),
+    game: curGame.name || 'Game',
+    eid: curGame.eid,
+    start: curGame.start,
+    stake,
+    odds: actualOdds || m.total,
+    status: 'pending',
+    calc: +m.total.toFixed(3),
+    conf: Math.round(confidenceOf(m.legs, teams, gameCtx, currentInsights).score),
+    legs: m.legs.map((c) => ({
+      pid: c.pid,
+      name: c.name,
+      stat: c.stat,
+      line: c.sel,
+      odds: c.odds,
+      res: null,
+      k: streakOf(c),
+      m: +marginOf(c).toFixed(2),
+    })),
+  });
+
+  const handleSaveBet = (index: number, stake: number, actualOdds: number) => {
+    const m = slipMultis[index];
+    if (!m) return;
+    const bet = makeSavedBet(m, index, stake, actualOdds);
+    const updated = [bet, ...allBets];
+    saveAllBetsRaw(updated);
+    setAllBets(updated);
+    if (m.manual) {
+      setCands((prev) => prev.map((c) => ({ ...c, pick: false })));
+    }
+    if (slipMultis.length === 1) {
+      setSlipOpen(false);
+      setBetsView('bets');
+      setPrevStage(stage);
+      navigate(4);
+      void syncNow(true);
+    } else {
+      void syncNow(true);
+    }
+  };
+
+  const handleSaveAllMultis = (entries: Array<{ index: number; stake: number; actualOdds: number }>) => {
+    const created = entries
+      .map((e) => {
+        const m = slipMultis[e.index];
+        return m ? makeSavedBet(m, e.index, e.stake, e.actualOdds) : null;
+      })
+      .filter((v): v is SavedBet => Boolean(v));
+    if (!created.length) return;
+    const updated = [...created.reverse(), ...allBets];
+    saveAllBetsRaw(updated);
+    setAllBets(updated);
+    setSlipOpen(false);
+    setBetsView('bets');
+    setPrevStage(stage);
+    navigate(4);
+    void syncNow(true);
+  };
+
+  // Settlement & Live Polling
+  const handleSettle = useCallback(async () => {
+    const currentAll = getAllBetsRaw();
+    const pend = currentAll.filter((x) => !x.del && x.status === 'pending');
+    if (!pend.length) {
+      setSyncMsg('No pending bets to check.');
+      return;
+    }
+    setSettling(true);
+    setSyncMsg('Checking results…');
+    const cache: Record<string, BoxScoreResult> = {};
+    let won = 0;
+    let lost = 0;
+    let voided = 0;
+    let notFinal = 0;
+    let noId = 0;
+    let failed = 0;
+
+    const updatedAll = currentAll.map((b) => ({
+      ...b,
+      legs: b.legs.map((l) => ({ ...l })),
+    }));
+
+    for (const x of updatedAll) {
+      if (x.del || x.status !== 'pending') continue;
+      if (!x.eid) {
+        noId++;
+        continue;
+      }
+      try {
+        const bx = cache[x.eid] || (cache[x.eid] = await fetchBoxscore(x.eid));
+        if (!bx.done) {
+          notFinal++;
+          continue;
+        }
+        x.legs.forEach((l) => {
+          const a = bx.m[l.pid];
+          if (!a || a.dnp) {
+            l.res = 'void';
+            l.act = null;
+          } else {
+            l.act = a[l.stat];
+            l.res = a[l.stat] >= l.line;
+          }
+        });
+        const liveLegs = x.legs.filter((l) => l.res !== 'void');
+        x.status = liveLegs.some((l) => l.res === false) ? 'lost' : !liveLegs.length ? 'void' : 'won';
+        x.upd = Date.now();
+        if (x.status === 'won' || x.status === 'lost') {
+          const miss = x.legs
+            .filter((l) => l.res === false)
+            .map((l) => `${l.name} ${l.stat} ${l.line}+ (got ${l.act})`);
+          triggerAlert(
+            `${x.id}|final`,
+            x.status === 'won' ? 'Bet won 💰' : 'Bet lost ❌',
+            `${x.game}${miss.length ? `: ${miss.join(', ')}` : ': every leg hit'}`,
+            x.status === 'won' ? 'ok' : 'bad',
+            showBanner
+          );
+        }
+        if (x.status === 'won') won++;
+        else if (x.status === 'lost') lost++;
+        else voided++;
+      } catch (e) {
+        failed++;
+        addLog(`Settle failed for ${x.game}: ${(e as Error).message}`);
+        if (failed === 1) showToast(`Could not read results: ${(e as Error).message}`);
+      }
+    }
+
+    saveAllBetsRaw(updatedAll);
+    setAllBets(updatedAll);
+    setSettling(false);
+
+    const parts: string[] = [];
+    if (won || lost || voided)
+      parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
+    if (notFinal) parts.push(`${notFinal} bet${notFinal > 1 ? 's are' : ' is'} waiting for the game to finish.`);
+    if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won or Lost.`);
+    if (failed) parts.push(`${failed} could not be read from ESPN. See the debug log.`);
+    if (updatedAll.some((x) => !x.del && x.legs.some((l) => l.res === 'void') && x.status === 'won')) {
+      parts.push('A bet with a void leg pays a different price, so tap Edit to set the real odds.');
+    }
+    setSyncMsg(parts.join(' ') || 'Nothing changed.');
+    void syncNow(true);
+  }, [addLog, showBanner, showToast, syncNow]);
+
+  const refreshLive = useCallback(async () => {
+    if (document.hidden) return;
+    const now = Date.now();
+    const pendBets = getActiveBets().filter((x) => {
+      if (x.status !== 'pending' || !x.eid) return false;
+      if (stage === 4) return true;
+      const t = x.start ? new Date(x.start).getTime() : 0;
+      return t && t <= now + 300000 && t >= now - 8 * 36e5;
+    });
+    const ids = [...new Set(pendBets.map((x) => x.eid!))];
+    if (!ids.length) return;
+
+    const nextBoxes: Record<string, BoxScoreResult> = {};
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          nextBoxes[id] = await fetchBoxscore(id);
+        } catch (e) {
+          addLog(`Live failed: ${(e as Error).message}`);
+        }
+      })
+    );
+
+    setLiveBoxes((prev) => {
+      const merged = { ...prev, ...nextBoxes };
+      // Check in-app leg alerts
+      pendBets.forEach((x) => {
+        const lv = x.eid ? merged[x.eid] : undefined;
+        if (!lv || lv.state === 'pre') return;
+        let hit = 0;
+        x.legs.forEach((l, i) => {
+          const a = lv.m[l.pid];
+          if (a && !a.dnp && a[l.stat] >= l.line) {
+            hit++;
+            triggerAlert(
+              `${x.id}|${i}`,
+              'Leg hit ✅',
+              `${l.name} ${l.stat} ${l.line}+ (now ${a[l.stat]})`,
+              'ok',
+              showBanner
+            );
+          }
+        });
+        if (hit && hit === x.legs.length) {
+          triggerAlert(
+            `${x.id}|all`,
+            'Every leg has hit 🎉',
+            `${x.game} is looking good. Waiting for the final buzzer.`,
+            'ok',
+            showBanner
+          );
+        }
+      });
+      return merged;
+    });
+
+    const todo = ids.filter((id) => nextBoxes[id]?.done && !triedAutoSettle.current.has(id));
+    if (todo.length) {
+      todo.forEach((id) => triedAutoSettle.current.add(id));
+      await handleSettle();
+    }
+  }, [addLog, handleSettle, showBanner, stage]);
+
+  useEffect(() => {
+    void refreshLive();
+    const id = window.setInterval(() => void refreshLive(), 45000);
+    const onVis = () => {
+      if (!document.hidden) {
+        clearAppBadge();
+        void refreshLive();
+      }
+    };
+    const onFirstClick = () => resumeAudioContext();
+    document.addEventListener('visibilitychange', onVis);
+    document.addEventListener('click', onFirstClick, { once: true });
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [refreshLive]);
+
+  const updateBet = (id: number, fn: (bet: SavedBet) => void) => {
+    const next = allBets.map((b) => {
+      if (b.id !== id) return b;
+      const copy = { ...b };
+      fn(copy);
+      copy.upd = Date.now();
+      return copy;
+    });
+    saveAllBetsRaw(next);
+    setAllBets(next);
+    void syncNow(true);
+  };
+
+  // Bottom bar helpers for Legs screen
+  const pricedCount = useMemo(() => cands.filter((c) => c.odds >= 1.2).length, [cands]);
+  const pickedLegs = useMemo(() => cands.filter((c) => c.pick), [cands]);
+  const manualTotalOdds = pickedLegs.reduce((a, c) => a * (c.odds || 1), 1);
+  const manualAllPriced = pickedLegs.length > 0 && pickedLegs.every((c) => c.odds > 0);
+
+  const activeNavTab: NavTab =
+    stage === 0 ? 'home' : stage < 4 ? 'picks' : stage === 4 ? (betsView === 'stats' ? 'stats' : 'bets') : 'set';
+
+  const handleTabClick = (t: NavTab) => {
+    setSyncMsg('');
+    if (t === 'home') navigate(0);
+    else if (t === 'picks') navigate(pickStage);
+    else if (t === 'set') navigate(5);
+    else {
+      setBetsView(t === 'stats' ? 'stats' : 'bets');
+      if (stage !== 4) setPrevStage(stage);
+      navigate(4);
+      void syncNow(true);
+      void refreshLive();
+    }
+  };
+
+  const handleExportCsv = async () => {
+    const csv = buildBetsCsv(activeBets);
+    if (!csv) {
+      setSyncMsg('No bets to export yet.');
+      return;
+    }
+    try {
+      const f = new File([csv], 'leg-picker-bets.csv', { type: 'text/csv' });
+      if (navigator.canShare && navigator.canShare({ files: [f] })) {
+        await navigator.share({ files: [f], title: 'Leg Picker bets' });
+        return;
+      }
+    } catch (e) {
+      if ((e as Error)?.name === 'AbortError') return;
+    }
+    // Download fallback + clipboard
+    try {
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'leg-picker-bets.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setSyncMsg('CSV downloaded.');
+    } catch {
+      try {
+        await navigator.clipboard.writeText(csv);
+        setSyncMsg('CSV copied. Paste it into Sheets or Numbers.');
+      } catch {
+        setModal({ type: 'backup', json: csv });
+      }
+    }
+  };
+
+  const handleBackup = async () => {
+    const json = JSON.stringify(allBets);
+    try {
+      await navigator.clipboard.writeText(json);
+      setSyncMsg('Backup copied. Paste it somewhere safe, like Notes.');
+    } catch {
+      setModal({ type: 'backup', json });
+    }
+  };
+
+  const headerTitle = stage === 4 ? (betsView === 'stats' ? 'Stats' : 'Bets') : STAGE_TITLES[stage];
+  const showBack = stage === 2 || stage === 3 || stage === 6;
+
+  return (
+    <div className="min-h-screen bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-[#eef1f7]">
+      {/* Sticky Top Header (Compact <= 56px + safe area) */}
+      <header className="sticky top-0 z-30 bg-[#f4f5f8]/90 dark:bg-[#0b0e14]/90 backdrop-blur-md pt-safe border-b border-slate-200/70 dark:border-slate-800/80">
+        <div className="max-w-5xl mx-auto px-4 h-[54px] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            {showBack && (
+              <button
+                onClick={() => navigate(stage === 6 ? 5 : ((stage - 1) as Stage))}
+                className="min-w-[40px] min-h-[40px] -ml-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
+                aria-label="Back"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
+            )}
+            <h1 className="text-2xl font-extrabold tracking-tight truncate">{headerTitle}</h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {stage === 0 && <PWAInstallButton variant="compact" />}
+            {stage === 1 && (
+              <button
+                onClick={() => void loadGames(dateStr)}
+                className="min-w-[40px] min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
+                aria-label="Refresh games"
+              >
+                <RefreshCw className={`w-4 h-4 ${gamesLoading ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Error Toast */}
+      {toastMsg && (
+        <div
+          onClick={() => setToastMsg('')}
+          className="fixed left-4 right-4 max-w-lg mx-auto top-[calc(66px+env(safe-area-inset-top))] z-50 rounded-2xl bg-rose-600 text-white px-4 py-3 text-sm font-medium shadow-xl cursor-pointer"
+        >
+          {toastMsg}
+        </div>
+      )}
+
+      {/* Live Alert Banner */}
+      {bannerState && (
+        <div
+          onClick={() => setBannerState(null)}
+          className={`fixed left-4 right-4 max-w-lg mx-auto top-[calc(12px+env(safe-area-inset-top))] z-50 rounded-2xl px-4 py-3 text-sm text-white shadow-2xl cursor-pointer ${
+            bannerState.kind === 'bad' ? 'bg-rose-600' : 'bg-emerald-600'
+          }`}
+        >
+          <div className="font-bold">{bannerState.title}</div>
+          <div className="text-xs opacity-95 mt-0.5">{bannerState.body}</div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main
+        className={`max-w-5xl mx-auto px-4 pt-3.5 ${
+          stage === 3 ? 'pb-[calc(190px+env(safe-area-inset-bottom))]' : 'pb-[calc(92px+env(safe-area-inset-bottom))]'
+        }`}
+      >
+        <OfflineIndicator />
+
+        {syncMsg && (
+          <div className="text-center text-xs text-slate-500 dark:text-slate-400 mb-3 font-medium">{syncMsg}</div>
+        )}
+
+        {stage === 0 && (
+          <HomeScreen
+            bets={activeBets}
+            todayGames={todayGames}
+            todayGamesLoading={todayGamesLoading}
+            hotData={hotData}
+            hotScanning={hotScanning}
+            hotScanMsg={hotScanMsg}
+            hotN={hotN}
+            photosOn={photosOnState}
+            isDark={isDark}
+            onSetHotN={setHotN}
+            onScanHot={() => void handleScanHot()}
+            onPickGame={(t, n, eid, d) => void handlePickGame(t, n, eid, d)}
+            onGoToBets={() => {
+              setBetsView('bets');
+              setPrevStage(0);
+              navigate(4);
+              void syncNow(true);
+              void refreshLive();
+            }}
+            onOpenBankrollSetup={() => setModal({ type: 'bankroll', initial: bankrollState })}
+            onMondayReviewReady={(wsKey, body) =>
+              triggerAlert(`wk|${wsKey}`, 'Your weekly review is ready', body, 'ok', showBanner)
+            }
+          />
+        )}
+
+        {stage === 1 && (
+          <GamesScreen
+            dateStr={dateStr}
+            games={games}
+            loading={gamesLoading}
+            isDark={isDark}
+            onChangeDate={(d) => setDateStr(d)}
+            onShiftDate={(offset) => setDateStr((d) => shiftDateStr(d, offset))}
+            onPickGame={(t, n, eid, d) => void handlePickGame(t, n, eid, d)}
+          />
+        )}
+
+        {stage === 2 && (
+          <OutPlayersScreen
+            gameName={curGame.name}
+            teams={teams}
+            outSet={outSet}
+            rostersLoading={rostersLoading}
+            minWo={minWo}
+            minMin={minMin}
+            analyzing={analyzing}
+            analyzeProgress={analyzeProgress}
+            isDark={isDark}
+            onToggleOut={(id) =>
+              setOutSet((prev) => {
+                const next = new Set(prev);
+                if (next.has(id)) next.delete(id);
+                else next.add(id);
+                return next;
+              })
+            }
+            onSetMinWo={setMinWo}
+            onSetMinMin={setMinMin}
+            onAnalyse={() => void runAnalysis()}
+          />
+        )}
+
+        {stage === 3 && (
+          <LegsScreen
+            cands={cands}
+            stat={statTab}
+            hotOnly={hotOnly}
+            hotN={hotN}
+            minMin={minMin}
+            diag={diag}
+            teams={teams}
+            ctx={gameCtx}
+            bets={activeBets}
+            bookmakers={bookmakers}
+            selectedBkIndex={selectedBkIdx}
+            oddsMsg={oddsMsg}
+            oddsLoading={oddsLoading}
+            injMsg={injMsg}
+            injLoading={injLoading}
+            newOutsCount={newOuts.length}
+            photosOn={photosOnState}
+            isDark={isDark}
+            onSelectStat={setStatTab}
+            onToggleHotOnly={() => setHotOnly((v) => !v)}
+            onSelectLine={(idx, line) =>
+              setCands((prev) =>
+                prev.map((c, i) =>
+                  i === idx
+                    ? {
+                        ...c,
+                        sel: line,
+                        odds: c.prices ? c.prices[line] || 0 : c.odds,
+                      }
+                    : c
+                )
+              )
+            }
+            onUpdateOdds={(idx, odds) =>
+              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, odds } : c)))
+            }
+            onTogglePick={(idx) =>
+              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, pick: !c.pick } : c)))
+            }
+            onSelectBookmaker={handleSelectBookmaker}
+            onGetOdds={() => void handleGetOdds()}
+            onRecheckInjuries={() => void handleRecheckInjuries()}
+            onRerunWithoutNewOuts={() => void handleRerunWithoutNewOuts()}
+            onOpenHelp={() => navigate(6)}
+          />
+        )}
+
+        {stage === 4 && betsView === 'bets' && (
+          <BetsScreen
+            bets={activeBets}
+            liveBoxes={liveBoxes}
+            settling={settling}
+            photosOn={photosOnState}
+            isDark={isDark}
+            onSettle={() => void handleSettle()}
+            onMarkStatus={(id, status) => updateBet(id, (x) => (x.status = status))}
+            onEditBet={(bet) => setModal({ type: 'editBet', bet })}
+            onDeleteBet={(bet) => setModal({ type: 'deleteBet', bet })}
+          />
+        )}
+
+        {stage === 4 && betsView === 'stats' && <StatsScreen bets={activeBets} />}
+
+        {stage === 5 && (
+          <SettingsScreen
+            oddsKeySaved={oddsKeySaved}
+            learnOn={learnOnState}
+            confSizeOn={confSizeState}
+            alertsOn={alertsOnState}
+            ntfySaved={ntfySaved}
+            notifStatus={notifPerm}
+            photosOn={photosOnState}
+            themeMode={themeMode}
+            bankroll={bankrollState}
+            stakePct={stakePctState}
+            sheetConnected={sheetConnected}
+            onOpenHelp={() => navigate(6)}
+            onOpenOddsKey={() => setModal({ type: 'oddsKey', initial: getOddsApiKey() })}
+            onToggleLearn={() => {
+              const next = !learnOnState;
+              setLearnOn(next);
+              setLearnOnState(next);
+            }}
+            onToggleConfSize={() => {
+              const next = !confSizeState;
+              setConfSizeOn(next);
+              setConfSizeState(next);
+            }}
+            onToggleAlerts={() => {
+              const next = !alertsOnState;
+              setAlertsOn(next);
+              setAlertsOnState(next);
+            }}
+            onOpenNtfy={() => setModal({ type: 'ntfy', initial: getNtfyTopic() })}
+            onAskNotify={async () => {
+              if (!('Notification' in window)) {
+                setSyncMsg('Phone notifications are not supported here. Add the app to your Home Screen first.');
+                return;
+              }
+              try {
+                const res = await Notification.requestPermission();
+                setNotifPerm(res === 'granted' ? 'Allowed' : res === 'denied' ? 'Blocked' : 'Tap to allow');
+                setSyncMsg(
+                  res === 'granted' ? 'Phone notifications allowed.' : 'Phone notifications were not allowed.'
+                );
+              } catch (e) {
+                showToast(`Could not ask: ${(e as Error).message}`);
+              }
+            }}
+            onTestNotify={async () => {
+              const sent = await sendBrowserNotification(
+                'Leg Picker test',
+                'Built-in phone notifications are working.'
+              );
+              setSyncMsg(
+                sent
+                  ? 'Test notification sent.'
+                  : 'Could not show a browser notification here. Try opening from your Home Screen app.'
+              );
+            }}
+            onTogglePhotos={() => {
+              const next = !photosOnState;
+              setPhotosOn(next);
+              setPhotosOnState(next);
+            }}
+            onCycleTheme={() => {
+              const next: ThemeMode = themeMode === 'system' ? 'light' : themeMode === 'light' ? 'dark' : 'system';
+              setThemeMode(next);
+              setThemeModeState(next);
+            }}
+            onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
+            onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
+            onOpenSheet={() => {
+              const cfg = getSheetConfig();
+              setModal({ type: 'sheet', url: cfg.u, token: cfg.t });
+            }}
+            onSyncNow={() => void syncNow(false)}
+            onSendDigest={async () => {
+              setSyncMsg('Building your digest. This can take about a minute.');
+              try {
+                await triggerMorningDigest();
+                setSyncMsg('Digest sent. Check your phone.');
+              } catch (e) {
+                setSyncMsg('');
+                showToast(`Digest failed: ${(e as Error).message}`);
+              }
+            }}
+            onExportCsv={() => void handleExportCsv()}
+            onBackup={() => void handleBackup()}
+            onRestore={() => setModal({ type: 'restore' })}
+          />
+        )}
+
+        {stage === 6 && <HelpScreen logs={logs} onClearLogs={() => setLogs([])} />}
+      </main>
+
+      {/* Sticky Build Bar (only on Legs screen) */}
+      {stage === 3 && (
+        <div className="fixed left-0 right-0 bottom-[calc(58px+env(safe-area-inset-bottom))] z-20 bg-white/90 dark:bg-[#141922]/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-4 py-2.5">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2.5">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 font-mono-num">
+              {pricedCount} priced
+            </span>
+            <select
+              value={numMultis}
+              onChange={(e) => setNumMultis(Number(e.target.value))}
+              aria-label="Number of multis"
+              className="h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b0e14] px-2.5 text-sm font-medium text-slate-900 dark:text-white"
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n} multi{n > 1 ? 's' : ''}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={handleBuildAuto}
+              className="flex-1 max-w-xs min-h-[44px] rounded-xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-base shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98] transition-transform"
+            >
+              Build
+            </button>
+            {pickedLegs.length > 0 && (
+              <button
+                onClick={handleBuildManual}
+                className="w-full sm:w-auto sm:px-5 min-h-[42px] rounded-xl border-2 border-[#ff5a1f] bg-white dark:bg-[#141922] text-[#ff5a1f] font-bold text-sm active:scale-[0.98] transition-transform"
+              >
+                Build from my {pickedLegs.length} pick{pickedLegs.length > 1 ? 's' : ''} ·{' '}
+                {manualAllPriced ? `$${manualTotalOdds.toFixed(2)}` : 'add odds'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Bottom Tab Bar */}
+      <nav
+        className="fixed left-0 right-0 bottom-0 z-30 h-[calc(58px+env(safe-area-inset-bottom))] pb-safe bg-white/90 dark:bg-[#141922]/90 backdrop-blur-lg border-t border-slate-200 dark:border-slate-800 flex items-start justify-around px-2 pt-1"
+        aria-label="Primary navigation"
+      >
+        {(
+          [
+            { key: 'home', label: 'Home', Icon: Home },
+            { key: 'picks', label: 'Picks', Icon: CircleDot },
+            { key: 'bets', label: 'Bets', Icon: Receipt },
+            { key: 'stats', label: 'Stats', Icon: BarChart3 },
+            { key: 'set', label: 'Settings', Icon: SlidersHorizontal },
+          ] as const
+        ).map(({ key, label, Icon }) => {
+          const active = activeNavTab === key;
+          return (
+            <button
+              key={key}
+              onClick={() => handleTabClick(key)}
+              className={`flex-1 max-w-[110px] min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                active ? 'text-[#ff5a1f]' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-5 h-5" strokeWidth={active ? 2.3 : 1.9} />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Multi Slip Bottom Sheet */}
+      <SlipSheet
+        open={slipOpen}
+        multis={slipMultis}
+        requestedCount={slipReqCount}
+        skippedCount={slipSkipped}
+        cands={cands}
+        bets={activeBets}
+        teams={teams}
+        ctx={gameCtx}
+        insights={currentInsights}
+        photosOn={photosOnState}
+        onClose={() => setSlipOpen(false)}
+        onSaveBet={handleSaveBet}
+        onSaveAll={handleSaveAllMultis}
+      />
+
+      {/* Config / Edit / Backup Modals */}
+      <ConfigModal
+        modal={modal}
+        onClose={() => setModal({ type: 'none' })}
+        onSaveOddsKey={(k) => {
+          setOddsApiKey(k);
+          setOddsKeySaved(Boolean(k.trim()));
+        }}
+        onSaveSheet={(url, token) => {
+          setSheetConfig(url, token);
+          setSheetConnected(Boolean(url.trim()));
+          void syncNow(false);
+        }}
+        onSaveBankroll={(amount) => {
+          setStartingBankroll(amount);
+          setBankrollState(getStartingBankroll());
+        }}
+        onSaveStakePct={(pctVal) => {
+          setStakePct(pctVal);
+          setStakePctState(getStakePct());
+        }}
+        onSaveNtfy={async (topic) => {
+          setNtfyTopic(topic);
+          setNtfySaved(Boolean(topic.trim()));
+          if (topic.trim()) {
+            try {
+              await sendNtfyTest(topic.trim());
+              setSyncMsg('Test alert sent. Check your phone.');
+            } catch (e) {
+              showToast(`Could not send the test: ${(e as Error).message}`);
+            }
+          }
+        }}
+        onSaveEditBet={(id, stake, odds) => {
+          updateBet(id, (x) => {
+            x.stake = stake;
+            x.odds = odds;
+          });
+        }}
+        onConfirmDeleteBet={(id) => {
+          updateBet(id, (x) => {
+            x.del = true;
+          });
+        }}
+        onRestoreBackup={(json) => {
+          try {
+            const parsed = JSON.parse(json) as SavedBet[];
+            if (!Array.isArray(parsed)) throw new Error('Invalid');
+            const merged = mergeBets(parsed, allBets);
+            saveAllBetsRaw(merged);
+            setAllBets(merged);
+            void syncNow(true);
+            setSyncMsg('Backup restored.');
+          } catch {
+            showToast('That is not a valid backup');
+          }
+        }}
+      />
+    </div>
+  );
+}
