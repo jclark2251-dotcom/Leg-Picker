@@ -3,10 +3,12 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   setPersistence,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   User,
 } from 'firebase/auth';
@@ -218,8 +220,39 @@ export async function signInWithGoogle(options: GoogleSignInOptions = {}): Promi
   if (Object.keys(params).length > 0) {
     provider.setCustomParameters(params);
   }
-  const cred = await signInWithPopup(auth, provider);
-  return cred.user;
+  try {
+    const popupPromise = signInWithPopup(auth, provider);
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Popup timed out or blocked')), 10000)
+    );
+    const cred = await Promise.race([popupPromise, timeoutPromise]);
+    return cred.user;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('timed out') ||
+      msg.includes('popup-blocked') ||
+      msg.includes('cancelled-popup-request') ||
+      msg.includes('unauthorized-domain')
+    ) {
+      await signInWithRedirect(auth, provider);
+      const redirectCred = await getRedirectResult(auth);
+      if (redirectCred?.user) {
+        return redirectCred.user;
+      }
+      throw new Error('Redirect sign-in initiated. Please complete sign-in.');
+    }
+    throw err;
+  }
+}
+
+export async function checkRedirectResult(): Promise<User | null> {
+  try {
+    const cred = await getRedirectResult(auth);
+    return cred?.user || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function signOutUser(): Promise<void> {

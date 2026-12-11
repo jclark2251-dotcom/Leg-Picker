@@ -81,6 +81,7 @@ import { sendNtfyTest, syncWithSheet, triggerMorningDigest } from './lib/sync';
 import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
 import {
   batchUpsertUserBetsToCloud,
+  checkRedirectResult,
   ensureUserProfile,
   GoogleSignInOptions,
   saveUserBetToCloud,
@@ -228,6 +229,7 @@ export default function App() {
 
   useEffect(() => {
     void checkPlatformBiometricAvailable().then((avail) => setBiometricAvailable(avail));
+    void checkRedirectResult();
   }, []);
 
   useEffect(() => {
