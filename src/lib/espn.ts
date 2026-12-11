@@ -1,13 +1,10 @@
 import {
   BoxPlayerStat,
   BoxScoreResult,
-  GameContext,
   GameEvent,
   GameLogEntry,
   PlayerInfo,
-  STAT_KEYS,
-  StatKey,
-  TeamDefenseMap,
+  ScheduleEvent,
   TeamInfo,
 } from '../types';
 import { auDay } from './dates';
@@ -56,9 +53,11 @@ interface RawScoreboard {
   }>;
 }
 
-export async function fetchGamesForDay(day: string): Promise<GameEvent[]> {
+export async function fetchGamesForDayDirect(day: string): Promise<GameEvent[]> {
   const prev = new Date(new Date(`${day}T12:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
-  const res = await Promise.all([prev, day].map((x) => fetchJson<RawScoreboard>(`${ESPN_BASE}/scoreboard?dates=${x.replace(/-/g, '')}`)));
+  const res = await Promise.all(
+    [prev, day].map((x) => fetchJson<RawScoreboard>(`${ESPN_BASE}/scoreboard?dates=${x.replace(/-/g, '')}`))
+  );
   const seen = new Set<string>();
   return res
     .flatMap((r) => r.events || [])
@@ -137,7 +136,7 @@ function extractInjuryStatus(entry: RawInjuryEntry): string {
   ).trim();
 }
 
-export async function fetchInjuries(eid?: string): Promise<Map<string, string>> {
+export async function fetchInjuriesDirect(eid?: string): Promise<Map<string, string>> {
   const inj = new Map<string, string>();
   const [leagueRes, summaryRes] = await Promise.allSettled([
     fetchJson<RawInjuries>(`${ESPN_BASE}/injuries`),
@@ -178,7 +177,7 @@ interface RawRoster {
   }>;
 }
 
-export async function fetchTeamRoster(teamId: string, injuries: Map<string, string>): Promise<PlayerInfo[]> {
+export async function fetchTeamRosterDirect(teamId: string, injuries: Map<string, string>): Promise<PlayerInfo[]> {
   const r = await fetchJson<RawRoster>(`${ESPN_BASE}/teams/${teamId}/roster`);
   return (r.athletes || []).map((a) => {
     const id = String(a.id);
@@ -193,8 +192,16 @@ export async function fetchTeamRoster(teamId: string, injuries: Map<string, stri
 
 interface RawGameLog {
   labels?: string[];
-  events?: Record<string, { gameDate?: string }>;
+  events?: Record<
+    string,
+    {
+      gameDate?: string;
+      atVs?: string;
+      opponent?: { id?: string | number; abbreviation?: string };
+    }
+  >;
   seasonTypes?: Array<{
+    displayName?: string;
     categories?: Array<{
       events?: Array<{
         eventId: string;
@@ -204,33 +211,49 @@ interface RawGameLog {
   }>;
 }
 
-export function parseGamelog(j: RawGameLog): GameLogEntry[] {
+export function parseGamelog(j: RawGameLog, maxCount = 25): GameLogEntry[] {
   const L = j.labels || [];
   const ix = (k: string) => L.indexOf(k);
+  const pfIdx = ix('PF') >= 0 ? ix('PF') : ix('FOULS');
   const ev = j.events || {};
   const m: GameLogEntry[] = [];
-  (j.seasonTypes || []).forEach((st) =>
+  const seen = new Set<string>();
+  const regTypes = (j.seasonTypes || []).filter((st) => !/preseason/i.test(st.displayName || ''));
+  const sourceTypes = regTypes.length ? regTypes : j.seasonTypes || [];
+
+  sourceTypes.forEach((st) =>
     (st.categories || []).forEach((c) =>
       (c.events || []).forEach((e) => {
+        const eid = String(e.eventId || '');
+        if (!eid || seen.has(eid)) return;
         const s = e.stats || [];
         const min = parseFloat(s[ix('MIN')]);
         if (!(min > 0)) return;
-        m.push({
-          id: String(e.eventId),
-          d: ev[e.eventId]?.gameDate || '',
+        seen.add(eid);
+        const meta = ev[eid];
+        const entry: GameLogEntry = {
+          id: eid,
+          d: meta?.gameDate || '',
           MIN: min,
           PTS: +s[ix('PTS')] || 0,
           AST: +s[ix('AST')] || 0,
           REB: +s[ix('REB')] || 0,
           '3PM': parseInt(String(s[ix('3PT')]).split('-')[0], 10) || 0,
-        });
+        };
+        if (pfIdx >= 0) entry.PF = parseInt(String(s[pfIdx] || '0'), 10) || 0;
+        if (meta?.atVs === 'vs') entry.homeAway = 'home';
+        else if (meta?.atVs === '@') entry.homeAway = 'away';
+        if (meta?.opponent?.id != null) entry.oppId = String(meta.opponent.id);
+        if (meta?.opponent?.abbreviation) entry.oppAbbr = String(meta.opponent.abbreviation);
+        m.push(entry);
       })
     )
   );
-  return m.sort((a, b) => b.d.localeCompare(a.d));
+  const sorted = m.sort((a, b) => b.d.localeCompare(a.d));
+  return maxCount > 0 ? sorted.slice(0, maxCount) : sorted;
 }
 
-export async function fetchPlayerGamelog(playerId: string): Promise<GameLogEntry[]> {
+export async function fetchPlayerGamelogDirect(playerId: string): Promise<GameLogEntry[]> {
   const j = await fetchJson<RawGameLog>(`${ESPN_GAMELOG}${playerId}/gamelog`);
   return parseGamelog(j);
 }
@@ -261,23 +284,33 @@ interface RawSummary {
   }>;
 }
 
-export async function fetchBoxscore(eid: string): Promise<BoxScoreResult> {
+export async function fetchBoxscoreDirect(eid: string): Promise<BoxScoreResult> {
   const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${eid}`);
   const comp = j.header?.competitions?.[0];
   const t = comp?.status?.type || {};
   const done = t.completed === true || t.state === 'post';
-  const score = (comp?.competitors || []).map((c) => `${c.team?.abbreviation || ''} ${c.score || 0}`).join(' - ');
+  const comps = comp?.competitors || [];
+  const score = comps.map((c) => `${c.team?.abbreviation || ''} ${c.score || 0}`).join(' - ');
+  const margin =
+    comps.length >= 2
+      ? Math.abs((parseFloat(String(comps[0]?.score || '0')) || 0) - (parseFloat(String(comps[1]?.score || '0')) || 0))
+      : undefined;
   const m: Record<string, BoxPlayerStat> = {};
   (j.boxscore?.players || []).forEach((tm) => {
     const st = tm.statistics?.[0];
     if (!st) return;
     const L = st.labels || [];
     const ix = (k: string) => L.indexOf(k);
+    const minIdx = ix('MIN');
+    const pfIdx = ix('PF') >= 0 ? ix('PF') : ix('FOULS');
     (st.athletes || []).forEach((a) => {
       const x = a.stats || [];
       if (!a.athlete?.id) return;
+      const dnp = !x.length || a.didNotPlay === true;
       m[String(a.athlete.id)] = {
-        dnp: !x.length || a.didNotPlay === true,
+        dnp,
+        MIN: dnp || minIdx < 0 ? 0 : parseFloat(String(x[minIdx] || '0')) || 0,
+        PF: dnp || pfIdx < 0 ? 0 : parseInt(String(x[pfIdx] || '0'), 10) || 0,
         PTS: +x[ix('PTS')] || 0,
         AST: +x[ix('AST')] || 0,
         REB: +x[ix('REB')] || 0,
@@ -291,6 +324,7 @@ export async function fetchBoxscore(eid: string): Promise<BoxScoreResult> {
     state: t.state || '',
     detail: t.shortDetail || t.detail || '',
     score,
+    margin,
   };
 }
 
@@ -298,127 +332,68 @@ interface RawSchedule {
   events?: Array<{
     id: string;
     date: string;
-    competitions?: Array<{ status?: { type?: { completed?: boolean } } }>;
+    competitions?: Array<{
+      status?: { type?: { completed?: boolean } };
+      competitors?: Array<{
+        homeAway?: 'home' | 'away';
+        team?: { id?: string | number; abbreviation?: string };
+      }>;
+    }>;
   }>;
 }
 
-async function loadDefenseStats(
-  teams: TeamInfo[],
-  schedules: Array<RawSchedule | null>,
-  onLog: (msg: string) => void
-): Promise<TeamDefenseMap | null> {
+export async function fetchScheduleDirect(teamId: string): Promise<ScheduleEvent[]> {
+  const j = await fetchJson<RawSchedule>(`${ESPN_BASE}/teams/${teamId}/schedule`);
+  return (j.events || []).slice(0, 150).map((e) => {
+    const comp = e.competitions?.[0];
+    const competitors = comp?.competitors || [];
+    const self = competitors.find((c) => String(c.team?.id || '') === String(teamId));
+    const opp = competitors.find((c) => String(c.team?.id || '') !== String(teamId));
+    return {
+      id: String(e.id),
+      date: String(e.date || ''),
+      completed: Boolean(comp?.status?.type?.completed),
+      homeAway: self?.homeAway,
+      oppId: opp?.team?.id != null ? String(opp.team.id) : undefined,
+      oppAbbr: opp?.team?.abbreviation ? String(opp.team.abbreviation) : undefined,
+    };
+  });
+}
+
+export async function fetchEventSummaryTeamTotalsDirect(
+  eid: string
+): Promise<Array<{ tid: string; PTS: number; REB: number; AST: number; '3PM': number }> | null> {
   try {
-    const isDone = (e: NonNullable<RawSchedule['events']>[number]) => e.competitions?.[0]?.status?.type?.completed;
-    const ids = new Set<string>();
-    schedules.forEach((j) => {
-      if (!j?.events) return;
-      j.events
-        .filter(isDone)
-        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-        .slice(0, 8)
-        .forEach((e) => ids.add(String(e.id)));
-    });
-
-    type GameTotals = { tid: string } & Record<StatKey, number>;
-    const games: GameTotals[][] = [];
-    await runPool(
-      [...ids],
-      async (id) => {
-        try {
-          const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${id}`);
-          const g: GameTotals[] = [];
-          (j.boxscore?.players || []).forEach((tm) => {
-            const st = tm.statistics?.[0];
-            if (!st) return;
-            const L = st.labels || [];
-            const ix = (k: string) => L.indexOf(k);
-            const T: GameTotals = { tid: String(tm.team?.id || ''), PTS: 0, REB: 0, AST: 0, '3PM': 0 };
-            (st.athletes || []).forEach((a) => {
-              const x = a.stats || [];
-              if (!x.length) return;
-              T.PTS += +x[ix('PTS')] || 0;
-              T.REB += +x[ix('REB')] || 0;
-              T.AST += +x[ix('AST')] || 0;
-              T['3PM'] += parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0;
-            });
-            g.push(T);
-          });
-          if (g.length === 2) games.push(g);
-        } catch {
-          // skip failed boxscore
-        }
-      },
-      6
-    );
-
-    if (games.length < 4) return null;
-    const base = {} as Record<StatKey, number>;
-    STAT_KEYS.forEach((k) => {
-      base[k] = games.reduce((a, g) => a + g[0][k] + g[1][k], 0) / (games.length * 2);
-    });
-
-    const def: TeamDefenseMap = {};
-    teams.forEach((x) => {
-      const al = games
-        .filter((g) => g.some((l) => l.tid === String(x.id)))
-        .map((g) => g.find((l) => l.tid !== String(x.id)))
-        .filter((v): v is GameTotals => Boolean(v));
-      if (al.length < 3) return;
-      const entry = { n: al.length } as { n: number } & Record<StatKey, { v: number; r: number }>;
-      STAT_KEYS.forEach((k) => {
-        const v = al.reduce((a, l) => a + l[k], 0) / al.length;
-        entry[k] = { v, r: v / base[k] };
+    const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${eid}`);
+    const g: Array<{ tid: string; PTS: number; REB: number; AST: number; '3PM': number }> = [];
+    (j.boxscore?.players || []).forEach((tm) => {
+      const st = tm.statistics?.[0];
+      if (!st) return;
+      const L = st.labels || [];
+      const ix = (k: string) => L.indexOf(k);
+      const T = { tid: String(tm.team?.id || ''), PTS: 0, REB: 0, AST: 0, '3PM': 0 };
+      (st.athletes || []).forEach((a) => {
+        const x = a.stats || [];
+        if (!x.length) return;
+        T.PTS += +x[ix('PTS')] || 0;
+        T.REB += +x[ix('REB')] || 0;
+        T.AST += +x[ix('AST')] || 0;
+        T['3PM'] += parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0;
       });
-      def[x.abbr] = entry;
+      g.push(T);
     });
-    return Object.keys(def).length ? def : null;
-  } catch (e) {
-    onLog(`Defence failed: ${(e as Error).message}`);
+    return g.length === 2 ? g : null;
+  } catch {
     return null;
   }
 }
 
-export async function fetchGameContext(
-  teams: TeamInfo[],
-  eid: string,
-  start: string,
-  onBaseReady: (ctx: GameContext) => void,
-  onFullReady: (ctx: GameContext) => void,
-  onLog: (msg: string) => void
-): Promise<void> {
-  const c: GameContext = { b2b: {}, spread: null, fav: '', def: null };
-  let sch: Array<RawSchedule | null> = [];
-  try {
-    const st = new Date(start).getTime();
-    sch = await Promise.all(teams.map((x) => fetchJson<RawSchedule>(`${ESPN_BASE}/teams/${x.id}/schedule`).catch(() => null)));
-    sch.forEach((j, k) => {
-      if (!j?.events) return;
-      const prev = j.events
-        .map((e) => ({
-          d: new Date(e.date).getTime(),
-          done: Boolean(e.competitions?.[0]?.status?.type?.completed),
-        }))
-        .filter((e) => e.done && e.d < st)
-        .sort((a, b) => b.d - a.d)[0];
-      if (prev && st - prev.d < 30 * 36e5) c.b2b[teams[k].abbr] = true;
-    });
-  } catch (e) {
-    onLog(`Schedule failed: ${(e as Error).message}`);
+export async function fetchSpreadDirect(eid: string): Promise<{ spread: number | null; fav: string }> {
+  const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${eid}`);
+  const pc = j.pickcenter?.[0];
+  if (pc && pc.spread != null && !isNaN(+pc.spread)) {
+    const m = String(pc.details || '').match(/^([A-Z]{2,4})\s/);
+    return { spread: Math.abs(+pc.spread), fav: m ? m[1] : '' };
   }
-  try {
-    const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${eid}`);
-    const pc = j.pickcenter?.[0];
-    if (pc && pc.spread != null && !isNaN(+pc.spread)) {
-      c.spread = Math.abs(+pc.spread);
-      const m = String(pc.details || '').match(/^([A-Z]{2,4})\s/);
-      c.fav = m ? m[1] : '';
-    }
-  } catch (e) {
-    onLog(`Spread failed: ${(e as Error).message}`);
-  }
-  onBaseReady({ ...c });
-  const def = await loadDefenseStats(teams, sch, onLog);
-  if (def) {
-    onFullReady({ ...c, def });
-  }
+  return { spread: null, fav: '' };
 }

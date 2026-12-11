@@ -27,11 +27,31 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { SavedBet, SavedLeg, ThemeMode } from '../types';
+import type {
+  CachedBoxscoreDoc,
+  GameLogEntry,
+  MissReason,
+  PlayerInfo,
+  SavedBet,
+  SavedLeg,
+  ScheduleDoc,
+  TeamDayDoc,
+  ThemeMode,
+} from '../types';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+export async function getFirebaseIdToken(): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -152,6 +172,14 @@ function sanitizeProfileFields(input: UserProfileSettings, uid: string): Record<
   return out;
 }
 
+const VALID_MISS_REASONS = new Set<MissReason>([
+  'low_minutes',
+  'blowout',
+  'foul_trouble',
+  'close_miss',
+  'just_missed',
+]);
+
 function sanitizeLeg(l: SavedLeg): SavedLeg {
   const clean: SavedLeg = {
     pid: String(l.pid || '').slice(0, 40),
@@ -164,6 +192,21 @@ function sanitizeLeg(l: SavedLeg): SavedLeg {
   if (l.act != null && Number.isFinite(Number(l.act))) clean.act = Number(l.act);
   if (l.k != null && Number.isFinite(Number(l.k))) clean.k = Number(l.k);
   if (l.m != null && Number.isFinite(Number(l.m))) clean.m = Number(l.m);
+  if (l.avgMin != null && Number.isFinite(Number(l.avgMin)) && Number(l.avgMin) > 0) {
+    clean.avgMin = Number(Number(l.avgMin).toFixed(1));
+  }
+  if (l.missReason && VALID_MISS_REASONS.has(l.missReason)) {
+    clean.missReason = l.missReason;
+  }
+  if (l.actMin != null && Number.isFinite(Number(l.actMin))) {
+    clean.actMin = Number(Number(l.actMin).toFixed(1));
+  }
+  if (l.fouls != null && Number.isFinite(Number(l.fouls))) {
+    clean.fouls = Math.max(0, Math.round(Number(l.fouls)));
+  }
+  if (l.gameMargin != null && Number.isFinite(Number(l.gameMargin))) {
+    clean.gameMargin = Math.max(0, Math.round(Number(l.gameMargin)));
+  }
   const eid = clampStr(l.eid, 40);
   if (eid) clean.eid = eid;
   const game = clampStr(l.game, 40);
@@ -443,3 +486,196 @@ export async function batchUpsertUserBetsToCloud(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+function toMillisSafe(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  return 0;
+}
+
+function sanitizeRosterList(list: PlayerInfo[]): Array<{ id: string; name: string; st: string }> {
+  return (list || []).slice(0, 30).map((p) => ({
+    id: String(p.id || '').slice(0, 30),
+    name: String(p.name || '').slice(0, 60),
+    st: String(p.st || '').slice(0, 40),
+  }));
+}
+
+function sanitizeGamelogsMap(
+  logs: Record<string, GameLogEntry[]>
+): Record<string, GameLogEntry[]> {
+  const out: Record<string, GameLogEntry[]> = {};
+  const entries = Object.entries(logs || {}).slice(0, 30);
+  for (const [pid, arr] of entries) {
+    const cleanPid = String(pid || '').slice(0, 30);
+    if (!cleanPid) continue;
+    out[cleanPid] = (Array.isArray(arr) ? arr : []).slice(0, 25).map((g) => ({
+      id: String(g.id || '').slice(0, 30),
+      d: String(g.d || '').slice(0, 40),
+      MIN: Number(g.MIN) || 0,
+      PTS: Number(g.PTS) || 0,
+      AST: Number(g.AST) || 0,
+      REB: Number(g.REB) || 0,
+      '3PM': Number(g['3PM']) || 0,
+    }));
+  }
+  return out;
+}
+
+export async function getFirestoreTeamDay(docId: string): Promise<TeamDayDoc | null> {
+  if (!auth.currentUser || !/^[a-zA-Z0-9_\-]+$/.test(docId)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'teamDay', docId));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return {
+      docId: String(d.docId || docId),
+      teamId: String(d.teamId || ''),
+      day: String(d.day || ''),
+      abbr: String(d.abbr || ''),
+      name: String(d.name || ''),
+      roster: Array.isArray(d.roster) ? (d.roster as PlayerInfo[]) : [],
+      gamelogs: (d.gamelogs && typeof d.gamelogs === 'object'
+        ? d.gamelogs
+        : {}) as Record<string, GameLogEntry[]>,
+      updatedAt: toMillisSafe(d.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveFirestoreTeamDay(data: TeamDayDoc): Promise<void> {
+  if (!auth.currentUser) return;
+  const docId = `${data.day}_${data.teamId}`;
+  if (!/^[a-zA-Z0-9_\-]{1,40}$/.test(docId)) return;
+  try {
+    const ref = doc(db, 'teamDay', docId);
+    const snap = await getDoc(ref);
+    const payload = {
+      docId,
+      teamId: String(data.teamId).slice(0, 20),
+      day: String(data.day).slice(0, 10),
+      abbr: (String(data.abbr || data.teamId).trim() || 'NBA').slice(0, 10),
+      name: (String(data.name || data.abbr || data.teamId).trim() || 'Team').slice(0, 60),
+      roster: sanitizeRosterList(data.roster),
+      gamelogs: sanitizeGamelogsMap(data.gamelogs),
+      updatedAt: serverTimestamp(),
+    };
+    if (snap.exists()) {
+      const { docId: _d, teamId: _t, day: _dy, ...updatable } = payload;
+      await updateDoc(ref, updatable);
+    } else {
+      await setDoc(ref, payload);
+    }
+  } catch {
+    // Non-fatal shared cache write
+  }
+}
+
+export async function getFirestoreSchedule(teamId: string): Promise<ScheduleDoc | null> {
+  if (!auth.currentUser || !/^[a-zA-Z0-9_\-]{1,20}$/.test(teamId)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'schedules', teamId));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return {
+      teamId: String(d.teamId || teamId),
+      abbr: typeof d.abbr === 'string' ? d.abbr : '',
+      events: Array.isArray(d.events) ? (d.events as ScheduleDoc['events']) : [],
+      updatedAt: toMillisSafe(d.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveFirestoreSchedule(data: ScheduleDoc): Promise<void> {
+  if (!auth.currentUser) return;
+  const teamId = String(data.teamId || '').slice(0, 20);
+  if (!/^[a-zA-Z0-9_\-]{1,20}$/.test(teamId)) return;
+  try {
+    const ref = doc(db, 'schedules', teamId);
+    const snap = await getDoc(ref);
+    const events = (data.events || []).slice(0, 150).map((e) => ({
+      id: String(e.id || '').slice(0, 30),
+      date: String(e.date || '').slice(0, 40),
+      completed: Boolean(e.completed),
+    }));
+    const payload: Record<string, unknown> = {
+      teamId,
+      events,
+      updatedAt: serverTimestamp(),
+    };
+    if (data.abbr) payload.abbr = String(data.abbr).slice(0, 10);
+    if (snap.exists()) {
+      const { teamId: _t, ...updatable } = payload;
+      await updateDoc(ref, updatable);
+    } else {
+      await setDoc(ref, payload);
+    }
+  } catch {
+    // Non-fatal shared cache write
+  }
+}
+
+export async function getFirestoreBoxscore(eid: string): Promise<CachedBoxscoreDoc | null> {
+  if (!auth.currentUser || !/^[a-zA-Z0-9_\-]{1,40}$/.test(eid)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'boxscores', eid));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    if (d.done !== true) return null;
+    return {
+      eid: String(d.eid || eid),
+      done: true,
+      state: String(d.state || 'post'),
+      detail: String(d.detail || ''),
+      score: String(d.score || ''),
+      margin: typeof d.margin === 'number' && Number.isFinite(d.margin) ? d.margin : undefined,
+      m: (d.m && typeof d.m === 'object' ? d.m : {}) as CachedBoxscoreDoc['m'],
+      updatedAt: toMillisSafe(d.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveFirestoreBoxscore(data: CachedBoxscoreDoc): Promise<void> {
+  if (!auth.currentUser || !data.done) return;
+  const eid = String(data.eid || '').slice(0, 40);
+  if (!/^[a-zA-Z0-9_\-]{1,40}$/.test(eid)) return;
+  try {
+    const ref = doc(db, 'boxscores', eid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) return; // Finished boxscores are immutable
+    const safeM: CachedBoxscoreDoc['m'] = {};
+    for (const [pid, stat] of Object.entries(data.m || {}).slice(0, 60)) {
+      safeM[String(pid).slice(0, 30)] = {
+        dnp: Boolean(stat.dnp),
+        MIN: Number(stat.MIN) || 0,
+        PF: Number(stat.PF) || 0,
+        PTS: Number(stat.PTS) || 0,
+        AST: Number(stat.AST) || 0,
+        REB: Number(stat.REB) || 0,
+        '3PM': Number(stat['3PM']) || 0,
+      };
+    }
+    const payload: Record<string, unknown> = {
+      eid,
+      done: true,
+      state: String(data.state || 'post').slice(0, 20),
+      detail: String(data.detail || '').slice(0, 60),
+      score: String(data.score || '').slice(0, 60),
+      m: safeM,
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof data.margin === 'number' && Number.isFinite(data.margin)) {
+      payload.margin = Math.max(0, Math.round(data.margin));
+    }
+    await setDoc(ref, payload);
+  } catch {
+    // Non-fatal shared cache write
+  }
+}
+

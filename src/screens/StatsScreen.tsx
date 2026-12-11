@@ -8,6 +8,7 @@ import {
   plOf,
 } from '../lib/analytics';
 import { addDays, auDay } from '../lib/dates';
+import { buildMissSummaryLine } from '../lib/missReview';
 import { getStartingBankroll } from '../lib/storage';
 import { BankrollChart } from '../components/BankrollChart';
 
@@ -76,6 +77,8 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     return arr;
   }, [bets]);
 
+  const missSummaryLine = useMemo(() => buildMissSummaryLine(bets), [bets]);
+
   const priceCheck = useMemo(() => {
     const b = bets.filter((x) => (x.calc || 0) > 0 && x.odds > 0);
     if (!b.length) return null;
@@ -104,6 +107,30 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
         return { name, n: a.length, w, pct: decided.length ? Math.round((100 * w) / decided.length) : 0, st, roi: st ? (pl / st) * 100 : 0 };
       })
       .filter((v): v is NonNullable<typeof v> => Boolean(v));
+  }, [settledBets]);
+
+  const roiMetrics = useMemo(() => {
+    const decided = settledBets.filter((x) => x.status === 'won' || x.status === 'lost');
+    const wonBets = decided.filter((x) => x.status === 'won');
+    const voidedCount = settledBets.length - decided.length;
+    const totalStaked = decided.reduce((sum, x) => sum + x.stake, 0);
+    const totalReturned = wonBets.reduce((sum, x) => sum + x.stake * x.odds, 0);
+    const netProfit = totalReturned - totalStaked;
+    const roiPct = totalStaked > 0 ? (netProfit / totalStaked) * 100 : null;
+    const winRatePct = decided.length > 0 ? (wonBets.length / decided.length) * 100 : null;
+    const avgWinOdds =
+      wonBets.length > 0 ? wonBets.reduce((sum, x) => sum + x.odds, 0) / wonBets.length : null;
+    return {
+      decidedCount: decided.length,
+      wonCount: wonBets.length,
+      voidedCount,
+      totalStaked,
+      totalReturned,
+      netProfit,
+      roiPct,
+      winRatePct,
+      avgWinOdds,
+    };
   }, [settledBets]);
 
   const fmtMoney = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
@@ -243,6 +270,111 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     </div>
   );
 
+  const roiCard = (
+    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          Return on investment (ROI)
+        </div>
+        {roiMetrics.roiPct != null && (
+          <span
+            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+              roiMetrics.roiPct > 0
+                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : roiMetrics.roiPct < 0
+                  ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                  : 'bg-slate-500/12 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {roiMetrics.roiPct > 0 ? 'Profitable' : roiMetrics.roiPct < 0 ? 'Negative' : 'Break-even'}
+          </span>
+        )}
+      </div>
+
+      {roiMetrics.roiPct == null ? (
+        <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
+          ROI appears once you have a settled bet with a stake.
+        </div>
+      ) : (
+        <div className="mt-2.5">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap">
+            <span
+              className={`text-3xl font-extrabold tracking-tight font-mono-num ${
+                roiMetrics.roiPct >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {roiMetrics.roiPct >= 0 ? '+' : ''}
+              {roiMetrics.roiPct.toFixed(1)}%
+            </span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+              {roiMetrics.netProfit >= 0 ? '+' : ''}
+              {fmtMoney(roiMetrics.netProfit)} net on {fmtMoney(roiMetrics.totalStaked)} staked
+            </span>
+          </div>
+
+          <div className="mt-2.5">
+            <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  roiMetrics.roiPct >= 0 ? 'bg-emerald-500' : 'bg-rose-500'
+                }`}
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.max(
+                      4,
+                      roiMetrics.totalStaked > 0
+                        ? (roiMetrics.totalReturned / (roiMetrics.totalStaked * 1.5)) * 100
+                        : 0
+                    )
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              <span>
+                {roiMetrics.decidedCount} decided bet{roiMetrics.decidedCount === 1 ? '' : 's'}
+                {roiMetrics.voidedCount > 0 ? ` · ${roiMetrics.voidedCount} void excluded` : ''}
+              </span>
+              <span>Profit ÷ total staked</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Total staked</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {fmtMoney(roiMetrics.totalStaked)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Total returned</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {fmtMoney(roiMetrics.totalReturned)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Win rate</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {roiMetrics.winRatePct != null
+                  ? `${roiMetrics.winRatePct.toFixed(0)}% (${roiMetrics.wonCount}/${roiMetrics.decidedCount})`
+                  : '-'}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Avg win odds</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {roiMetrics.avgWinOdds != null ? `$${roiMetrics.avgWinOdds.toFixed(2)}` : '-'}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   const confidenceCard = confRows && (
     <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
       <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
@@ -275,6 +407,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     return (
       <div className="space-y-3">
         {balanceCard}
+        {roiCard}
         {confidenceCard}
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-500 dark:text-slate-400">
           Leg stats appear once some of your legs have results. Tap Check results after your games.
@@ -324,6 +457,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
   return (
     <div className="space-y-3">
       {balanceCard}
+      {roiCard}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
@@ -331,6 +465,11 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
             All legs
           </div>
           {renderAggRow('Every settled leg', aggregate(legs))}
+          {missSummaryLine && (
+            <div className="pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 font-mono-num">
+              {missSummaryLine}
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">

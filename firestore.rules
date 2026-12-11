@@ -141,6 +141,106 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidTeamDay(data, docId) {
+      return data.keys().hasAll([
+        'docId',
+        'teamId',
+        'day',
+        'abbr',
+        'name',
+        'roster',
+        'gamelogs',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'docId',
+        'teamId',
+        'day',
+        'abbr',
+        'name',
+        'roster',
+        'gamelogs',
+        'updatedAt'
+      ])
+      && data.docId is string
+      && data.docId == docId
+      && isValidId(data.docId)
+      && data.docId.size() <= 40
+      && data.teamId is string
+      && data.teamId.size() >= 1
+      && data.teamId.size() <= 20
+      && data.day is string
+      && data.day.size() == 10
+      && data.abbr is string
+      && data.abbr.size() >= 2
+      && data.abbr.size() <= 10
+      && data.name is string
+      && data.name.size() >= 1
+      && data.name.size() <= 60
+      && data.roster is list
+      && data.roster.size() <= 30
+      && data.gamelogs is map
+      && data.gamelogs.size() <= 30
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSchedule(data, teamId) {
+      return data.keys().hasAll([
+        'teamId',
+        'events',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'teamId',
+        'abbr',
+        'events',
+        'updatedAt'
+      ])
+      && data.teamId is string
+      && data.teamId == teamId
+      && isValidId(data.teamId)
+      && data.teamId.size() <= 20
+      && (!('abbr' in data) || (data.abbr is string && data.abbr.size() <= 10))
+      && data.events is list
+      && data.events.size() <= 150
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBoxscore(data, eventId) {
+      return data.keys().hasAll([
+        'eid',
+        'done',
+        'state',
+        'detail',
+        'score',
+        'm',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'eid',
+        'done',
+        'state',
+        'detail',
+        'score',
+        'margin',
+        'm',
+        'updatedAt'
+      ])
+      && data.eid is string
+      && data.eid == eventId
+      && isValidId(data.eid)
+      && data.eid.size() <= 40
+      && data.done is bool
+      && data.done == true
+      && data.state is string
+      && data.state.size() <= 20
+      && data.detail is string
+      && data.detail.size() <= 60
+      && data.score is string
+      && data.score.size() <= 60
+      && (!('margin' in data) || (data.margin is number && data.margin >= 0 && data.margin <= 200))
+      && data.m is map
+      && data.m.size() <= 60
+      && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -214,6 +314,61 @@ service cloud.firestore {
           && isOwner(userId)
           && existing().ownerId == request.auth.uid;
       }
+    }
+
+    match /teamDay/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(docId)
+        && isValidTeamDay(incoming(), docId)
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(docId)
+        && isValidTeamDay(incoming(), docId)
+        && incoming().docId == existing().docId
+        && incoming().teamId == existing().teamId
+        && incoming().day == existing().day
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'abbr',
+          'name',
+          'roster',
+          'gamelogs',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /schedules/{teamId} {
+      allow get: if isSignedIn() && isValidId(teamId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(teamId)
+        && isValidSchedule(incoming(), teamId)
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(teamId)
+        && isValidSchedule(incoming(), teamId)
+        && incoming().teamId == existing().teamId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'abbr',
+          'events',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /boxscores/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(eventId)
+        && isValidBoxscore(incoming(), eventId)
+        && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
     }
   }
 }

@@ -9,6 +9,7 @@ interface OutPlayersScreenProps {
   teams: TeamInfo[];
   outSet: Set<string>;
   rostersLoading: boolean;
+  rostersRefreshing?: boolean;
   minWo: number;
   minMin: number;
   analyzing: boolean;
@@ -38,6 +39,7 @@ export const OutPlayersScreen: React.FC<OutPlayersScreenProps> = ({
   teams,
   outSet,
   rostersLoading,
+  rostersRefreshing = false,
   minWo,
   minMin,
   analyzing,
@@ -52,8 +54,16 @@ export const OutPlayersScreen: React.FC<OutPlayersScreenProps> = ({
   return (
     <div className="space-y-4">
       <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
-        <div className="font-bold text-lg text-slate-900 dark:text-white">
-          <MatchupLabel name={gameName} size={22} isDark={isDark} />
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-bold text-lg text-slate-900 dark:text-white">
+            <MatchupLabel name={gameName} size={22} isDark={isDark} />
+          </div>
+          {rostersRefreshing && !rostersLoading && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff5a1f]" />
+              <span>Updating injuries…</span>
+            </span>
+          )}
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
           Players ESPN lists as Out are pre-selected in red. Dashed ones are questionable or day-to-day: tap to treat
@@ -61,7 +71,7 @@ export const OutPlayersScreen: React.FC<OutPlayersScreenProps> = ({
         </p>
       </div>
 
-      {rostersLoading ? (
+      {rostersLoading && teams.every((t) => !t.players.length) ? (
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-500 dark:text-slate-400 flex items-center gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-[#ff5a1f]" />
           <span>Loading rosters…</span>

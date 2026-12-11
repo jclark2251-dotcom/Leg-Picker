@@ -4,7 +4,6 @@ import { SavedBet } from '../types';
 
 export type ModalState =
   | { type: 'none' }
-  | { type: 'oddsKey'; initial: string }
   | { type: 'sheet'; url: string; token: string }
   | { type: 'bankroll'; initial: number }
   | { type: 'stakePct'; initial: number }
@@ -60,7 +59,6 @@ function doPost(e) {
 interface ConfigModalProps {
   modal: ModalState;
   onClose: () => void;
-  onSaveOddsKey: (key: string) => void;
   onSaveSheet: (url: string, token: string) => void;
   onSaveBankroll: (amount: number) => void;
   onSaveStakePct: (pct: number) => void;
@@ -73,7 +71,6 @@ interface ConfigModalProps {
 export const ConfigModal: React.FC<ConfigModalProps> = ({
   modal,
   onClose,
-  onSaveOddsKey,
   onSaveSheet,
   onSaveBankroll,
   onSaveStakePct,
@@ -90,8 +87,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
   useEffect(() => {
     setCopied(false);
     setShowScript(false);
-    if (modal.type === 'oddsKey') setV1(modal.initial);
-    else if (modal.type === 'sheet') {
+    if (modal.type === 'sheet') {
       setV1(modal.url);
       setV2(modal.token);
     } else if (modal.type === 'bankroll') setV1(modal.initial ? String(modal.initial) : '');
@@ -126,7 +122,6 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-5 pb-[calc(20px+env(safe-area-inset-bottom))] shadow-2xl max-h-[88vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-            {modal.type === 'oddsKey' && 'Odds API key'}
             {modal.type === 'sheet' && 'Google Sheet sync'}
             {modal.type === 'bankroll' && 'Starting bankroll'}
             {modal.type === 'stakePct' && 'Stake per game'}
@@ -144,43 +139,6 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
-
-        {modal.type === 'oddsKey' && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              onSaveOddsKey(v1);
-              onClose();
-            }}
-            className="space-y-4"
-          >
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              Paste your Odds API key. It stays on this device only.
-            </p>
-            <input
-              type="text"
-              value={v1}
-              onChange={(e) => setV1(e.target.value)}
-              placeholder="Paste Odds API key"
-              className="w-full h-12 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-3.5 text-sm font-mono-num text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
-            />
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 min-h-[46px] rounded-2xl border border-slate-200 dark:border-slate-700 text-sm font-semibold text-slate-700 dark:text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="flex-1 min-h-[46px] rounded-2xl bg-[#ff5a1f] text-white text-sm font-bold"
-              >
-                Save key
-              </button>
-            </div>
-          </form>
-        )}
 
         {modal.type === 'sheet' && (
           <form

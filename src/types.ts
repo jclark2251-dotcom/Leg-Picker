@@ -9,6 +9,8 @@ export const RANGES: Record<StatKey, [number, number]> = {
 
 export const STAT_KEYS: StatKey[] = ['PTS', 'AST', 'REB', '3PM'];
 
+export type MissReason = 'low_minutes' | 'blowout' | 'foul_trouble' | 'close_miss' | 'just_missed';
+
 export interface PlayerInfo {
   id: string;
   name: string;
@@ -39,6 +41,10 @@ export interface GameLogEntry {
   AST: number;
   REB: number;
   '3PM': number;
+  PF?: number;
+  homeAway?: 'home' | 'away';
+  oppId?: string;
+  oppAbbr?: string;
 }
 
 export interface CandidateLeg {
@@ -56,6 +62,7 @@ export interface CandidateLeg {
   v: number[];
   odds: number;
   prices?: Record<number, number>;
+  avgMin5?: number;
   pick?: boolean;
   eid?: string;
   game?: string;
@@ -79,6 +86,11 @@ export interface SavedLeg {
   act?: number | null;
   k?: number;
   m?: number;
+  avgMin?: number;
+  missReason?: MissReason;
+  actMin?: number;
+  fouls?: number;
+  gameMargin?: number;
   eid?: string;
   game?: string;
   start?: string;
@@ -101,6 +113,8 @@ export interface SavedBet {
 
 export interface BoxPlayerStat {
   dnp: boolean;
+  MIN?: number;
+  PF?: number;
   PTS: number;
   AST: number;
   REB: number;
@@ -113,6 +127,7 @@ export interface BoxScoreResult {
   state: string;
   detail: string;
   score: string;
+  margin?: number;
 }
 
 export interface DefenseStat {
@@ -173,7 +188,7 @@ export interface Bookmaker {
 export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type NavTab = 'home' | 'picks' | 'bets' | 'stats' | 'set';
-export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface ShadowLegLog {
   id: string;
@@ -183,6 +198,13 @@ export interface ShadowLegLog {
   stat: StatKey;
   line: number;
   odds: number;
+  priceAtBuild?: number;
+  closingPrice?: number;
+  bookmaker?: string;
+  implied?: number | null;
+  closingImplied?: number | null;
+  edge?: number | null;
+  clv?: number | null;
   streak: number;
   last5: number[];
   last10: number[];
@@ -200,5 +222,206 @@ export interface ShadowLegLog {
   res?: boolean | 'void' | null;
   act?: number | null;
   settled?: boolean;
+  missReason?: MissReason;
+  actMin?: number;
+  fouls?: number;
+  gameMargin?: number;
   createdAt: number;
+}
+
+export interface TeamDayDoc {
+  docId: string;
+  teamId: string;
+  day: string;
+  abbr: string;
+  name: string;
+  roster: PlayerInfo[];
+  gamelogs: Record<string, GameLogEntry[]>;
+  updatedAt: number;
+}
+
+export interface ScheduleEvent {
+  id: string;
+  date: string;
+  completed: boolean;
+  homeAway?: 'home' | 'away';
+  oppId?: string;
+  oppAbbr?: string;
+}
+
+export interface ScheduleDoc {
+  teamId: string;
+  abbr: string;
+  events: ScheduleEvent[];
+  updatedAt: number;
+}
+
+export interface CachedBoxscoreDoc extends BoxScoreResult {
+  eid: string;
+  updatedAt: number;
+}
+
+export interface DailyApiMetrics {
+  espnLive: number;
+  espnCached: number;
+  oddsLive: number;
+  oddsCached: number;
+}
+
+export interface OddsQuotaInfo {
+  remaining: number | null;
+  used: number | null;
+  lastCost: number | null;
+  monthlyLimit: number;
+  updatedAt: number;
+  keyScope?: 'personal' | 'shared' | 'none';
+}
+
+export interface ApiMetricsSnapshot {
+  today: string;
+  days: Record<string, DailyApiMetrics>;
+  oddsQuota?: OddsQuotaInfo;
+  dailyOddsBudget?: {
+    limit: number;
+    usedToday: number;
+    remainingToday: number;
+    closingSnapshotsToday: number;
+    skippedBudgetToday: number;
+    closingCapturedCount: number;
+    watchedGamesCount: number;
+  };
+  scheduler?: {
+    lastDaily6amDay: string | null;
+    lastResearchDay?: string | null;
+    scheduledPostGameCount: number;
+    completedPostGameCount: number;
+    teamDayCachedCount: number;
+    schedulesCachedCount: number;
+    boxscoresCachedCount: number;
+  };
+}
+
+export interface OddsSnapshotLine {
+  bkKey: string;
+  bkTitle: string;
+  player: string;
+  normPlayer: string;
+  stat: StatKey;
+  line: number;
+  price: number;
+}
+
+export interface OddsSnapshotCapture {
+  ts: number;
+  kind: 'manual' | 'closing';
+  lines: OddsSnapshotLine[];
+}
+
+export interface OddsSnapshotDoc {
+  eid: string;
+  game?: string;
+  start?: string;
+  captures: OddsSnapshotCapture[];
+  closingCapturedAt?: number;
+  updatedAt: number;
+}
+
+export interface BacktestCandidate {
+  pid: string;
+  name: string;
+  teamId: string;
+  teamAbbr: string;
+  oppId: string;
+  oppAbbr: string;
+  eid: string;
+  date: string;
+  day: string;
+  stat: StatKey;
+  line: number;
+  actual: number;
+  hit: boolean;
+  streak: number;
+  avg5: number;
+  avg10: number;
+  cushion: number;
+  weakest5: number;
+  avgMin5: number;
+  minVolatility: number;
+  homeAway: 'home' | 'away' | 'unknown';
+  b2b: boolean;
+  oppDef: number | null;
+}
+
+export interface ResearchBandRow {
+  key: string;
+  label: string;
+  n: number;
+  hits: number;
+  hitRate: number;
+  ciLow: number;
+  ciHigh: number;
+  lowSample: boolean;
+}
+
+export interface ResearchPriceBandRow extends ResearchBandRow {
+  avgImplied: number;
+  edge: number;
+}
+
+export interface ResearchRuleRoiRow {
+  key: string;
+  label: string;
+  n: number;
+  hits: number;
+  hitRate: number;
+  staked: number;
+  profit: number;
+  roiPct: number;
+  lowSample: boolean;
+}
+
+export interface ResearchPricesSummary {
+  totalSettled: number;
+  pricedCount: number;
+  closingCount: number;
+  clvCount: number;
+  coveragePct: number;
+  closingCoveragePct: number;
+  avgClv: number | null;
+  avgEdge: number | null;
+  byPriceBand: ResearchPriceBandRow[];
+  roiByRule: ResearchRuleRoiRow[];
+}
+
+export interface ResearchAggregateDoc {
+  docId: string;
+  day: string;
+  generatedAt: number;
+  durationMs: number;
+  teamsCovered: number;
+  totalCandidates: number;
+  totalHits: number;
+  baselineHitRate: number;
+  baselineCiLow: number;
+  baselineCiHigh: number;
+  noteBaseRate: string;
+  noteHistoricalPrices: string;
+  bands: {
+    streak: ResearchBandRow[];
+    cushion: ResearchBandRow[];
+    stat: ResearchBandRow[];
+    lineSize: ResearchBandRow[];
+    minutes: ResearchBandRow[];
+    b2b: ResearchBandRow[];
+    oppDef: ResearchBandRow[];
+  };
+  sameDateComparison: {
+    datesCount: number;
+    backtestN: number;
+    backtestHitRate: number | null;
+    shadowN: number;
+    shadowHitRate: number | null;
+    diffPoints: number | null;
+  };
+  prices: ResearchPricesSummary;
 }

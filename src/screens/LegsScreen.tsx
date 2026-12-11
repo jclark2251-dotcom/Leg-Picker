@@ -4,6 +4,7 @@ import {
   Bookmaker,
   CandidateLeg,
   GameContext,
+  OddsQuotaInfo,
   SavedBet,
   STAT_KEYS,
   StatKey,
@@ -35,9 +36,13 @@ interface LegsScreenProps {
   selectedBkIndex: number;
   oddsMsg: string;
   oddsLoading: boolean;
+  oddsQuota?: OddsQuotaInfo | null;
+  oddsConfigured?: boolean;
   injMsg: string;
   injLoading: boolean;
   newOutsCount: number;
+  analyzing?: boolean;
+  analyzeProgress?: string;
   photosOn: boolean;
   isDark: boolean;
   onSelectStat: (s: StatKey) => void;
@@ -71,9 +76,13 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
   selectedBkIndex,
   oddsMsg,
   oddsLoading,
+  oddsQuota = null,
+  oddsConfigured = false,
   injMsg,
   injLoading,
   newOutsCount,
+  analyzing = false,
+  analyzeProgress = '',
   photosOn,
   isDark,
   onSelectStat,
@@ -151,6 +160,12 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
 
   return (
     <div className="space-y-3">
+      {(analyzing || analyzeProgress) && (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-[#ff5a1f]/40 px-4 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-2">
+          {analyzing && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff5a1f] shrink-0" />}
+          <span>{analyzeProgress || 'Loading player legs…'}</span>
+        </div>
+      )}
       {/* Odds & Injuries Toolbar */}
       <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-3.5 space-y-2">
         <div className="flex items-center gap-2">
@@ -189,11 +204,29 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
           </button>
         </div>
 
-        {(oddsLoading || oddsMsg) && (
+        {(oddsLoading || oddsMsg) ? (
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
             {oddsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#ff5a1f]" />}
             <span>{oddsLoading ? 'Getting odds…' : oddsMsg}</span>
           </div>
+        ) : (
+          (oddsConfigured || oddsQuota?.remaining != null) && (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2 flex-wrap">
+              <span>
+                Only fetches active stat markets ({Math.max(1, new Set(cands.map((c) => c.stat)).size)} cr · 10m cache)
+              </span>
+              {oddsQuota?.remaining != null && (
+                <span
+                  className={`font-mono-num font-semibold ${
+                    oddsQuota.remaining <= 50 ? 'text-amber-600 dark:text-amber-400' : ''
+                  }`}
+                >
+                  {oddsQuota.remaining}/{oddsQuota.monthlyLimit || 500}{' '}
+                  {oddsQuota.keyScope === 'personal' ? 'your credits left' : 'monthly credits left'}
+                </span>
+              )}
+            </div>
+          )
         )}
 
         {(injLoading || injMsg) && (
@@ -376,7 +409,12 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
       {/* Legs Grid */}
       {!visibleList.length ? (
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300 space-y-1.5">
-          {cands.length ? (
+          {analyzing ? (
+            <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-4 h-4 animate-spin text-[#ff5a1f]" />
+              <span>{analyzeProgress || 'Loading team logs and computing legs…'}</span>
+            </div>
+          ) : cands.length ? (
             <p>
               {hotOnly
                 ? 'No legs here are on a streak that long. Tap the streak button to show everything.'

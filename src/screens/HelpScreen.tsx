@@ -117,13 +117,15 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
         </summary>
         <div className={bodyCls}>
           <p>
-            Add your Odds API key under <strong>Settings → Odds API key</strong>. Then tap <strong>Get odds</strong> on
-            the Legs screen and pick a bookmaker from the dropdown. Prices fill in for matching lines, and you can still
-            edit them.
+            Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown. Live odds use the
+            free tier (500 credits per month) through the server&apos;s 10-minute shared cache, and prices fill in for
+            matching lines. You can still type or edit odds by hand.
           </p>
           <ul className="list-disc pl-5 space-y-1.5">
-            <li>Each tap uses about 4 credits (one per stat). The free plan has 500 a month, so tap once per game.</li>
-            <li>Switching bookmaker is free. It reuses the prices already downloaded.</li>
+            <li>Each person can be assigned their own server-side key so hitting your 500/month limit never uses anyone else&apos;s credits.</li>
+            <li>Finding the game event list costs 0 credits; each stat market with legs costs 1 credit (up to 4 per game).</li>
+            <li>The 10-minute cache is still shared—if someone else just checked a game, everyone gets those prices for 0 credits.</li>
+            <li>Switching bookmaker is free, and Settings tracks remaining monthly credits for your key.</li>
           </ul>
         </div>
       </details>

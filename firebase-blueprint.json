@@ -54,7 +54,7 @@
         },
         "oddsApiKey": {
           "type": "string",
-          "description": "Optional user-supplied The Odds API key.",
+          "description": "Deprecated client field retained only for backwards compatibility.",
           "maxLength": 128
         },
         "sheetUrl": {
@@ -186,6 +186,157 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "TeamDayCache": {
+      "title": "TeamDayCache",
+      "description": "Shared raw NBA team roster and per-player last-25-games raw logs for a single day (never out-player-dependent splits).",
+      "type": "object",
+      "properties": {
+        "docId": {
+          "type": "string",
+          "description": "Document identifier in {day}_{teamId} format.",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "ESPN NBA team ID.",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "day": {
+          "type": "string",
+          "description": "Australia/Sydney YYYY-MM-DD date string.",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "abbr": {
+          "type": "string",
+          "description": "Team abbreviation (e.g. BOS, LAL).",
+          "minLength": 2,
+          "maxLength": 10
+        },
+        "name": {
+          "type": "string",
+          "description": "Full NBA team display name.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "roster": {
+          "type": "array",
+          "description": "Bounded list of raw player roster entries ({id, name, st}).",
+          "maxLength": 30
+        },
+        "gamelogs": {
+          "type": "object",
+          "description": "Map of playerId to up to 25 raw GameLogEntry items (id, d, MIN, PTS, REB, AST, 3PM)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this teamDay document was populated or refreshed."
+        }
+      },
+      "required": [
+        "docId",
+        "teamId",
+        "day",
+        "abbr",
+        "name",
+        "roster",
+        "gamelogs",
+        "updatedAt"
+      ]
+    },
+    "TeamScheduleCache": {
+      "title": "TeamScheduleCache",
+      "description": "Shared raw ESPN schedule events per NBA team.",
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "ESPN NBA team ID.",
+          "minLength": 1,
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "abbr": {
+          "type": "string",
+          "description": "Optional team abbreviation.",
+          "maxLength": 10
+        },
+        "events": {
+          "type": "array",
+          "description": "Bounded list of schedule events ({id, date, completed}).",
+          "maxLength": 150
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when schedule was last refreshed."
+        }
+      },
+      "required": [
+        "teamId",
+        "events",
+        "updatedAt"
+      ]
+    },
+    "FinishedBoxscore": {
+      "title": "FinishedBoxscore",
+      "description": "Permanent raw boxscore record for a finished NBA event (never expires).",
+      "type": "object",
+      "properties": {
+        "eid": {
+          "type": "string",
+          "description": "ESPN event ID.",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "done": {
+          "type": "boolean",
+          "description": "Must be true for permanent finished boxscore records."
+        },
+        "state": {
+          "type": "string",
+          "description": "ESPN game state (e.g. post).",
+          "maxLength": 20
+        },
+        "detail": {
+          "type": "string",
+          "description": "Short final status string.",
+          "maxLength": 60
+        },
+        "score": {
+          "type": "string",
+          "description": "Final score summary string.",
+          "maxLength": 60
+        },
+        "margin": {
+          "type": "number",
+          "description": "Optional absolute final point margin between the two teams (0 to 200)."
+        },
+        "m": {
+          "type": "object",
+          "description": "Map of playerId to {dnp, MIN, PF, PTS, AST, REB, 3PM}."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the finished boxscore was archived."
+        }
+      },
+      "required": [
+        "eid",
+        "done",
+        "state",
+        "detail",
+        "score",
+        "m",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -200,6 +351,24 @@
         "$ref": "#/entities/UserBet"
       },
       "description": "Private subcollection of saved multi wagers accessible only to the owning user."
+    },
+    "/teamDay/{docId}": {
+      "schema": {
+        "$ref": "#/entities/TeamDayCache"
+      },
+      "description": "Shared raw NBA team roster and per-player 25-game logs keyed by {day}_{teamId}."
+    },
+    "/schedules/{teamId}": {
+      "schema": {
+        "$ref": "#/entities/TeamScheduleCache"
+      },
+      "description": "Shared raw NBA team schedule events keyed by teamId."
+    },
+    "/boxscores/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/FinishedBoxscore"
+      },
+      "description": "Immutable finished NBA event boxscores keyed by eventId."
     }
   }
 }

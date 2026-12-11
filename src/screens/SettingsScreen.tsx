@@ -1,8 +1,9 @@
 import React from 'react';
-import { ChevronRight, Cloud, Lock, LogIn, ScanFace } from 'lucide-react';
+import { ChevronRight, Cloud, Lock, LogIn, RefreshCw, ScanFace } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import { ThemeMode } from '../types';
+import { ApiMetricsSnapshot, ThemeMode } from '../types';
 import { PWAInstallButton } from '../components/PWAInstallButton';
+import { OddsSetupGuide } from '../components/OddsSetupGuide';
 
 interface SettingsScreenProps {
   user: User | null;
@@ -10,7 +11,8 @@ interface SettingsScreenProps {
   biometricLabel: string;
   biometricEnabled: boolean;
   biometricBusy: boolean;
-  oddsKeySaved: boolean;
+  oddsServerConfigured: boolean;
+  apiMetrics: ApiMetricsSnapshot | null;
   learnOn: boolean;
   confSizeOn: boolean;
   alertsOn: boolean;
@@ -24,7 +26,7 @@ interface SettingsScreenProps {
   onToggleBiometric: () => void;
   onLockNow: () => void;
   onOpenHelp: () => void;
-  onOpenOddsKey: () => void;
+  onRefreshApiMetrics: () => void;
   onToggleLearn: () => void;
   onToggleConfSize: () => void;
   onToggleAlerts: () => void;
@@ -37,6 +39,8 @@ interface SettingsScreenProps {
   onOpenStakePct: () => void;
   onExportCsv: () => void;
   onExportShadowLog: () => void;
+  onOpenResearch: () => void;
+  onUpdateDailyBudget: (limit: number) => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
@@ -45,7 +49,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   biometricLabel,
   biometricEnabled,
   biometricBusy,
-  oddsKeySaved,
+  oddsServerConfigured,
+  apiMetrics,
   learnOn,
   confSizeOn,
   alertsOn,
@@ -59,7 +64,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onToggleBiometric,
   onLockNow,
   onOpenHelp,
-  onOpenOddsKey,
+  onRefreshApiMetrics,
   onToggleLearn,
   onToggleConfSize,
   onToggleAlerts,
@@ -72,11 +77,21 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenStakePct,
   onExportCsv,
   onExportShadowLog,
+  onOpenResearch,
+  onUpdateDailyBudget,
 }) => {
+  const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
 
   const themeLabel = themeMode === 'system' ? 'Auto' : themeMode === 'dark' ? 'Dark' : 'Light';
+
+  const dayRows = apiMetrics
+    ? Object.entries(apiMetrics.days)
+        .sort(([a], [b]) => b.localeCompare(a))
+        .slice(0, 7)
+    : [];
 
   return (
     <div className="space-y-5 max-w-2xl mx-auto">
@@ -169,14 +184,154 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       </div>
 
       <section>
-        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Odds
-        </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <button onClick={onOpenOddsKey} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Odds API key</span>
-            <span className="text-sm text-slate-500 dark:text-slate-400">{oddsKeySaved ? 'Saved ✓' : 'Not set'}</span>
+        <div className="flex items-center justify-between px-1 mb-2">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Shared Cache & Daily API Log
+          </h2>
+          <button
+            type="button"
+            onClick={onRefreshApiMetrics}
+            className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Refresh</span>
           </button>
+        </div>
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-3.5 min-h-[50px]">
+            <div>
+              <div className="text-[15px] text-slate-900 dark:text-white">
+                Odds API (
+                {apiMetrics?.oddsQuota?.keyScope === 'personal'
+                  ? 'personal key'
+                  : apiMetrics?.oddsQuota?.keyScope === 'shared'
+                    ? 'shared server key'
+                    : 'server-side'}
+                )
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {apiMetrics?.oddsQuota?.keyScope === 'personal'
+                  ? 'Your own 500/mo limit · 10 min shared cache'
+                  : '10 min cache · fetches only needed stat markets'}
+              </div>
+            </div>
+            <span
+              className={`text-sm font-semibold ${
+                oddsServerConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {oddsServerConfigured ? 'Configured ✓' : 'Not configured'}
+            </span>
+          </div>
+
+          {apiMetrics?.oddsQuota && (
+            <div className="px-4 py-3 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-600 dark:text-slate-300 font-medium">
+                  {apiMetrics.oddsQuota.keyScope === 'personal'
+                    ? `Your monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`
+                    : `Free-tier monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`}
+                </span>
+                <span
+                  className={`font-mono-num font-bold ${
+                    apiMetrics.oddsQuota.remaining != null && apiMetrics.oddsQuota.remaining <= 50
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-900 dark:text-white'
+                  }`}
+                >
+                  {apiMetrics.oddsQuota.remaining != null
+                    ? `${apiMetrics.oddsQuota.remaining} / ${apiMetrics.oddsQuota.monthlyLimit || 500} left`
+                    : 'Not called yet'}
+                </span>
+              </div>
+              {apiMetrics.oddsQuota.remaining != null && (
+                <svg
+                  viewBox="0 0 100 4"
+                  preserveAspectRatio="none"
+                  className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 block"
+                  aria-label="Remaining monthly Odds API credits"
+                >
+                  <rect
+                    x="0"
+                    y="0"
+                    height="4"
+                    rx="2"
+                    width={Math.min(
+                      100,
+                      Math.max(
+                        0,
+                        Math.round(
+                          (apiMetrics.oddsQuota.remaining / (apiMetrics.oddsQuota.monthlyLimit || 500)) * 100
+                        )
+                      )
+                    )}
+                    className={apiMetrics.oddsQuota.remaining <= 50 ? 'fill-amber-500' : 'fill-emerald-500'}
+                  />
+                </svg>
+              )}
+            </div>
+          )}
+
+          <details
+            open={apiMetrics?.oddsQuota?.keyScope !== 'personal'}
+            className="group"
+          >
+            <summary className="list-none cursor-pointer px-4 py-3 text-sm font-semibold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+              <span>How to get your free Odds API key</span>
+              <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+            </summary>
+            <div className="px-4 pb-4 pt-1">
+              <OddsSetupGuide
+                userEmail={user?.email}
+                keyScope={apiMetrics?.oddsQuota?.keyScope || 'none'}
+                compact
+              />
+            </div>
+          </details>
+
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>Daily ESPN calls &amp; Odds credits vs cache hits</span>
+              {apiMetrics?.scheduler?.lastDaily6amDay && (
+                <span className="font-mono-num">6am AEDT sync: {apiMetrics.scheduler.lastDaily6amDay}</span>
+              )}
+            </div>
+
+            {dayRows.length === 0 ? (
+              <div className="text-xs text-slate-500 dark:text-slate-400">No API calls logged yet today.</div>
+            ) : (
+              <div className="space-y-2">
+                {dayRows.map(([day, m]) => {
+                  const espnTotal = m.espnLive + m.espnCached;
+                  const oddsTotal = m.oddsLive + m.oddsCached;
+                  const totalAll = espnTotal + oddsTotal;
+                  const savedAll = m.espnCached + m.oddsCached;
+                  const savedPct = totalAll > 0 ? Math.round((savedAll / totalAll) * 100) : 0;
+                  return (
+                    <div
+                      key={day}
+                      className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between font-semibold text-slate-900 dark:text-white">
+                        <span className="font-mono-num">{day}</span>
+                        <span className="text-emerald-600 dark:text-emerald-400 font-mono-num">
+                          {savedPct}% cached ({savedAll} saved)
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                        <div>
+                          ESPN: <strong>{m.espnLive}</strong> live · <strong>{m.espnCached}</strong> cached
+                        </div>
+                        <div className="text-right">
+                          Odds: <strong>{m.oddsLive}</strong> cr · <strong>{m.oddsCached}</strong> saved
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
@@ -276,6 +431,55 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <ChevronRight className="w-4 h-4 text-slate-400" />
           </button>
         </div>
+      </section>
+
+      <section>
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          aria-expanded={advancedOpen}
+          className="w-full flex items-center justify-between px-1 py-1 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+        >
+          <span>Advanced</span>
+          <ChevronRight className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? 'rotate-90' : ''}`} />
+        </button>
+
+        {advancedOpen && (
+          <div className="mt-2 rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+            <button onClick={onOpenResearch} className={rowBtn}>
+              <div>
+                <div className="font-semibold text-[15px] text-slate-900 dark:text-white">Research</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Daily season backtest, Wilson 95% intervals &amp; price CLV
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400" />
+            </button>
+
+            <div className="flex items-center justify-between px-4 py-3.5 min-h-[52px] gap-3">
+              <div>
+                <div className="text-[15px] text-slate-900 dark:text-white">Daily Odds API budget</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                  {apiMetrics?.dailyOddsBudget
+                    ? `${apiMetrics.dailyOddsBudget.usedToday}/${currentBudget} credits used today · ${apiMetrics.dailyOddsBudget.closingSnapshotsToday} closing`
+                    : `${currentBudget} credits/day cap for closing snapshots`}
+                </div>
+              </div>
+              <select
+                aria-label="Daily Odds API credit budget"
+                value={currentBudget}
+                onChange={(e) => onUpdateDailyBudget(Number(e.target.value))}
+                className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 text-xs font-mono-num font-bold text-slate-900 dark:text-white"
+              >
+                {[0, 5, 10, 15, 25, 40, 60].map((n) => (
+                  <option key={n} value={n}>
+                    {n}/day
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
       </section>
 
       <div className="text-center text-xs text-slate-500 dark:text-slate-400 py-2">

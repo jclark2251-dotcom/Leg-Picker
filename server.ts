@@ -1,0 +1,2108 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import type {
+  BacktestCandidate,
+  BoxPlayerStat,
+  GameLogEntry,
+  OddsQuotaInfo,
+  OddsSnapshotCapture,
+  OddsSnapshotDoc,
+  OddsSnapshotLine,
+  ResearchAggregateDoc,
+  ScheduleDoc,
+  ScheduleEvent,
+  ShadowLegLog,
+  StatKey,
+  TeamDayDoc,
+} from './src/types';
+import {
+  aggregateBacktestResults,
+  buildBacktestCandidatesCsv,
+  runSeasonBacktest,
+  type SeasonPlayerRecord,
+} from './src/lib/backtest';
+import { buildLegMissReview } from './src/lib/missReview';
+
+const PORT = Number(process.env.PORT) || 3000;
+const ROOT_DIR = process.cwd();
+const CACHE_FILE = '/tmp/leg-picker-shared-cache.json';
+
+const ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba';
+const ESPN_GAMELOG = 'https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/';
+const ODDS_API_BASE = 'https://api.the-odds-api.com/v4/sports/basketball_nba';
+
+const INJURY_TTL_MS = 3 * 60 * 1000; // 3 minutes
+const ODDS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const TEAM_DAY_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const SCHEDULE_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const LIVE_BOXSCORE_TTL_MS = 20 * 1000; // 20 seconds while game live
+const GAMES_TODAY_TTL_MS = 3 * 60 * 1000;
+const GAMES_PAST_TTL_MS = 6 * 60 * 60 * 1000;
+const POST_GAME_DELAY_MS = 30 * 60 * 1000; // 30 minutes after game ends
+const DEFAULT_DAILY_ODDS_BUDGET = Math.max(0, Math.min(200, Number(process.env.ODDS_DAILY_CREDIT_BUDGET) || 15));
+
+interface FirebaseConfigFile {
+  projectId?: string;
+}
+
+function readFirebaseProjectId(): string | undefined {
+  try {
+    const raw = fs.readFileSync(path.join(ROOT_DIR, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as FirebaseConfigFile;
+    return parsed.projectId;
+  } catch {
+    return undefined;
+  }
+}
+
+const FIREBASE_PROJECT_ID = readFirebaseProjectId();
+if (!getApps().length && FIREBASE_PROJECT_ID) {
+  initializeApp({ projectId: FIREBASE_PROJECT_ID });
+}
+
+interface PlayerInfo {
+  id: string;
+  name: string;
+  st: string;
+}
+
+interface TeamInfo {
+  id: string;
+  abbr: string;
+  name: string;
+  players: PlayerInfo[];
+}
+
+interface GameEvent {
+  id: string;
+  shortName: string;
+  date: string;
+  teams: TeamInfo[];
+  completed: boolean;
+  live: boolean;
+}
+
+interface BoxScoreDoc {
+  eid: string;
+  done: boolean;
+  state: string;
+  detail: string;
+  score: string;
+  margin?: number;
+  m: Record<string, BoxPlayerStat>;
+  updatedAt: number;
+}
+
+interface DailyApiMetrics {
+  espnLive: number;
+  espnCached: number;
+  oddsLive: number;
+  oddsCached: number;
+}
+
+interface DailySnapshotMetrics {
+  closingSnapshots: number;
+  skippedBudget: number;
+}
+
+interface InjuryCacheEntry {
+  entries: Array<[string, string]>;
+  updatedAt: number;
+}
+
+interface OddsEventItem {
+  id: string;
+  home_team: string;
+  away_team: string;
+}
+
+interface CachedOddsOutcome {
+  name: string;
+  description: string;
+  point: number;
+  price: number;
+}
+
+interface CachedOddsMarket {
+  key: string;
+  outcomes: CachedOddsOutcome[];
+}
+
+interface CachedBookmaker {
+  key: string;
+  title: string;
+  markets: CachedOddsMarket[];
+}
+
+interface OddsEventCacheEntry {
+  bookmakers: CachedBookmaker[];
+  marketUpdatedAt: Record<string, number>;
+  updatedAt: number;
+}
+
+interface WatchedGameEntry {
+  eid: string;
+  game: string;
+  start: string;
+  home?: string;
+  away?: string;
+  pendingBetsCount: number;
+  shadowLegsCount: number;
+  markets: AllowedOddsMarket[];
+  ownerUid?: string;
+  ownerEmail?: string;
+  updatedAt: number;
+}
+
+const ODDS_MONTHLY_LIMIT = 500;
+
+interface SeasonGameEntry extends GameLogEntry {
+  teamId?: string;
+}
+
+interface SeasonTeamPlayersCache {
+  teamId: string;
+  abbr: string;
+  updatedAt: number;
+  players: Array<{
+    pid: string;
+    name: string;
+    logs: SeasonGameEntry[];
+  }>;
+}
+
+interface PersistedCacheState {
+  teamDay: Record<string, TeamDayDoc>;
+  schedules: Record<string, ScheduleDoc>;
+  boxscores: Record<string, BoxScoreDoc>;
+  games: Record<string, { events: GameEvent[]; updatedAt: number }>;
+  oddsEvents: { events: OddsEventItem[]; updatedAt: number } | null;
+  oddsBookmakers: Record<string, OddsEventCacheEntry>;
+  oddsQuotaByKey: Record<string, OddsQuotaInfo>;
+  oddsSnapshots: Record<string, OddsSnapshotDoc>;
+  watchedGames: Record<string, WatchedGameEntry>;
+  shadowLogs: Record<string, ShadowLegLog>;
+  seasonLogs: Record<string, SeasonTeamPlayersCache>;
+  researchDoc: ResearchAggregateDoc | null;
+  researchCandidates: BacktestCandidate[];
+  metrics: Record<string, DailyApiMetrics>;
+  snapshotMetrics: Record<string, DailySnapshotMetrics>;
+  config: {
+    dailyOddsCreditBudget: number;
+  };
+  lastDaily6amDay: string;
+  lastResearchDay: string;
+  postGameDone: Record<string, number>;
+}
+
+const cacheState: PersistedCacheState = {
+  teamDay: {},
+  schedules: {},
+  boxscores: {},
+  games: {},
+  oddsEvents: null,
+  oddsBookmakers: {},
+  oddsQuotaByKey: {},
+  oddsSnapshots: {},
+  watchedGames: {},
+  shadowLogs: {},
+  seasonLogs: {},
+  researchDoc: null,
+  researchCandidates: [],
+  metrics: {},
+  snapshotMetrics: {},
+  config: {
+    dailyOddsCreditBudget: DEFAULT_DAILY_ODDS_BUDGET,
+  },
+  lastDaily6amDay: '',
+  lastResearchDay: '',
+  postGameDone: {},
+};
+
+const injuryCache = new Map<string, InjuryCacheEntry>();
+const postGameTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightTeamDay = new Map<string, Promise<TeamDayDoc>>();
+const skippedBudgetNoticeEids = new Set<string>();
+let refresh30InFlight: Promise<{ teamsUpdated: number; errors: number }> | null = null;
+let researchInFlight: Promise<ResearchAggregateDoc> | null = null;
+let closingPollInFlight = false;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sydneyParts(date = new Date()): { day: string; hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Australia/Sydney',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const h = Number(map.hour || '0');
+  return {
+    day: `${map.year}-${map.month}-${map.day}`,
+    hour: h === 24 ? 0 : h,
+    minute: Number(map.minute || '0'),
+  };
+}
+
+function auDay(date = new Date()): string {
+  return sydneyParts(date).day;
+}
+
+function loadPersistedCache(): void {
+  try {
+    if (!fs.existsSync(CACHE_FILE)) return;
+    const raw = fs.readFileSync(CACHE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedCacheState>;
+    if (parsed.teamDay) cacheState.teamDay = parsed.teamDay;
+    if (parsed.schedules) cacheState.schedules = parsed.schedules;
+    if (parsed.boxscores) cacheState.boxscores = parsed.boxscores;
+    if (parsed.games) cacheState.games = parsed.games;
+    if (parsed.oddsEvents) cacheState.oddsEvents = parsed.oddsEvents;
+    if (parsed.oddsBookmakers) cacheState.oddsBookmakers = parsed.oddsBookmakers;
+    if (parsed.oddsQuotaByKey) cacheState.oddsQuotaByKey = parsed.oddsQuotaByKey;
+    if (parsed.oddsSnapshots) cacheState.oddsSnapshots = parsed.oddsSnapshots;
+    if (parsed.watchedGames) cacheState.watchedGames = parsed.watchedGames;
+    if (parsed.shadowLogs) cacheState.shadowLogs = parsed.shadowLogs;
+    if (parsed.seasonLogs) cacheState.seasonLogs = parsed.seasonLogs;
+    if (parsed.researchDoc) cacheState.researchDoc = parsed.researchDoc;
+    if (Array.isArray(parsed.researchCandidates)) cacheState.researchCandidates = parsed.researchCandidates;
+    if (parsed.metrics) cacheState.metrics = parsed.metrics;
+    if (parsed.snapshotMetrics) cacheState.snapshotMetrics = parsed.snapshotMetrics;
+    if (parsed.config && typeof parsed.config.dailyOddsCreditBudget === 'number') {
+      cacheState.config.dailyOddsCreditBudget = parsed.config.dailyOddsCreditBudget;
+    }
+    if (typeof parsed.lastDaily6amDay === 'string') cacheState.lastDaily6amDay = parsed.lastDaily6amDay;
+    if (typeof parsed.lastResearchDay === 'string') cacheState.lastResearchDay = parsed.lastResearchDay;
+    if (parsed.postGameDone) cacheState.postGameDone = parsed.postGameDone;
+    pruneOldEntries();
+  } catch {
+    // ignore corrupt temp cache
+  }
+}
+
+function pruneOldEntries(): void {
+  const cutoff = Date.now() - 36 * 60 * 60 * 1000;
+  for (const [k, v] of Object.entries(cacheState.teamDay)) {
+    if (!v || v.updatedAt < cutoff) delete cacheState.teamDay[k];
+  }
+  for (const [k, v] of Object.entries(cacheState.games)) {
+    if (!v || v.updatedAt < cutoff) delete cacheState.games[k];
+  }
+  for (const [k, v] of Object.entries(cacheState.oddsBookmakers)) {
+    if (!v || v.updatedAt < cutoff) delete cacheState.oddsBookmakers[k];
+  }
+  const watchCutoff = Date.now() - 72 * 60 * 60 * 1000;
+  for (const [k, v] of Object.entries(cacheState.watchedGames)) {
+    if (!v || v.updatedAt < watchCutoff) delete cacheState.watchedGames[k];
+  }
+  const metricKeys = Object.keys(cacheState.metrics).sort();
+  if (metricKeys.length > 14) {
+    for (const oldKey of metricKeys.slice(0, metricKeys.length - 14)) {
+      delete cacheState.metrics[oldKey];
+    }
+  }
+  const snapMetricKeys = Object.keys(cacheState.snapshotMetrics).sort();
+  if (snapMetricKeys.length > 14) {
+    for (const oldKey of snapMetricKeys.slice(0, snapMetricKeys.length - 14)) {
+      delete cacheState.snapshotMetrics[oldKey];
+    }
+  }
+}
+
+function scheduleSaveCache(): void {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      pruneOldEntries();
+      fs.writeFileSync(CACHE_FILE, JSON.stringify(cacheState), 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+  }, 1500);
+}
+
+function ensureDayMetric(day = auDay()): DailyApiMetrics {
+  if (!cacheState.metrics[day]) {
+    cacheState.metrics[day] = { espnLive: 0, espnCached: 0, oddsLive: 0, oddsCached: 0 };
+  }
+  return cacheState.metrics[day];
+}
+
+function ensureSnapshotMetric(day = auDay()): DailySnapshotMetrics {
+  if (!cacheState.snapshotMetrics[day]) {
+    cacheState.snapshotMetrics[day] = { closingSnapshots: 0, skippedBudget: 0 };
+  }
+  return cacheState.snapshotMetrics[day];
+}
+
+function recordEspnLive(count = 1): void {
+  ensureDayMetric().espnLive += count;
+  scheduleSaveCache();
+}
+
+function recordEspnCached(count = 1): void {
+  ensureDayMetric().espnCached += count;
+  scheduleSaveCache();
+}
+
+function recordOddsLive(count = 1): void {
+  ensureDayMetric().oddsLive += count;
+  scheduleSaveCache();
+}
+
+function recordOddsCached(count = 1): void {
+  ensureDayMetric().oddsCached += count;
+  scheduleSaveCache();
+}
+
+async function fetchJson<T>(url: string, kind: 'espn' | 'odds'): Promise<T> {
+  if (kind === 'espn') recordEspnLive(1);
+  else recordOddsLive(1);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'LegPickerCache/1.0' },
+  });
+  if (!res.ok) {
+    throw new Error(`${res.status} upstream error`);
+  }
+  return (await res.json()) as T;
+}
+
+async function runPool<T>(items: T[], fn: (item: T) => Promise<void>, concurrency = 6): Promise<void> {
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, async () => {
+      while (idx < items.length) {
+        const current = idx++;
+        await fn(items[current]);
+      }
+    })
+  );
+}
+
+// Validation helpers
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TEAM_ID_RE = /^\d{1,6}$/;
+const EVENT_ID_RE = /^\d{1,20}$/;
+const TEAM_NAME_RE = /^[a-zA-Z0-9 .'\-]{2,60}$/;
+
+function isValidDay(v: unknown): v is string {
+  return typeof v === 'string' && DAY_RE.test(v);
+}
+
+function isValidTeamId(v: unknown): v is string {
+  return typeof v === 'string' && TEAM_ID_RE.test(v);
+}
+
+function isValidEid(v: unknown): v is string {
+  return typeof v === 'string' && EVENT_ID_RE.test(v);
+}
+
+interface AuthedRequest extends Request {
+  uid?: string;
+  email?: string;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  const header = req.headers.authorization || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  const token = match[1].trim();
+  if (!token || token.length > 8192) {
+    res.status(401).json({ error: 'Invalid token' });
+    return;
+  }
+  try {
+    const decoded = await getAuth().verifyIdToken(token);
+    req.uid = decoded.uid;
+    req.email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired auth token' });
+  }
+}
+
+// Upstream parsers
+interface RawScoreboard {
+  events?: Array<{
+    id: string;
+    date: string;
+    shortName: string;
+    status?: { type?: { completed?: boolean; state?: string } };
+    competitions?: Array<{
+      competitors?: Array<{
+        team: { id: string; abbreviation: string; displayName: string };
+      }>;
+    }>;
+  }>;
+}
+
+async function fetchGamesForDayServer(day: string, forceRefresh = false): Promise<{ events: GameEvent[]; cached: boolean; updatedAt: number }> {
+  const existing = cacheState.games[day];
+  const today = auDay();
+  const ttl = day >= today ? GAMES_TODAY_TTL_MS : GAMES_PAST_TTL_MS;
+  if (!forceRefresh && existing && Date.now() - existing.updatedAt < ttl) {
+    recordEspnCached(2);
+    return { events: existing.events, cached: true, updatedAt: existing.updatedAt };
+  }
+
+  const prev = new Date(new Date(`${day}T12:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
+  const res = await Promise.all(
+    [prev, day].map((d) =>
+      fetchJson<RawScoreboard>(`${ESPN_BASE}/scoreboard?dates=${d.replace(/-/g, '')}`, 'espn')
+    )
+  );
+  const seen = new Set<string>();
+  const events: GameEvent[] = res
+    .flatMap((r) => r.events || [])
+    .filter((e) => {
+      if (seen.has(e.id)) return false;
+      seen.add(e.id);
+      return auDay(new Date(e.date)) === day;
+    })
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+    .map((e) => ({
+      id: String(e.id),
+      shortName: String(e.shortName || ''),
+      date: String(e.date || ''),
+      completed: Boolean(e.status?.type?.completed),
+      live: e.status?.type?.state === 'in',
+      teams: (e.competitions?.[0]?.competitors || []).map((c) => ({
+        id: String(c.team.id),
+        abbr: String(c.team.abbreviation || ''),
+        name: String(c.team.displayName || ''),
+        players: [],
+      })),
+    }));
+
+  const updatedAt = Date.now();
+  cacheState.games[day] = { events, updatedAt };
+  scheduleSaveCache();
+  return { events, cached: false, updatedAt };
+}
+
+interface RawInjuryEntry {
+  athlete?: {
+    id?: string | number;
+    uid?: string;
+    links?: Array<{ href?: string }>;
+    headshot?: { href?: string };
+  };
+  status?: string;
+  type?: { description?: string };
+  details?: { fantasyStatus?: { description?: string; displayDescription?: string } };
+}
+
+interface RawInjuriesResponse {
+  injuries?: Array<{ injuries?: RawInjuryEntry[] }>;
+}
+
+function extractAthleteId(athlete?: RawInjuryEntry['athlete']): string {
+  if (!athlete) return '';
+  if (athlete.id != null && String(athlete.id).trim()) return String(athlete.id).trim();
+  if (athlete.uid) {
+    const m = String(athlete.uid).match(/~a:(\d+)/);
+    if (m) return m[1];
+  }
+  for (const link of athlete.links || []) {
+    const href = link?.href || '';
+    const m = href.match(/\/id\/(\d+)/) || href.match(/~a:(\d+)/);
+    if (m) return m[1];
+  }
+  if (athlete.headshot?.href) {
+    const m = athlete.headshot.href.match(/\/(\d+)\.png/);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function extractInjuryStatus(entry: RawInjuryEntry): string {
+  return (
+    entry.status ||
+    entry.details?.fantasyStatus?.displayDescription ||
+    entry.type?.description ||
+    ''
+  ).trim();
+}
+
+async function fetchInjuriesServer(eid?: string): Promise<{ entries: Array<[string, string]>; cached: boolean; updatedAt: number }> {
+  const key = eid || 'league';
+  const hit = injuryCache.get(key);
+  if (hit && Date.now() - hit.updatedAt < INJURY_TTL_MS) {
+    recordEspnCached(eid ? 2 : 1);
+    return { entries: hit.entries, cached: true, updatedAt: hit.updatedAt };
+  }
+
+  const inj = new Map<string, string>();
+  const [leagueRes, summaryRes] = await Promise.allSettled([
+    fetchJson<RawInjuriesResponse>(`${ESPN_BASE}/injuries`, 'espn'),
+    eid ? fetchJson<RawInjuriesResponse>(`${ESPN_BASE}/summary?event=${eid}`, 'espn') : Promise.resolve(null),
+  ]);
+
+  if (leagueRes.status === 'fulfilled') {
+    (leagueRes.value.injuries || []).forEach((tm) =>
+      (tm.injuries || []).forEach((i) => {
+        const pid = extractAthleteId(i.athlete);
+        const st = extractInjuryStatus(i);
+        if (pid && st) inj.set(pid, st);
+      })
+    );
+  }
+  if (summaryRes.status === 'fulfilled' && summaryRes.value) {
+    (summaryRes.value.injuries || []).forEach((tm) =>
+      (tm.injuries || []).forEach((i) => {
+        const pid = extractAthleteId(i.athlete);
+        const st = extractInjuryStatus(i);
+        if (pid && st) inj.set(pid, st);
+      })
+    );
+  }
+
+  if (leagueRes.status === 'rejected' && (!eid || summaryRes.status === 'rejected')) {
+    throw leagueRes.reason;
+  }
+
+  const entries = Array.from(inj.entries());
+  const updatedAt = Date.now();
+  injuryCache.set(key, { entries, updatedAt });
+  return { entries, cached: false, updatedAt };
+}
+
+interface RawGameLog {
+  labels?: string[];
+  events?: Record<
+    string,
+    {
+      gameDate?: string;
+      atVs?: string;
+      opponent?: { id?: string | number; abbreviation?: string };
+      team?: { id?: string | number; abbreviation?: string };
+    }
+  >;
+  seasonTypes?: Array<{
+    displayName?: string;
+    categories?: Array<{
+      events?: Array<{
+        eventId: string;
+        stats?: string[];
+      }>;
+    }>;
+  }>;
+}
+
+function parseGamelogServer(j: RawGameLog, maxCount = 25): SeasonGameEntry[] {
+  const L = j.labels || [];
+  const ix = (k: string) => L.indexOf(k);
+  const pfIdx = ix('PF') >= 0 ? ix('PF') : ix('FOULS');
+  const ev = j.events || {};
+  const m: SeasonGameEntry[] = [];
+  const seen = new Set<string>();
+  const regTypes = (j.seasonTypes || []).filter((st) => !/preseason/i.test(st.displayName || ''));
+  const sourceTypes = regTypes.length ? regTypes : j.seasonTypes || [];
+
+  sourceTypes.forEach((st) =>
+    (st.categories || []).forEach((c) =>
+      (c.events || []).forEach((e) => {
+        const eid = String(e.eventId || '');
+        if (!eid || seen.has(eid)) return;
+        const s = e.stats || [];
+        const min = parseFloat(s[ix('MIN')]);
+        if (!(min > 0)) return;
+        seen.add(eid);
+        const meta = ev[eid];
+        const entry: SeasonGameEntry = {
+          id: eid,
+          d: meta?.gameDate || '',
+          MIN: min,
+          PTS: +s[ix('PTS')] || 0,
+          AST: +s[ix('AST')] || 0,
+          REB: +s[ix('REB')] || 0,
+          '3PM': parseInt(String(s[ix('3PT')]).split('-')[0], 10) || 0,
+        };
+        if (pfIdx >= 0) entry.PF = parseInt(String(s[pfIdx] || '0'), 10) || 0;
+        if (meta?.atVs === 'vs') entry.homeAway = 'home';
+        else if (meta?.atVs === '@') entry.homeAway = 'away';
+        if (meta?.opponent?.id != null) entry.oppId = String(meta.opponent.id);
+        if (meta?.opponent?.abbreviation) entry.oppAbbr = String(meta.opponent.abbreviation);
+        if (meta?.team?.id != null) entry.teamId = String(meta.team.id);
+        m.push(entry);
+      })
+    )
+  );
+  const sorted = m.sort((a, b) => b.d.localeCompare(a.d));
+  return maxCount > 0 ? sorted.slice(0, maxCount) : sorted;
+}
+
+interface RawRosterResponse {
+  team?: { id?: string | number; abbreviation?: string; displayName?: string };
+  athletes?: Array<{
+    id: string | number;
+    displayName: string;
+    injuries?: Array<{ status?: string }>;
+  }>;
+}
+
+async function buildTeamDayFromEspn(day: string, teamId: string, abbrHint = '', nameHint = ''): Promise<TeamDayDoc> {
+  const docId = `${day}_${teamId}`;
+  const active = inFlightTeamDay.get(docId);
+  if (active) return active;
+
+  const job = (async (): Promise<TeamDayDoc> => {
+    const r = await fetchJson<RawRosterResponse>(`${ESPN_BASE}/teams/${teamId}/roster`, 'espn');
+    const roster: PlayerInfo[] = (r.athletes || [])
+      .slice(0, 30)
+      .map((a) => ({
+        id: String(a.id),
+        name: String(a.displayName || '').slice(0, 60),
+        st: String(a.injuries?.find((x) => x?.status)?.status || '').slice(0, 40),
+      }));
+
+    const teamAbbr = String(r.team?.abbreviation || abbrHint || teamId).slice(0, 10);
+    const gamelogs: Record<string, GameLogEntry[]> = {};
+    const fullPlayers: Array<{ pid: string; name: string; logs: SeasonGameEntry[] }> = [];
+
+    await runPool(
+      roster,
+      async (p) => {
+        try {
+          const raw = await fetchJson<RawGameLog>(`${ESPN_GAMELOG}${p.id}/gamelog`, 'espn');
+          const full = parseGamelogServer(raw, 100);
+          gamelogs[p.id] = full.slice(0, 25).map(({ teamId: _tid, ...rest }) => rest);
+          fullPlayers.push({ pid: p.id, name: p.name, logs: full });
+        } catch {
+          // leave missing if player has no gamelog
+        }
+      },
+      6
+    );
+
+    const doc: TeamDayDoc = {
+      docId,
+      teamId,
+      day,
+      abbr: teamAbbr,
+      name: String(r.team?.displayName || nameHint || abbrHint || teamId).slice(0, 60),
+      roster,
+      gamelogs,
+      updatedAt: Date.now(),
+    };
+    cacheState.teamDay[docId] = doc;
+    cacheState.seasonLogs[teamId] = {
+      teamId,
+      abbr: teamAbbr,
+      updatedAt: Date.now(),
+      players: fullPlayers,
+    };
+    scheduleSaveCache();
+    return doc;
+  })();
+
+  inFlightTeamDay.set(docId, job);
+  try {
+    return await job;
+  } finally {
+    inFlightTeamDay.delete(docId);
+  }
+}
+
+async function getTeamDayServer(
+  day: string,
+  teamId: string,
+  options: { forceRefresh?: boolean; abbr?: string; name?: string } = {}
+): Promise<{ doc: TeamDayDoc; cached: boolean }> {
+  const docId = `${day}_${teamId}`;
+  const existing = cacheState.teamDay[docId];
+  if (!options.forceRefresh && existing && Date.now() - existing.updatedAt < TEAM_DAY_TTL_MS) {
+    recordEspnCached(1 + existing.roster.length);
+    return { doc: existing, cached: true };
+  }
+  const doc = await buildTeamDayFromEspn(day, teamId, options.abbr, options.name);
+  return { doc, cached: false };
+}
+
+interface RawScheduleResponse {
+  team?: { abbreviation?: string };
+  events?: Array<{
+    id: string;
+    date: string;
+    competitions?: Array<{
+      status?: { type?: { completed?: boolean } };
+      competitors?: Array<{
+        homeAway?: 'home' | 'away';
+        team?: { id?: string | number; abbreviation?: string };
+      }>;
+    }>;
+  }>;
+}
+
+async function getScheduleServer(teamId: string, forceRefresh = false): Promise<{ doc: ScheduleDoc; cached: boolean }> {
+  const existing = cacheState.schedules[teamId];
+  if (!forceRefresh && existing && Date.now() - existing.updatedAt < SCHEDULE_TTL_MS) {
+    recordEspnCached(1);
+    return { doc: existing, cached: true };
+  }
+  const raw = await fetchJson<RawScheduleResponse>(`${ESPN_BASE}/teams/${teamId}/schedule`, 'espn');
+  const events: ScheduleEvent[] = (raw.events || []).slice(0, 150).map((e) => {
+    const comp = e.competitions?.[0];
+    const competitors = comp?.competitors || [];
+    const self = competitors.find((c) => String(c.team?.id || '') === String(teamId));
+    const opp = competitors.find((c) => String(c.team?.id || '') !== String(teamId));
+    return {
+      id: String(e.id),
+      date: String(e.date || ''),
+      completed: Boolean(comp?.status?.type?.completed),
+      homeAway: self?.homeAway,
+      oppId: opp?.team?.id != null ? String(opp.team.id) : undefined,
+      oppAbbr: opp?.team?.abbreviation ? String(opp.team.abbreviation) : undefined,
+    };
+  });
+  const doc: ScheduleDoc = {
+    teamId,
+    abbr: String(raw.team?.abbreviation || existing?.abbr || '').slice(0, 10),
+    events,
+    updatedAt: Date.now(),
+  };
+  cacheState.schedules[teamId] = doc;
+  scheduleSaveCache();
+  return { doc, cached: false };
+}
+
+interface RawSummaryResponse {
+  header?: {
+    competitions?: Array<{
+      status?: { type?: { completed?: boolean; state?: string; shortDetail?: string; detail?: string } };
+      competitors?: Array<{ team?: { abbreviation?: string }; score?: string }>;
+    }>;
+  };
+  boxscore?: {
+    players?: Array<{
+      statistics?: Array<{
+        labels?: string[];
+        athletes?: Array<{
+          athlete?: { id?: string | number };
+          stats?: string[];
+          didNotPlay?: boolean;
+        }>;
+      }>;
+    }>;
+  };
+  pickcenter?: Array<{ spread?: number | string; details?: string }>;
+}
+
+async function getBoxscoreServer(eid: string): Promise<{ doc: BoxScoreDoc; cached: boolean; spread: number | null; fav: string }> {
+  const existing = cacheState.boxscores[eid];
+  if (existing?.done && existing.margin != null) {
+    recordEspnCached(1);
+    return { doc: existing, cached: true, spread: null, fav: '' };
+  }
+  if (existing && !existing.done && Date.now() - existing.updatedAt < LIVE_BOXSCORE_TTL_MS) {
+    recordEspnCached(1);
+    return { doc: existing, cached: true, spread: null, fav: '' };
+  }
+
+  const j = await fetchJson<RawSummaryResponse>(`${ESPN_BASE}/summary?event=${eid}`, 'espn');
+  const comp = j.header?.competitions?.[0];
+  const t = comp?.status?.type || {};
+  const done = t.completed === true || t.state === 'post';
+  const comps = comp?.competitors || [];
+  const score = comps.map((c) => `${c.team?.abbreviation || ''} ${c.score || 0}`).join(' - ');
+  const margin =
+    comps.length >= 2
+      ? Math.abs((parseFloat(String(comps[0]?.score || '0')) || 0) - (parseFloat(String(comps[1]?.score || '0')) || 0))
+      : undefined;
+  const m: Record<string, BoxPlayerStat> = {};
+  (j.boxscore?.players || []).forEach((tm) => {
+    const st = tm.statistics?.[0];
+    if (!st) return;
+    const L = st.labels || [];
+    const ix = (k: string) => L.indexOf(k);
+    const minIdx = ix('MIN');
+    const pfIdx = ix('PF') >= 0 ? ix('PF') : ix('FOULS');
+    (st.athletes || []).forEach((a) => {
+      const x = a.stats || [];
+      if (!a.athlete?.id) return;
+      const dnp = !x.length || a.didNotPlay === true;
+      m[String(a.athlete.id)] = {
+        dnp,
+        MIN: dnp || minIdx < 0 ? 0 : parseFloat(String(x[minIdx] || '0')) || 0,
+        PF: dnp || pfIdx < 0 ? 0 : parseInt(String(x[pfIdx] || '0'), 10) || 0,
+        PTS: +x[ix('PTS')] || 0,
+        AST: +x[ix('AST')] || 0,
+        REB: +x[ix('REB')] || 0,
+        '3PM': parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0,
+      };
+    });
+  });
+
+  const pc = j.pickcenter?.[0];
+  let spread: number | null = null;
+  let fav = '';
+  if (pc && pc.spread != null && !isNaN(+pc.spread)) {
+    spread = Math.abs(+pc.spread);
+    const match = String(pc.details || '').match(/^([A-Z]{2,4})\s/);
+    fav = match ? match[1] : '';
+  }
+
+  const doc: BoxScoreDoc = {
+    eid,
+    done,
+    state: String(t.state || '').slice(0, 20),
+    detail: String(t.shortDetail || t.detail || '').slice(0, 60),
+    score: score.slice(0, 60),
+    margin,
+    m,
+    updatedAt: Date.now(),
+  };
+  cacheState.boxscores[eid] = doc;
+  if (done) {
+    enrichShadowLogsFromBoxscore(eid, doc);
+  }
+  scheduleSaveCache();
+  return { doc, cached: false, spread, fav };
+}
+
+interface RawTeamsList {
+  sports?: Array<{
+    leagues?: Array<{
+      teams?: Array<{
+        team?: { id?: string | number; abbreviation?: string; displayName?: string };
+      }>;
+    }>;
+  }>;
+}
+
+async function fetchAllNbaTeams(): Promise<Array<{ id: string; abbr: string; name: string }>> {
+  try {
+    const res = await fetchJson<RawTeamsList>(`${ESPN_BASE}/teams?limit=40`, 'espn');
+    const teams = res.sports?.[0]?.leagues?.[0]?.teams || [];
+    const parsed = teams
+      .map((entry) => entry.team)
+      .filter((t): t is NonNullable<typeof t> => Boolean(t?.id))
+      .map((t) => ({
+        id: String(t.id),
+        abbr: String(t.abbreviation || ''),
+        name: String(t.displayName || ''),
+      }));
+    if (parsed.length >= 28) return parsed;
+  } catch {
+    // fallback to team IDs 1..30 below
+  }
+  return Array.from({ length: 30 }, (_, i) => ({
+    id: String(i + 1),
+    abbr: '',
+    name: '',
+  }));
+}
+
+async function refreshAll30Teams(day = auDay()): Promise<{ teamsUpdated: number; errors: number }> {
+  if (refresh30InFlight) return refresh30InFlight;
+  refresh30InFlight = (async () => {
+    const teams = await fetchAllNbaTeams();
+    let teamsUpdated = 0;
+    let errors = 0;
+    await runPool(
+      teams,
+      async (tm) => {
+        try {
+          await buildTeamDayFromEspn(day, tm.id, tm.abbr, tm.name);
+          await getScheduleServer(tm.id, true);
+          teamsUpdated++;
+        } catch {
+          errors++;
+        }
+      },
+      2
+    );
+    cacheState.lastDaily6amDay = day;
+    scheduleSaveCache();
+    void runDailyBacktestJob(true);
+    return { teamsUpdated, errors };
+  })();
+
+  try {
+    return await refresh30InFlight;
+  } finally {
+    refresh30InFlight = null;
+  }
+}
+
+async function ensureAllTeamsSeasonLogs(day = auDay()): Promise<void> {
+  const teams = await fetchAllNbaTeams();
+  const missing = teams.filter((t) => !cacheState.seasonLogs[t.id] || !cacheState.schedules[t.id]);
+  if (!missing.length) return;
+  await runPool(
+    missing,
+    async (tm) => {
+      try {
+        if (!cacheState.seasonLogs[tm.id]) {
+          await buildTeamDayFromEspn(day, tm.id, tm.abbr, tm.name);
+        }
+        if (!cacheState.schedules[tm.id]) {
+          await getScheduleServer(tm.id, false);
+        }
+      } catch {
+        // continue with remaining teams
+      }
+    },
+    4
+  );
+}
+
+function collectSeasonPlayersForBacktest(): SeasonPlayerRecord[] {
+  const byPid = new Map<string, SeasonPlayerRecord>();
+
+  for (const teamCache of Object.values(cacheState.seasonLogs)) {
+    for (const p of teamCache.players || []) {
+      byPid.set(p.pid, {
+        pid: p.pid,
+        name: p.name,
+        teamId: teamCache.teamId,
+        teamAbbr: teamCache.abbr,
+        logs: p.logs,
+      });
+    }
+  }
+
+  // Merge any newer teamDay entries if a team wasn't yet in seasonLogs
+  for (const td of Object.values(cacheState.teamDay)) {
+    const nameMap = new Map((td.roster || []).map((p) => [p.id, p.name]));
+    for (const [pid, logs] of Object.entries(td.gamelogs || {})) {
+      if (byPid.has(pid)) continue;
+      byPid.set(pid, {
+        pid,
+        name: nameMap.get(pid) || pid,
+        teamId: td.teamId,
+        teamAbbr: td.abbr,
+        logs,
+      });
+    }
+  }
+
+  return Array.from(byPid.values());
+}
+
+function refreshResearchPricesOnly(): void {
+  if (!cacheState.researchDoc) return;
+  const shadowArr = Object.values(cacheState.shadowLogs);
+  cacheState.researchDoc = aggregateBacktestResults(cacheState.researchCandidates, shadowArr, {
+    todayDay: cacheState.researchDoc.day || auDay(),
+    teamsCovered: cacheState.researchDoc.teamsCovered,
+    durationMs: cacheState.researchDoc.durationMs,
+  });
+  scheduleSaveCache();
+}
+
+async function runDailyBacktestJob(skipFetchIfEmpty = false): Promise<ResearchAggregateDoc> {
+  if (researchInFlight) return researchInFlight;
+  researchInFlight = (async () => {
+    const today = auDay();
+    if (!skipFetchIfEmpty && Object.keys(cacheState.seasonLogs).length < 28) {
+      await ensureAllTeamsSeasonLogs(today);
+    }
+    const players = collectSeasonPlayersForBacktest();
+    const shadowArr = Object.values(cacheState.shadowLogs);
+    const { candidates, doc } = runSeasonBacktest(players, cacheState.schedules, cacheState.boxscores, {
+      todayDay: today,
+      shadowLogs: shadowArr,
+    });
+    cacheState.researchCandidates = candidates;
+    cacheState.researchDoc = doc;
+    cacheState.lastResearchDay = today;
+    scheduleSaveCache();
+    return doc;
+  })();
+
+  try {
+    return await researchInFlight;
+  } finally {
+    researchInFlight = null;
+  }
+}
+
+async function pollFinishedGamesForPostRefresh(): Promise<void> {
+  const today = auDay();
+  const yesterday = auDay(new Date(Date.now() - 864e5));
+  for (const d of [yesterday, today]) {
+    try {
+      const { events } = await fetchGamesForDayServer(d);
+      for (const ev of events) {
+        if (!ev.completed) continue;
+        if (cacheState.postGameDone[ev.id] || postGameTimers.has(ev.id)) continue;
+
+        const gameStartMs = new Date(ev.date).getTime();
+        const estEndMs = Number.isFinite(gameStartMs) ? gameStartMs + 2.5 * 3600 * 1000 : Date.now();
+        const targetRunAt = Math.max(Date.now() + 5000, Math.min(Date.now() + POST_GAME_DELAY_MS, estEndMs + POST_GAME_DELAY_MS));
+        const delayMs = targetRunAt - Date.now();
+
+        const timer = setTimeout(() => {
+          postGameTimers.delete(ev.id);
+          void (async () => {
+            try {
+              await getBoxscoreServer(ev.id);
+              const refreshDay = auDay();
+              for (const tm of ev.teams) {
+                await buildTeamDayFromEspn(refreshDay, tm.id, tm.abbr, tm.name);
+                await getScheduleServer(tm.id, true);
+              }
+              cacheState.postGameDone[ev.id] = Date.now();
+              scheduleSaveCache();
+            } catch {
+              // allow retry on next poll if upstream failed
+            }
+          })();
+        }, delayMs);
+
+        postGameTimers.set(ev.id, timer);
+      }
+    } catch {
+      // ignore background poll failures
+    }
+  }
+}
+
+const ALLOWED_ODDS_MARKETS = [
+  'player_points_alternate',
+  'player_assists_alternate',
+  'player_rebounds_alternate',
+  'player_threes_alternate',
+] as const;
+
+type AllowedOddsMarket = (typeof ALLOWED_ODDS_MARKETS)[number];
+
+const MARKET_TO_STAT: Record<string, StatKey> = {
+  player_points_alternate: 'PTS',
+  player_assists_alternate: 'AST',
+  player_rebounds_alternate: 'REB',
+  player_threes_alternate: '3PM',
+};
+
+function normalizePlayerNameServer(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[^a-z ]/g, '')
+    .replace(/ (jr|sr|ii|iii|iv)$/, '')
+    .trim();
+}
+
+function parseRequestedMarkets(raw: unknown): AllowedOddsMarket[] {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [...ALLOWED_ODDS_MARKETS];
+  }
+  const allowed = new Set<string>(ALLOWED_ODDS_MARKETS);
+  const picked = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s): s is AllowedOddsMarket => allowed.has(s));
+  const unique = Array.from(new Set(picked));
+  return unique.length ? unique : [...ALLOWED_ODDS_MARKETS];
+}
+
+function mergeBookmakerMarkets(
+  existing: CachedBookmaker[],
+  incoming: CachedBookmaker[],
+  updatedMarkets: string[]
+): CachedBookmaker[] {
+  const updatedSet = new Set(updatedMarkets);
+  const byKey = new Map<string, CachedBookmaker>();
+
+  for (const b of existing) {
+    byKey.set(b.key, {
+      key: b.key,
+      title: b.title,
+      markets: (b.markets || []).filter((m) => !updatedSet.has(m.key)),
+    });
+  }
+
+  for (const b of incoming) {
+    const prev = byKey.get(b.key) || { key: b.key, title: b.title, markets: [] };
+    prev.title = b.title || prev.title;
+    const mergedMarkets = [...prev.markets];
+    for (const m of b.markets || []) {
+      if (updatedSet.has(m.key)) {
+        mergedMarkets.push(m);
+      }
+    }
+    prev.markets = mergedMarkets;
+    byKey.set(b.key, prev);
+  }
+
+  return Array.from(byKey.values());
+}
+
+function extractSnapshotLines(bookmakers: CachedBookmaker[]): OddsSnapshotLine[] {
+  const lines: OddsSnapshotLine[] = [];
+  for (const bk of bookmakers) {
+    for (const m of bk.markets || []) {
+      const stat = MARKET_TO_STAT[m.key];
+      if (!stat) continue;
+      for (const o of m.outcomes || []) {
+        if (o.name !== 'Over' || !o.description || !(o.price > 0)) continue;
+        lines.push({
+          bkKey: bk.key,
+          bkTitle: bk.title || bk.key,
+          player: o.description,
+          normPlayer: normalizePlayerNameServer(o.description),
+          stat,
+          line: Math.round(o.point + 0.5),
+          price: o.price,
+        });
+      }
+    }
+  }
+  return lines;
+}
+
+function enrichShadowLogsFromClosingCapture(eid: string, capture: OddsSnapshotCapture): void {
+  if (!capture.lines.length) return;
+  const bestByKey = new Map<string, { price: number; bookmaker: string }>();
+  for (const line of capture.lines) {
+    const k = `${line.normPlayer}|${line.stat}|${line.line}`;
+    const prev = bestByKey.get(k);
+    const isSb = /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle);
+    if (!prev || isSb) {
+      bestByKey.set(k, { price: line.price, bookmaker: line.bkTitle || line.bkKey });
+    }
+  }
+
+  let updated = false;
+  for (const log of Object.values(cacheState.shadowLogs)) {
+    if (log.eid !== eid) continue;
+    const k = `${normalizePlayerNameServer(log.name)}|${log.stat}|${log.line}`;
+    const hit = bestByKey.get(k);
+    if (!hit) continue;
+    log.closingPrice = hit.price;
+    log.closingImplied = 1 / hit.price;
+    if (!log.bookmaker) log.bookmaker = hit.bookmaker;
+    const buildPrice = log.priceAtBuild || (log.odds > 0 ? log.odds : undefined);
+    if (buildPrice && buildPrice > 0) {
+      log.clv = buildPrice / hit.price - 1;
+      log.implied = 1 / buildPrice;
+    }
+    if (log.settled && (log.res === true || log.res === false)) {
+      const refPrice = buildPrice || hit.price;
+      if (refPrice > 0) {
+        log.implied = 1 / refPrice;
+        log.edge = (log.res ? 1 : 0) - log.implied;
+      }
+    }
+    updated = true;
+  }
+  if (updated) {
+    refreshResearchPricesOnly();
+  }
+}
+
+function enrichShadowLogsFromBoxscore(eid: string, bx: BoxScoreDoc): void {
+  if (!bx.done) return;
+  let updated = false;
+  for (const log of Object.values(cacheState.shadowLogs)) {
+    if (log.eid !== eid) continue;
+    const a = bx.m[log.pid];
+    if (!a || a.dnp) {
+      if (log.res !== 'void') {
+        log.res = 'void';
+        log.act = null;
+        log.settled = true;
+        updated = true;
+      }
+      continue;
+    }
+    const actual = a[log.stat];
+    const hit = actual >= log.line;
+    log.act = actual;
+    log.res = hit;
+    log.settled = true;
+    if (!hit) {
+      const rev = buildLegMissReview(actual, log.line, a, bx, log.avgMin5);
+      log.missReason = rev.missReason;
+      log.actMin = rev.actMin;
+      log.fouls = rev.fouls;
+      log.gameMargin = rev.gameMargin;
+    }
+    const refPrice = log.priceAtBuild || (log.odds > 0 ? log.odds : log.closingPrice);
+    if (refPrice && refPrice > 0) {
+      log.implied = 1 / refPrice;
+      log.edge = (hit ? 1 : 0) - log.implied;
+    }
+    if (log.closingPrice && log.closingPrice > 0) {
+      log.closingImplied = 1 / log.closingPrice;
+      const buildP = log.priceAtBuild || (log.odds > 0 ? log.odds : 0);
+      if (buildP > 0) {
+        log.clv = buildP / log.closingPrice - 1;
+      }
+    }
+    updated = true;
+  }
+  if (updated) {
+    refreshResearchPricesOnly();
+  }
+}
+
+function recordOddsSnapshot(
+  eid: string,
+  bookmakers: CachedBookmaker[],
+  kind: 'manual' | 'closing',
+  meta?: { game?: string; start?: string }
+): void {
+  if (!isValidEid(eid) || !bookmakers.length) return;
+  const lines = extractSnapshotLines(bookmakers);
+  if (!lines.length) return;
+  const now = Date.now();
+  const doc: OddsSnapshotDoc = cacheState.oddsSnapshots[eid] || {
+    eid,
+    game: meta?.game,
+    start: meta?.start,
+    captures: [],
+    updatedAt: now,
+  };
+  if (meta?.game && !doc.game) doc.game = meta.game;
+  if (meta?.start && !doc.start) doc.start = meta.start;
+
+  const last = doc.captures[doc.captures.length - 1];
+  if (kind === 'closing' && doc.closingCapturedAt) {
+    return;
+  }
+  // Avoid redundant identical manual snapshots within 90s
+  if (kind === 'manual' && last && last.kind === 'manual' && now - last.ts < 90 * 1000 && last.lines.length === lines.length) {
+    return;
+  }
+
+  const capture: OddsSnapshotCapture = { ts: now, kind, lines };
+  doc.captures.push(capture);
+  if (doc.captures.length > 20) {
+    // Keep first capture, any closing capture, and latest 18 captures
+    const closing = doc.captures.find((c) => c.kind === 'closing');
+    const tail = doc.captures.slice(-18);
+    doc.captures = closing && !tail.includes(closing) ? [closing, ...tail.slice(-17)] : tail;
+  }
+  if (kind === 'closing') {
+    doc.closingCapturedAt = now;
+    enrichShadowLogsFromClosingCapture(eid, capture);
+  }
+  doc.updatedAt = now;
+  cacheState.oddsSnapshots[eid] = doc;
+  scheduleSaveCache();
+}
+
+function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallback: string } {
+  const fallback = (process.env.ODDS_API_KEY || '').trim();
+  const raw = (process.env.ODDS_API_KEYS || '').trim();
+  const byPrincipal = new Map<string, string>();
+  if (!raw) return { byPrincipal, fallback };
+
+  if (raw.startsWith('{')) {
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(obj)) {
+        if (typeof v === 'string' && v.trim()) {
+          byPrincipal.set(k.trim().toLowerCase(), v.trim());
+        }
+      }
+      return { byPrincipal, fallback };
+    } catch {
+      // fall through to delimited parser
+    }
+  }
+
+  for (const part of raw.split(/[\n,;]+/)) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const principal = part.slice(0, idx).trim().toLowerCase();
+    const key = part.slice(idx + 1).trim();
+    if (principal && key) {
+      byPrincipal.set(principal, key);
+    }
+  }
+  return { byPrincipal, fallback };
+}
+
+function hashKeyId(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+}
+
+function resolveUserOddsKey(req: Pick<AuthedRequest, 'uid' | 'email'>): {
+  apiKey: string;
+  keyId: string;
+  keyScope: 'personal' | 'shared' | 'none';
+} {
+  const { byPrincipal, fallback } = parseConfiguredOddsKeys();
+  const email = (req.email || '').trim().toLowerCase();
+  const uid = (req.uid || '').trim().toLowerCase();
+  const personal = (email && byPrincipal.get(email)) || (uid && byPrincipal.get(uid)) || '';
+  if (personal) {
+    return { apiKey: personal, keyId: hashKeyId(personal), keyScope: 'personal' };
+  }
+  if (fallback) {
+    return { apiKey: fallback, keyId: hashKeyId(fallback), keyScope: 'shared' };
+  }
+  return { apiKey: '', keyId: 'none', keyScope: 'none' };
+}
+
+function getQuotaForKey(keyId: string, keyScope: 'personal' | 'shared' | 'none'): OddsQuotaInfo {
+  const existing = keyId !== 'none' ? cacheState.oddsQuotaByKey[keyId] : undefined;
+  return {
+    remaining: existing?.remaining ?? null,
+    used: existing?.used ?? null,
+    lastCost: existing?.lastCost ?? null,
+    monthlyLimit: existing?.monthlyLimit || ODDS_MONTHLY_LIMIT,
+    updatedAt: existing?.updatedAt || 0,
+    keyScope,
+  };
+}
+
+function normalizeTeamName(name: string): string {
+  const lower = String(name || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (lower === 'la clippers') return 'los angeles clippers';
+  return lower;
+}
+
+function findMatchingEidFromCache(normHome: string, normAway: string): { eid: string; game: string; start: string } | null {
+  for (const dayEntry of Object.values(cacheState.games)) {
+    for (const ev of dayEntry.events || []) {
+      if (ev.teams.length < 2) continue;
+      const t0 = normalizeTeamName(ev.teams[0].name);
+      const t1 = normalizeTeamName(ev.teams[1].name);
+      if ((t0 === normHome && t1 === normAway) || (t0 === normAway && t1 === normHome)) {
+        return { eid: ev.id, game: ev.shortName, start: ev.date };
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchOddsApiJson<T>(
+  url: string,
+  fallbackCost: number,
+  keyId: string,
+  keyScope: 'personal' | 'shared'
+): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'LegPickerCache/1.0' },
+  });
+
+  const remRaw = res.headers.get('x-requests-remaining');
+  const usedRaw = res.headers.get('x-requests-used');
+  const lastRaw = res.headers.get('x-requests-last');
+
+  const remNum = remRaw != null && remRaw !== '' ? Number(remRaw) : NaN;
+  const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
+  const lastNum = lastRaw != null && lastRaw !== '' ? Number(lastRaw) : NaN;
+  const actualCost = Number.isFinite(lastNum) ? lastNum : fallbackCost;
+
+  const prevQuota = getQuotaForKey(keyId, keyScope);
+  if (Number.isFinite(remNum) || Number.isFinite(usedNum) || Number.isFinite(lastNum)) {
+    cacheState.oddsQuotaByKey[keyId] = {
+      remaining: Number.isFinite(remNum) ? remNum : prevQuota.remaining,
+      used: Number.isFinite(usedNum) ? usedNum : prevQuota.used,
+      lastCost: actualCost,
+      monthlyLimit: ODDS_MONTHLY_LIMIT,
+      updatedAt: Date.now(),
+    };
+    scheduleSaveCache();
+  }
+
+  if (actualCost > 0) {
+    recordOddsLive(actualCost);
+  }
+
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    if (res.status === 401 || res.status === 429 || /OUT_OF_USAGE_CREDITS/i.test(bodyText)) {
+      cacheState.oddsQuotaByKey[keyId] = {
+        ...getQuotaForKey(keyId, keyScope),
+        remaining: 0,
+        monthlyLimit: ODDS_MONTHLY_LIMIT,
+        updatedAt: Date.now(),
+      };
+      scheduleSaveCache();
+      throw new Error(
+        keyScope === 'personal'
+          ? 'Your personal Odds API free-tier limit is reached (0/500 credits left). Type Sportsbet odds manually.'
+          : 'Monthly Odds API free-tier limit reached (0/500 credits left). Type Sportsbet odds manually.'
+      );
+    }
+    throw new Error(`${res.status} upstream error`);
+  }
+
+  return {
+    data: (await res.json()) as T,
+    cost: actualCost,
+    quota: getQuotaForKey(keyId, keyScope),
+  };
+}
+
+async function fetchOddsServer(
+  home: string,
+  away: string,
+  requestedMarkets: AllowedOddsMarket[],
+  userPrincipal: Pick<AuthedRequest, 'uid' | 'email'>,
+  snapshotMeta?: { eid?: string; game?: string; start?: string; forceFresh?: boolean; kind?: 'manual' | 'closing' }
+): Promise<{
+  bookmakers: CachedBookmaker[];
+  cached: boolean;
+  stale?: boolean;
+  creditsUsed: number;
+  creditsSaved: number;
+  quota: OddsQuotaInfo;
+  warning?: string;
+  updatedAt: number;
+}> {
+  const resolved = resolveUserOddsKey(userPrincipal);
+  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope);
+
+  const now = Date.now();
+  const normHome = normalizeTeamName(home);
+  const normAway = normalizeTeamName(away);
+  const pairKey = [normHome, normAway].sort().join('|');
+  const existing = cacheState.oddsBookmakers[pairKey];
+
+  const resolvedMeta =
+    snapshotMeta?.eid && isValidEid(snapshotMeta.eid)
+      ? { eid: snapshotMeta.eid, game: snapshotMeta.game, start: snapshotMeta.start }
+      : findMatchingEidFromCache(normHome, normAway);
+
+  const missingMarkets = snapshotMeta?.forceFresh
+    ? [...requestedMarkets]
+    : requestedMarkets.filter((m) => !existing || now - (existing.marketUpdatedAt[m] || 0) >= ODDS_TTL_MS);
+  const cachedMarketsCount = requestedMarkets.length - missingMarkets.length;
+
+  // Always serve the 10-minute shared cache first even if this user's own key is exhausted or unset
+  if (missingMarkets.length === 0 && existing) {
+    recordOddsCached(requestedMarkets.length);
+    if (resolvedMeta?.eid) {
+      recordOddsSnapshot(
+        resolvedMeta.eid,
+        existing.bookmakers,
+        snapshotMeta?.kind || 'manual',
+        { game: resolvedMeta.game, start: resolvedMeta.start }
+      );
+    }
+    return {
+      bookmakers: existing.bookmakers,
+      cached: true,
+      creditsUsed: 0,
+      creditsSaved: requestedMarkets.length,
+      quota: userQuota,
+      updatedAt: existing.updatedAt,
+    };
+  }
+
+  if (!resolved.apiKey || resolved.keyScope === 'none') {
+    throw new Error('ODDS_API_KEY is not configured on the server');
+  }
+
+  // Protect this user's 500/month key quota independently from other users
+  if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
+    if (existing && existing.bookmakers.length) {
+      return {
+        bookmakers: existing.bookmakers,
+        cached: true,
+        stale: true,
+        creditsUsed: 0,
+        creditsSaved: requestedMarkets.length,
+        quota: userQuota,
+        warning: `Only ${userQuota.remaining}/500 credits left on your key — showing earlier cached prices.`,
+        updatedAt: existing.updatedAt,
+      };
+    }
+    throw new Error(
+      `Your Odds API limit is reached (${userQuota.remaining}/500 credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`
+    );
+  }
+
+  // /events endpoint costs 0 credits on The Odds API
+  let events: OddsEventItem[];
+  if (cacheState.oddsEvents && now - cacheState.oddsEvents.updatedAt < ODDS_TTL_MS) {
+    events = cacheState.oddsEvents.events;
+  } else {
+    const eventsRes = await fetchOddsApiJson<OddsEventItem[]>(
+      `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
+      0,
+      resolved.keyId,
+      resolved.keyScope
+    );
+    events = eventsRes.data;
+    cacheState.oddsEvents = { events, updatedAt: Date.now() };
+    scheduleSaveCache();
+  }
+
+  const matched = events.find((e) => {
+    const h = normalizeTeamName(e.home_team);
+    const a = normalizeTeamName(e.away_team);
+    return (h === normHome && a === normAway) || (h === normAway && a === normHome);
+  });
+  if (!matched) {
+    throw new Error('this game is not in the odds feed yet');
+  }
+
+  // Only request the uncached markets needed for this game's candidate legs (1 credit per market)
+  const oddsRes = await fetchOddsApiJson<{ bookmakers?: CachedBookmaker[] }>(
+    `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
+    missingMarkets.length,
+    resolved.keyId,
+    resolved.keyScope
+  );
+
+  const mergedBookmakers = mergeBookmakerMarkets(
+    existing?.bookmakers || [],
+    oddsRes.data.bookmakers || [],
+    missingMarkets
+  );
+  const updatedAt = Date.now();
+  const nextMarketTimes = { ...(existing?.marketUpdatedAt || {}) };
+  for (const m of missingMarkets) {
+    nextMarketTimes[m] = updatedAt;
+  }
+
+  cacheState.oddsBookmakers[pairKey] = {
+    bookmakers: mergedBookmakers,
+    marketUpdatedAt: nextMarketTimes,
+    updatedAt,
+  };
+  if (resolvedMeta?.eid) {
+    recordOddsSnapshot(
+      resolvedMeta.eid,
+      mergedBookmakers,
+      snapshotMeta?.kind || 'manual',
+      { game: resolvedMeta.game, start: resolvedMeta.start }
+    );
+  }
+  scheduleSaveCache();
+
+  if (cachedMarketsCount > 0) {
+    recordOddsCached(cachedMarketsCount);
+  }
+
+  return {
+    bookmakers: mergedBookmakers,
+    cached: false,
+    creditsUsed: oddsRes.cost,
+    creditsSaved: cachedMarketsCount,
+    quota: oddsRes.quota,
+    updatedAt,
+  };
+}
+
+function findTeamsForEid(eid: string): { home: string; away: string; start?: string; game?: string } | null {
+  for (const dayEntry of Object.values(cacheState.games)) {
+    const ev = (dayEntry.events || []).find((e) => e.id === eid);
+    if (ev && ev.teams.length >= 2) {
+      return {
+        home: ev.teams[0].name,
+        away: ev.teams[1].name,
+        start: ev.date,
+        game: ev.shortName,
+      };
+    }
+  }
+  return null;
+}
+
+export function canTakeClosingSnapshotToday(neededCredits: number): { allowed: boolean; remainingToday: number } {
+  const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
+  const usedToday = cacheState.metrics[auDay()]?.oddsLive || 0;
+  const remainingToday = Math.max(0, limit - usedToday);
+  return {
+    allowed: neededCredits <= remainingToday,
+    remainingToday,
+  };
+}
+
+async function pollClosingOddsSnapshots(): Promise<void> {
+  if (closingPollInFlight) return;
+  closingPollInFlight = true;
+  try {
+    const now = Date.now();
+    const today = auDay();
+    for (const w of Object.values(cacheState.watchedGames)) {
+      if (!(w.pendingBetsCount >= 1 || w.shadowLegsCount >= 5)) continue;
+      if (cacheState.oddsSnapshots[w.eid]?.closingCapturedAt) continue;
+
+      const resolvedTeams = (!w.home || !w.away) ? findTeamsForEid(w.eid) : null;
+      const home = w.home || resolvedTeams?.home || '';
+      const away = w.away || resolvedTeams?.away || '';
+      const startStr = w.start || resolvedTeams?.start || '';
+      if (!home || !away || !startStr) continue;
+
+      const startMs = Date.parse(startStr);
+      if (!Number.isFinite(startMs)) continue;
+      const msToTip = startMs - now;
+      // Trigger ~10 min before tip-off (12 min before down to 1 min after tip if delayed)
+      if (msToTip > 12 * 60 * 1000 || msToTip < -60 * 1000) continue;
+
+      const markets = w.markets.length ? w.markets : [...ALLOWED_ODDS_MARKETS];
+      const budgetCheck = canTakeClosingSnapshotToday(markets.length);
+      if (!budgetCheck.allowed) {
+        if (!skippedBudgetNoticeEids.has(`${today}_${w.eid}`)) {
+          skippedBudgetNoticeEids.add(`${today}_${w.eid}`);
+          ensureSnapshotMetric(today).skippedBudget += 1;
+          scheduleSaveCache();
+        }
+        continue;
+      }
+
+      const keyOwner = resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
+      if (!keyOwner.apiKey || keyOwner.keyScope === 'none') continue;
+      const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope);
+      if (quota.remaining !== null && quota.remaining < markets.length) continue;
+
+      try {
+        await fetchOddsServer(
+          home,
+          away,
+          markets,
+          { uid: w.ownerUid, email: w.ownerEmail },
+          {
+            eid: w.eid,
+            game: w.game || resolvedTeams?.game,
+            start: startStr,
+            forceFresh: true,
+            kind: 'closing',
+          }
+        );
+        ensureSnapshotMetric(today).closingSnapshots += 1;
+        scheduleSaveCache();
+      } catch {
+        // retry on next 60s tick if transient network error
+      }
+    }
+  } finally {
+    closingPollInFlight = false;
+  }
+}
+
+function startSchedulers(): void {
+  const checkClock = () => {
+    const { day, hour } = sydneyParts();
+    if (hour >= 6 && cacheState.lastDaily6amDay !== day && !refresh30InFlight) {
+      void refreshAll30Teams(day);
+    } else if (
+      cacheState.lastResearchDay !== day &&
+      Object.keys(cacheState.seasonLogs).length >= 20 &&
+      !researchInFlight
+    ) {
+      void runDailyBacktestJob(true);
+    }
+  };
+  setInterval(checkClock, 60 * 1000);
+  setInterval(() => void pollClosingOddsSnapshots(), 60 * 1000);
+  setInterval(() => void pollFinishedGamesForPostRefresh(), 5 * 60 * 1000);
+  setTimeout(() => {
+    checkClock();
+    void pollFinishedGamesForPostRefresh();
+    void pollClosingOddsSnapshots();
+  }, 5000);
+}
+
+async function startServer(): Promise<void> {
+  loadPersistedCache();
+  startSchedulers();
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/metrics/api-calls', requireAuth, (req: AuthedRequest, res: Response) => {
+    const today = auDay();
+    ensureDayMetric(today);
+    const snapToday = ensureSnapshotMetric(today);
+    const resolved = resolveUserOddsKey(req);
+    const usedToday = cacheState.metrics[today]?.oddsLive || 0;
+    const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
+    res.json({
+      today,
+      days: cacheState.metrics,
+      oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+      dailyOddsBudget: {
+        limit,
+        usedToday,
+        remainingToday: Math.max(0, limit - usedToday),
+        closingSnapshotsToday: snapToday.closingSnapshots,
+        skippedBudgetToday: snapToday.skippedBudget,
+        closingCapturedCount: Object.values(cacheState.oddsSnapshots).filter((s) => Boolean(s.closingCapturedAt)).length,
+        watchedGamesCount: Object.values(cacheState.watchedGames).filter(
+          (w) => w.pendingBetsCount >= 1 || w.shadowLegsCount >= 5
+        ).length,
+      },
+      scheduler: {
+        lastDaily6amDay: cacheState.lastDaily6amDay || null,
+        lastResearchDay: cacheState.lastResearchDay || null,
+        scheduledPostGameCount: postGameTimers.size,
+        completedPostGameCount: Object.keys(cacheState.postGameDone).length,
+        teamDayCachedCount: Object.keys(cacheState.teamDay).length,
+        schedulesCachedCount: Object.keys(cacheState.schedules).length,
+        boxscoresCachedCount: Object.values(cacheState.boxscores).filter((b) => b.done).length,
+      },
+    });
+  });
+
+  app.post('/api/live/odds/budget', requireAuth, (req: AuthedRequest, res: Response) => {
+    const rawLimit = Number((req.body as { limit?: unknown } | undefined)?.limit);
+    if (!Number.isFinite(rawLimit) || rawLimit < 0 || rawLimit > 200) {
+      res.status(400).json({ error: 'Budget must be between 0 and 200 credits/day' });
+      return;
+    }
+    const limit = Math.round(rawLimit);
+    cacheState.config.dailyOddsCreditBudget = limit;
+    scheduleSaveCache();
+    const usedToday = cacheState.metrics[auDay()]?.oddsLive || 0;
+    res.json({
+      limit,
+      usedToday,
+      remainingToday: Math.max(0, limit - usedToday),
+    });
+  });
+
+  app.get('/api/live/injuries', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const rawEid = req.query.eid;
+    if (rawEid !== undefined && !isValidEid(rawEid)) {
+      res.status(400).json({ error: 'Invalid event id' });
+      return;
+    }
+    try {
+      const result = await fetchInjuriesServer(rawEid);
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to fetch injuries' });
+    }
+  });
+
+  app.get('/api/live/odds/status', requireAuth, (req: AuthedRequest, res: Response) => {
+    const resolved = resolveUserOddsKey(req);
+    res.json({
+      configured: Boolean(resolved.apiKey),
+      quota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+    });
+  });
+
+  app.get('/api/live/odds', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const home = typeof req.query.home === 'string' ? req.query.home.trim() : '';
+    const away = typeof req.query.away === 'string' ? req.query.away.trim() : '';
+    const eid = typeof req.query.eid === 'string' && isValidEid(req.query.eid) ? req.query.eid : undefined;
+    const game = typeof req.query.game === 'string' ? req.query.game.slice(0, 80) : undefined;
+    const start = typeof req.query.start === 'string' ? req.query.start.slice(0, 40) : undefined;
+    if (!TEAM_NAME_RE.test(home) || !TEAM_NAME_RE.test(away)) {
+      res.status(400).json({ error: 'Invalid home/away team parameters' });
+      return;
+    }
+    const requestedMarkets = parseRequestedMarkets(req.query.markets);
+    const resolved = resolveUserOddsKey(req);
+    try {
+      const result = await fetchOddsServer(home, away, requestedMarkets, req, {
+        eid,
+        game,
+        start,
+        kind: 'manual',
+      });
+      res.json(result);
+    } catch (e) {
+      const msg = (e as Error).message || 'Failed to fetch odds';
+      const status = msg.includes('not configured')
+        ? 503
+        : msg.includes('limit')
+          ? 429
+          : 502;
+      res.status(status).json({
+        error: msg,
+        quota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+      });
+    }
+  });
+
+  app.get('/api/odds/snapshots', requireAuth, (req: AuthedRequest, res: Response) => {
+    const raw = typeof req.query.eids === 'string' ? req.query.eids : '';
+    const eids = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => isValidEid(s))
+      .slice(0, 40);
+    const snapshots: Record<string, OddsSnapshotDoc> = {};
+    for (const eid of eids) {
+      if (cacheState.oddsSnapshots[eid]) {
+        snapshots[eid] = cacheState.oddsSnapshots[eid];
+      }
+    }
+    res.json({ snapshots });
+  });
+
+  app.post('/api/research/sync', requireAuth, (req: AuthedRequest, res: Response) => {
+    const body = (req.body || {}) as {
+      watchedGames?: Array<{
+        eid?: string;
+        game?: string;
+        start?: string;
+        home?: string;
+        away?: string;
+        pendingBetsCount?: number;
+        shadowLegsCount?: number;
+        markets?: string[];
+      }>;
+      shadowLogs?: ShadowLegLog[];
+    };
+
+    const now = Date.now();
+    for (const g of (body.watchedGames || []).slice(0, 40)) {
+      if (!g?.eid || !isValidEid(g.eid)) continue;
+      const prev = cacheState.watchedGames[g.eid];
+      const allowedSet = new Set<string>(ALLOWED_ODDS_MARKETS);
+      const markets = (g.markets || []).filter((m): m is AllowedOddsMarket => allowedSet.has(m));
+      cacheState.watchedGames[g.eid] = {
+        eid: g.eid,
+        game: String(g.game || prev?.game || '').slice(0, 80),
+        start: String(g.start || prev?.start || '').slice(0, 40),
+        home: g.home ? String(g.home).slice(0, 60) : prev?.home,
+        away: g.away ? String(g.away).slice(0, 60) : prev?.away,
+        pendingBetsCount: Math.max(0, Math.round(Number(g.pendingBetsCount) || 0)),
+        shadowLegsCount: Math.max(0, Math.round(Number(g.shadowLegsCount) || 0)),
+        markets: markets.length ? markets : prev?.markets || [...ALLOWED_ODDS_MARKETS],
+        ownerUid: req.uid || prev?.ownerUid,
+        ownerEmail: req.email || prev?.ownerEmail,
+        updatedAt: now,
+      };
+    }
+
+    let logsUpdated = false;
+    for (const l of (body.shadowLogs || []).slice(-1000)) {
+      if (!l || typeof l.id !== 'string' || !l.id) continue;
+      const existing = cacheState.shadowLogs[l.id];
+      const merged: ShadowLegLog = existing
+        ? {
+            ...existing,
+            ...l,
+            priceAtBuild: l.priceAtBuild || existing.priceAtBuild,
+            closingPrice: existing.closingPrice || l.closingPrice,
+            bookmaker: l.bookmaker || existing.bookmaker,
+            clv: existing.clv ?? l.clv,
+            closingImplied: existing.closingImplied ?? l.closingImplied,
+          }
+        : l;
+      cacheState.shadowLogs[l.id] = merged;
+      logsUpdated = true;
+      if (merged.eid) {
+        const snap = cacheState.oddsSnapshots[merged.eid];
+        const closing = snap?.captures?.find((c) => c.kind === 'closing');
+        if (closing) {
+          enrichShadowLogsFromClosingCapture(merged.eid, closing);
+        }
+        const bx = cacheState.boxscores[merged.eid];
+        if (bx?.done && (!merged.settled || (merged.res === false && !merged.missReason))) {
+          enrichShadowLogsFromBoxscore(merged.eid, bx);
+        }
+      }
+    }
+
+    // Cap stored shadowLogs cleanly
+    const entries = Object.entries(cacheState.shadowLogs);
+    if (entries.length > 2000) {
+      entries
+        .sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0))
+        .slice(0, entries.length - 2000)
+        .forEach(([k]) => delete cacheState.shadowLogs[k]);
+    }
+
+    if (logsUpdated) {
+      refreshResearchPricesOnly();
+    }
+    scheduleSaveCache();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/research', requireAuth, async (_req: AuthedRequest, res: Response) => {
+    try {
+      const today = auDay();
+      if (!cacheState.researchDoc || (cacheState.lastResearchDay !== today && Object.keys(cacheState.seasonLogs).length >= 20)) {
+        const doc = await runDailyBacktestJob(false);
+        res.json({ doc });
+        return;
+      }
+      refreshResearchPricesOnly();
+      res.json({ doc: cacheState.researchDoc });
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to load research aggregate' });
+    }
+  });
+
+  app.post('/api/research/run', requireAuth, async (_req: AuthedRequest, res: Response) => {
+    try {
+      const doc = await runDailyBacktestJob(false);
+      res.json({ doc });
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to run backtest batch job' });
+    }
+  });
+
+  app.get('/api/research/export.csv', requireAuth, async (_req: AuthedRequest, res: Response) => {
+    try {
+      if (!cacheState.researchCandidates.length && !cacheState.researchDoc) {
+        await runDailyBacktestJob(false);
+      }
+      const csv = buildBacktestCandidatesCsv(cacheState.researchCandidates);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="leg-picker-backtest-${auDay()}.csv"`);
+      res.send(csv);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to export CSV' });
+    }
+  });
+
+  app.get('/api/cache/games', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const day = req.query.day;
+    const forceRefresh = req.query.refresh === '1';
+    if (!isValidDay(day)) {
+      res.status(400).json({ error: 'Invalid day parameter (YYYY-MM-DD)' });
+      return;
+    }
+    try {
+      const result = await fetchGamesForDayServer(day, forceRefresh);
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to fetch scoreboard' });
+    }
+  });
+
+  app.get('/api/cache/team-day', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const day = req.query.day;
+    const teamId = req.query.teamId;
+    const forceRefresh = req.query.refresh === '1';
+    const abbr = typeof req.query.abbr === 'string' ? req.query.abbr.slice(0, 10) : '';
+    const name = typeof req.query.name === 'string' ? req.query.name.slice(0, 60) : '';
+
+    if (!isValidDay(day) || !isValidTeamId(teamId)) {
+      res.status(400).json({ error: 'Invalid day or teamId parameter' });
+      return;
+    }
+    try {
+      const result = await getTeamDayServer(day, teamId, { forceRefresh, abbr, name });
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to load teamDay' });
+    }
+  });
+
+  app.post('/api/cache/team-day', requireAuth, (req: AuthedRequest, res: Response) => {
+    const body = req.body as Partial<TeamDayDoc> | undefined;
+    if (!body || !isValidDay(body.day) || !isValidTeamId(body.teamId)) {
+      res.status(400).json({ error: 'Invalid teamDay payload' });
+      return;
+    }
+    const docId = `${body.day}_${body.teamId}`;
+    const existing = cacheState.teamDay[docId];
+    const incomingUpdated = Number(body.updatedAt) || Date.now();
+    if (!existing || incomingUpdated > existing.updatedAt) {
+      const safeRoster: PlayerInfo[] = Array.isArray(body.roster)
+        ? body.roster.slice(0, 30).map((p) => ({
+            id: String(p?.id || '').slice(0, 30),
+            name: String(p?.name || '').slice(0, 60),
+            st: String(p?.st || '').slice(0, 40),
+          }))
+        : [];
+      const safeGamelogs: Record<string, GameLogEntry[]> = {};
+      if (body.gamelogs && typeof body.gamelogs === 'object') {
+        for (const [pid, arr] of Object.entries(body.gamelogs).slice(0, 30)) {
+          const cleanPid = String(pid || '').slice(0, 30);
+          if (!cleanPid || !Array.isArray(arr)) continue;
+          safeGamelogs[cleanPid] = arr.slice(0, 25).map((g) => ({
+            id: String(g?.id || '').slice(0, 30),
+            d: String(g?.d || '').slice(0, 40),
+            MIN: Number(g?.MIN) || 0,
+            PTS: Number(g?.PTS) || 0,
+            AST: Number(g?.AST) || 0,
+            REB: Number(g?.REB) || 0,
+            '3PM': Number(g?.['3PM']) || 0,
+            PF: g?.PF != null ? Number(g.PF) || 0 : undefined,
+            homeAway: g?.homeAway === 'home' || g?.homeAway === 'away' ? g.homeAway : undefined,
+            oppId: g?.oppId ? String(g.oppId).slice(0, 20) : undefined,
+            oppAbbr: g?.oppAbbr ? String(g.oppAbbr).slice(0, 10) : undefined,
+          }));
+        }
+      }
+      cacheState.teamDay[docId] = {
+        docId,
+        teamId: body.teamId,
+        day: body.day,
+        abbr: String(body.abbr || '').slice(0, 10),
+        name: String(body.name || '').slice(0, 60),
+        roster: safeRoster,
+        gamelogs: safeGamelogs,
+        updatedAt: incomingUpdated,
+      };
+      scheduleSaveCache();
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/cache/schedules', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const teamId = req.query.teamId;
+    const forceRefresh = req.query.refresh === '1';
+    if (!isValidTeamId(teamId)) {
+      res.status(400).json({ error: 'Invalid teamId parameter' });
+      return;
+    }
+    try {
+      const result = await getScheduleServer(teamId, forceRefresh);
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to load schedule' });
+    }
+  });
+
+  app.get('/api/cache/boxscore', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const eid = req.query.eid;
+    if (!isValidEid(eid)) {
+      res.status(400).json({ error: 'Invalid eid parameter' });
+      return;
+    }
+    try {
+      const result = await getBoxscoreServer(eid);
+      res.json(result);
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to load boxscore' });
+    }
+  });
+
+  const distDir = path.join(ROOT_DIR, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+
+  if (isProd) {
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Leg Picker server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

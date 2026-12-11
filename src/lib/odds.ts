@@ -1,4 +1,16 @@
-import { Bookmaker, CandidateLeg, StatKey, TeamInfo } from '../types';
+import {
+  Bookmaker,
+  CandidateLeg,
+  OddsQuotaInfo,
+  OddsSnapshotDoc,
+  ResearchAggregateDoc,
+  SavedBet,
+  ShadowLegLog,
+  StatKey,
+  TeamInfo,
+} from '../types';
+import { getFirebaseIdToken } from './firebase';
+import { applyShadowClosingPrices } from './shadowLog';
 
 export const MARKET_KEYS: Record<StatKey, string> = {
   PTS: 'player_points_alternate',
@@ -16,30 +28,92 @@ export function normalizePlayerName(s: string): string {
     .trim();
 }
 
-interface OddsEvent {
-  id: string;
-  home_team: string;
-  away_team: string;
+export async function fetchOddsServerStatus(): Promise<{
+  configured: boolean;
+  quota: OddsQuotaInfo | null;
+}> {
+  try {
+    const token = await getFirebaseIdToken();
+    if (!token) return { configured: false, quota: null };
+    const res = await fetch('/api/live/odds/status', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return { configured: false, quota: null };
+    const data = (await res.json()) as { configured?: boolean; quota?: OddsQuotaInfo };
+    return {
+      configured: Boolean(data.configured),
+      quota: data.quota || null,
+    };
+  } catch {
+    return { configured: false, quota: null };
+  }
 }
 
-interface OddsResponse {
-  bookmakers?: Bookmaker[];
-}
+export async function fetchEventOdds(
+  teams: TeamInfo[],
+  statsNeeded?: StatKey[],
+  meta?: { eid?: string; game?: string; start?: string }
+): Promise<{
+  bookmakers: Bookmaker[];
+  cached: boolean;
+  stale?: boolean;
+  creditsUsed: number;
+  creditsSaved: number;
+  quota?: OddsQuotaInfo;
+  warning?: string;
+  updatedAt?: number;
+}> {
+  if (teams.length < 2) {
+    throw new Error('two teams are required for odds');
+  }
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    throw new Error('sign in required to load live odds');
+  }
 
-export async function fetchEventOdds(apiKey: string, teams: TeamInfo[]): Promise<Bookmaker[]> {
-  const evRes = await fetch(`https://api.the-odds-api.com/v4/sports/basketball_nba/events?apiKey=${encodeURIComponent(apiKey)}`);
-  if (!evRes.ok) throw new Error(`${evRes.status} fetching events`);
-  const evs = (await evRes.json()) as OddsEvent[];
-  const ev = evs.find((e) => teams.some((t) => t.name === e.home_team) && teams.some((t) => t.name === e.away_team));
-  if (!ev) throw new Error('this game is not in the odds feed yet');
+  const params = new URLSearchParams({
+    home: teams[0].name,
+    away: teams[1].name,
+  });
+  if (meta?.eid) params.set('eid', meta.eid);
+  if (meta?.game) params.set('game', meta.game);
+  if (meta?.start) params.set('start', meta.start);
+  if (statsNeeded && statsNeeded.length > 0) {
+    const marketList = Array.from(new Set(statsNeeded.map((s) => MARKET_KEYS[s]).filter(Boolean)));
+    if (marketList.length > 0) {
+      params.set('markets', marketList.join(','));
+    }
+  }
 
-  const mk = Object.values(MARKET_KEYS).join(',');
-  const oddsRes = await fetch(
-    `https://api.the-odds-api.com/v4/sports/basketball_nba/events/${ev.id}/odds?regions=au&markets=${mk}&oddsFormat=decimal&apiKey=${encodeURIComponent(apiKey)}`
-  );
-  if (!oddsRes.ok) throw new Error(`${oddsRes.status} fetching odds`);
-  const data = (await oddsRes.json()) as OddsResponse;
-  return data.bookmakers || [];
+  const res = await fetch(`/api/live/odds?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    bookmakers?: Bookmaker[];
+    cached?: boolean;
+    stale?: boolean;
+    creditsUsed?: number;
+    creditsSaved?: number;
+    quota?: OddsQuotaInfo;
+    warning?: string;
+    updatedAt?: number;
+    error?: string;
+  };
+
+  if (!res.ok) {
+    throw new Error(payload.error || `${res.status} fetching odds`);
+  }
+
+  return {
+    bookmakers: payload.bookmakers || [],
+    cached: Boolean(payload.cached),
+    stale: Boolean(payload.stale),
+    creditsUsed: Number(payload.creditsUsed) || 0,
+    creditsSaved: Number(payload.creditsSaved) || 0,
+    quota: payload.quota,
+    warning: payload.warning,
+    updatedAt: payload.updatedAt,
+  };
 }
 
 export function applyBookmakerPrices(
@@ -62,4 +136,176 @@ export function applyBookmakerPrices(
     return { ...c, prices, odds };
   });
   return { nextCands, pricedCount };
+}
+
+export async function syncWatchGamesAndShadowLogs(
+  bets: SavedBet[],
+  shadowLogs: ShadowLegLog[],
+  gameTeamsByEid?: Record<string, TeamInfo[]>
+): Promise<void> {
+  try {
+    const token = await getFirebaseIdToken();
+    if (!token) return;
+
+    const pendingByEid = new Map<
+      string,
+      { eid: string; game: string; start: string; home?: string; away?: string; pendingBetsCount: number; shadowLegsCount: number; stats: Set<StatKey> }
+    >();
+
+    const ensureEntry = (eid: string, game = '', start = '') => {
+      let cur = pendingByEid.get(eid);
+      if (!cur) {
+        const tms = gameTeamsByEid?.[eid];
+        cur = {
+          eid,
+          game,
+          start,
+          home: tms?.[0]?.name,
+          away: tms?.[1]?.name,
+          pendingBetsCount: 0,
+          shadowLegsCount: 0,
+          stats: new Set<StatKey>(),
+        };
+        pendingByEid.set(eid, cur);
+      } else {
+        if (!cur.game && game) cur.game = game;
+        if (!cur.start && start) cur.start = start;
+      }
+      return cur;
+    };
+
+    bets.forEach((b) => {
+      if (b.del || b.status !== 'pending') return;
+      b.legs.forEach((l) => {
+        const eid = l.eid || b.eid;
+        if (!eid) return;
+        const entry = ensureEntry(eid, l.game || b.game, l.start || b.start || '');
+        entry.pendingBetsCount++;
+        entry.stats.add(l.stat);
+      });
+    });
+
+    shadowLogs.forEach((l) => {
+      if (!l.eid || l.settled) return;
+      const entry = ensureEntry(l.eid, l.game, l.start);
+      entry.shadowLegsCount++;
+      entry.stats.add(l.stat);
+    });
+
+    const watchedGames = Array.from(pendingByEid.values())
+      .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 5)
+      .map((g) => ({
+        eid: g.eid,
+        game: g.game,
+        start: g.start,
+        home: g.home,
+        away: g.away,
+        pendingBetsCount: g.pendingBetsCount,
+        shadowLegsCount: g.shadowLegsCount,
+        markets: Array.from(g.stats).map((s) => MARKET_KEYS[s]).filter(Boolean),
+      }));
+
+    await fetch('/api/research/sync', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        watchedGames,
+        shadowLogs: shadowLogs.slice(-1000),
+      }),
+    });
+  } catch {
+    // non-fatal background sync
+  }
+}
+
+export async function syncClosingPricesForEvents(eids: string[]): Promise<void> {
+  if (!eids.length) return;
+  try {
+    const token = await getFirebaseIdToken();
+    if (!token) return;
+    const res = await fetch(`/api/odds/snapshots?eids=${encodeURIComponent(eids.join(','))}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { snapshots?: Record<string, OddsSnapshotDoc> };
+    const snaps = data.snapshots || {};
+    for (const [eid, doc] of Object.entries(snaps)) {
+      const closing = [...(doc.captures || [])]
+        .reverse()
+        .find((c) => c.kind === 'closing') || doc.captures?.[doc.captures.length - 1];
+      if (!closing?.lines?.length) continue;
+      // Prefer Sportsbet closing price when present, fallback to first bookmaker for player/stat/line
+      const byKey = new Map<string, { normPlayer: string; stat: StatKey; line: number; closingPrice: number; bookmaker: string }>();
+      for (const line of closing.lines) {
+        const k = `${line.normPlayer}|${line.stat}|${line.line}`;
+        const existing = byKey.get(k);
+        const isSb = /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle);
+        if (!existing || isSb) {
+          byKey.set(k, {
+            normPlayer: line.normPlayer,
+            stat: line.stat,
+            line: line.line,
+            closingPrice: line.price,
+            bookmaker: line.bkTitle || line.bkKey,
+          });
+        }
+      }
+      applyShadowClosingPrices(eid, Array.from(byKey.values()));
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function fetchResearchAggregate(forceRecompute = false): Promise<ResearchAggregateDoc> {
+  const token = await getFirebaseIdToken();
+  if (!token) throw new Error('Sign in required');
+  const url = forceRecompute ? '/api/research/run' : '/api/research';
+  const res = await fetch(url, {
+    method: forceRecompute ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `${res.status} loading research`);
+  }
+  const data = (await res.json()) as { doc: ResearchAggregateDoc };
+  return data.doc;
+}
+
+export async function downloadBacktestCandidatesCsv(): Promise<void> {
+  const token = await getFirebaseIdToken();
+  if (!token) throw new Error('Sign in required');
+  const res = await fetch('/api/research/export.csv', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw new Error(`${res.status} exporting backtest CSV`);
+  const csv = await res.text();
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `leg-picker-backtest-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function updateDailyOddsBudgetServer(limit: number): Promise<{ limit: number; usedToday: number; remainingToday: number }> {
+  const token = await getFirebaseIdToken();
+  if (!token) throw new Error('Sign in required');
+  const res = await fetch('/api/live/odds/budget', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ limit }),
+  });
+  if (!res.ok) throw new Error('Could not update daily credit budget');
+  return (await res.json()) as { limit: number; usedToday: number; remainingToday: number };
 }

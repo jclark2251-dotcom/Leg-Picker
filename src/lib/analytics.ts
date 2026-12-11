@@ -562,7 +562,7 @@ export function getWeekData(ws: string, allBets: SavedBet[]): WeekSummary {
 export function buildBetsCsv(bets: SavedBet[]): string | null {
   const q = (v: unknown) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
   const rows: Array<Array<unknown>> = [
-    ['Date', 'Game', 'Status', 'Stake', 'Odds', 'Profit', 'Player', 'Stat', 'Line', 'Leg odds', 'Leg result', 'Actual', 'Streak', 'Margin'],
+    ['Date', 'Game', 'Status', 'Stake', 'Odds', 'Profit', 'Player', 'Stat', 'Line', 'Leg odds', 'Leg result', 'Actual', 'Streak', 'Margin', 'Miss reason', 'Actual min'],
   ];
   bets
     .slice()
@@ -585,6 +585,8 @@ export function buildBetsCsv(bets: SavedBet[]): string | null {
           l.act ?? '',
           l.k ?? '',
           l.m ?? '',
+          l.missReason ?? '',
+          l.actMin ?? '',
         ])
       );
     });

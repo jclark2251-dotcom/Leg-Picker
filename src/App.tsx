@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import {
+  ApiMetricsSnapshot,
   Bookmaker,
   BoxScoreResult,
   CandidateLeg,
@@ -23,6 +24,7 @@ import {
   HotScanGame,
   MultiSlip,
   NavTab,
+  OddsQuotaInfo,
   RANGES,
   SavedBet,
   ShadowLegLog,
@@ -34,15 +36,21 @@ import {
 } from './types';
 import { auDay, shiftDateStr } from './lib/dates';
 import {
-  fetchBoxscore,
-  fetchGameContext,
-  fetchGamesForDay,
-  fetchInjuries,
-  fetchPlayerGamelog,
-  fetchTeamRoster,
-  runPool,
-} from './lib/espn';
-import { applyBookmakerPrices, fetchEventOdds } from './lib/odds';
+  fetchApiMetricsSummary,
+  fetchGameContextWithCache,
+  getBoxscoreWithCache,
+  getGamesWithCache,
+  getInjuriesWithCache,
+  getTeamDayWithCache,
+} from './lib/cacheService';
+import {
+  applyBookmakerPrices,
+  fetchEventOdds,
+  fetchOddsServerStatus,
+  syncClosingPricesForEvents,
+  syncWatchGamesAndShadowLogs,
+  updateDailyOddsBudgetServer,
+} from './lib/odds';
 import {
   buildAutoMultis,
   buildBetsCsv,
@@ -53,7 +61,9 @@ import {
   recalculateBetOdds,
   streakOf,
 } from './lib/analytics';
+import { buildLegMissReview } from './lib/missReview';
 import {
+  getAllShadowLogs,
   recordShadowLogs,
   settleShadowLogs,
   downloadShadowLogCsv,
@@ -63,7 +73,6 @@ import {
   getAllBetsRaw,
   getHotScanData,
   getNtfyTopic,
-  getOddsApiKey,
   getSheetConfig,
   getStakePct,
   getStartingBankroll,
@@ -79,14 +88,13 @@ import {
   setConfSizeOn,
   setLearnOn,
   setNtfyTopic,
-  setOddsApiKey,
   setPhotosOn,
   setSheetConfig,
   setStakePct,
   setStartingBankroll,
   setThemeMode,
 } from './lib/storage';
-import { sendNtfyTest, syncWithSheet, triggerMorningDigest } from './lib/sync';
+import { sendNtfyTest, syncWithSheet } from './lib/sync';
 import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
 import {
   batchUpsertUserBetsToCloud,
@@ -122,6 +130,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { SlipSheet } from './components/SlipSheet';
 import { ShareSlipModal } from './components/ShareSlipModal';
 import { AuthModal } from './components/AuthModal';
+import { FirstLoginOddsModal } from './components/OddsSetupGuide';
 import { LoginScreen } from './components/LoginScreen';
 import { ConfigModal, ModalState } from './components/ConfigModal';
 import { ShareableSlip } from './lib/shareSlip';
@@ -133,6 +142,7 @@ import { BetsScreen } from './screens/BetsScreen';
 import { StatsScreen } from './screens/StatsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { HelpScreen } from './screens/HelpScreen';
+import { ResearchScreen } from './screens/ResearchScreen';
 
 const STAGE_TITLES: Record<Stage, string> = {
   0: 'Home',
@@ -142,12 +152,12 @@ const STAGE_TITLES: Record<Stage, string> = {
   4: 'Bets',
   5: 'Settings',
   6: 'Help',
+  7: 'Research',
 };
 
 export default function App() {
   const [stage, setStage] = useState<Stage>(0);
   const [pickStage, setPickStage] = useState<Stage>(1);
-  const [prevStage, setPrevStage] = useState<Stage>(1);
   const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
 
   // Theme
@@ -195,7 +205,10 @@ export default function App() {
 
   const activeBets = useMemo(() => allBets.filter((x) => !x.del), [allBets]);
 
-  const [oddsKeySaved, setOddsKeySaved] = useState<boolean>(() => Boolean(getOddsApiKey()));
+  const [oddsServerConfigured, setOddsServerConfigured] = useState<boolean>(false);
+  const [oddsQuota, setOddsQuota] = useState<OddsQuotaInfo | null>(null);
+  const [oddsSetupOpen, setOddsSetupOpen] = useState<boolean>(false);
+  const [apiMetrics, setApiMetrics] = useState<ApiMetricsSnapshot | null>(null);
   const [learnOnState, setLearnOnState] = useState<boolean>(() => isLearnOn());
   const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
   const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
@@ -203,7 +216,7 @@ export default function App() {
   const [photosOnState, setPhotosOnState] = useState<boolean>(() => isPhotosOn());
   const [bankrollState, setBankrollState] = useState<number>(() => getStartingBankroll());
   const [stakePctState, setStakePctState] = useState<number>(() => getStakePct());
-  const [sheetConnected, setSheetConnected] = useState<boolean>(() => Boolean(getSheetConfig().u));
+  const [, setSheetConnected] = useState<boolean>(() => Boolean(getSheetConfig().u));
   const [notifPerm, setNotifPerm] = useState<string>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'Not supported';
     return Notification.permission === 'granted'
@@ -217,6 +230,12 @@ export default function App() {
     throw cloudError;
   }
 
+  const refreshApiMetrics = useCallback(async () => {
+    const snap = await fetchApiMetricsSummary();
+    setApiMetrics(snap);
+    if (snap.oddsQuota) setOddsQuota(snap.oddsQuota);
+  }, []);
+
   const getLocalProfileDefaults = useCallback((): UserProfileSettings => {
     const cfg = getSheetConfig();
     return {
@@ -227,7 +246,6 @@ export default function App() {
       alertsOn: isAlertsOn(),
       photosOn: isPhotosOn(),
       themeMode: getThemeMode(),
-      oddsApiKey: getOddsApiKey(),
       sheetUrl: cfg.u,
       sheetToken: cfg.t,
       ntfyTopic: getNtfyTopic(),
@@ -291,7 +309,11 @@ export default function App() {
     if (!authReady) return;
     if (!authUser || appLocked) {
       cloudBetIdsRef.current = new Set();
-      if (!authUser) setAllBets(getAllBetsRaw());
+      if (!authUser) {
+        setAllBets(getAllBetsRaw());
+        setOddsSetupOpen(false);
+        setOddsQuota(null);
+      }
       return;
     }
 
@@ -323,8 +345,6 @@ export default function App() {
             setPhotosOnState(prof.photosOn);
             setThemeMode(prof.themeMode);
             setThemeModeState(prof.themeMode);
-            setOddsApiKey(prof.oddsApiKey || '');
-            setOddsKeySaved(Boolean((prof.oddsApiKey || '').trim()));
             setSheetConfig(prof.sheetUrl || '', prof.sheetToken || '');
             setSheetConnected(Boolean((prof.sheetUrl || '').trim()));
             setNtfyTopic(prof.ntfyTopic || '');
@@ -332,6 +352,30 @@ export default function App() {
           },
           (err) => setCloudError(err)
         );
+        void fetchOddsServerStatus().then((st) => {
+          if (cancelled) return;
+          setOddsServerConfigured(st.configured);
+          if (st.quota) setOddsQuota(st.quota);
+          const seenKey = `lp_odds_setup_seen_${uid}`;
+          if (st.quota?.keyScope === 'personal') {
+            try {
+              localStorage.setItem(seenKey, '1');
+            } catch {
+              // ignore storage errors
+            }
+          } else {
+            let seen = false;
+            try {
+              seen = Boolean(localStorage.getItem(seenKey));
+            } catch {
+              seen = false;
+            }
+            if (!seen) {
+              setOddsSetupOpen(true);
+            }
+          }
+        });
+        void refreshApiMetrics();
 
         unsubBets = subscribeToUserBets(
           uid,
@@ -351,6 +395,7 @@ export default function App() {
               }
             }
             setAllBets(cloudBets);
+            void syncWatchGamesAndShadowLogs(cloudBets, getAllShadowLogs(), teamsByGame);
           },
           (err) => setCloudError(err)
         );
@@ -567,18 +612,32 @@ export default function App() {
   const [todayGamesLoading, setTodayGamesLoading] = useState<boolean>(true);
 
   const loadGames = useCallback(
-    async (targetDay: string) => {
+    async (targetDay: string, forceRefresh = false) => {
+      let hadCache = false;
       setGamesLoading(true);
       try {
-        const ev = await fetchGamesForDay(targetDay);
+        const ev = await getGamesWithCache(targetDay, {
+          forceRefresh,
+          onCached: (cached) => {
+            hadCache = true;
+            setGames(cached);
+            setGamesLoading(false);
+            if (targetDay === auDay(new Date())) {
+              setTodayGames(cached);
+              setTodayGamesLoading(false);
+            }
+          },
+        });
         setGames(ev);
         if (targetDay === auDay(new Date())) {
           setTodayGames(ev);
           setTodayGamesLoading(false);
         }
       } catch (e) {
-        setGames([]);
-        showToast(`Could not load games (${(e as Error).message})`);
+        if (!hadCache) {
+          setGames([]);
+          showToast(`Could not load games (${(e as Error).message})`);
+        }
       } finally {
         setGamesLoading(false);
       }
@@ -593,17 +652,24 @@ export default function App() {
   useEffect(() => {
     const today = auDay(new Date());
     setTodayGamesLoading(true);
-    fetchGamesForDay(today)
+    let hadCached = false;
+    getGamesWithCache(today, {
+      onCached: (cached) => {
+        hadCached = true;
+        setTodayGames(cached);
+        setTodayGamesLoading(false);
+      },
+    })
       .then((ev) => {
         setTodayGames(ev);
       })
       .catch((e) => {
-        addLog(`Home games failed: ${(e as Error).message}`);
+        if (!hadCached) addLog(`Home games failed: ${(e as Error).message}`);
       })
       .finally(() => setTodayGamesLoading(false));
   }, [addLog]);
 
-  // Hot Streaks Scanner
+  // Hot Streaks Scanner (uses shared teamDay cache instead of per-player ESPN calls)
   const [hotData, setHotData] = useState<HotScanData | null>(() => getHotScanData());
   const [hotScanning, setHotScanning] = useState<boolean>(false);
   const [hotScanMsg, setHotScanMsg] = useState<string>('');
@@ -614,7 +680,7 @@ export default function App() {
     setHotScanning(true);
     setHotScanMsg('Finding games…');
     try {
-      const ev = (await fetchGamesForDay(day)).filter((e) => !e.completed);
+      const ev = (await getGamesWithCache(day)).filter((e) => !e.completed);
       if (!ev.length) {
         setHotScanMsg('No games left to scan today.');
         setHotScanning(false);
@@ -623,7 +689,7 @@ export default function App() {
 
       const inj = new Set<string>();
       try {
-        const injMap = await fetchInjuries();
+        const injMap = await getInjuriesWithCache();
         injMap.forEach((st, pid) => {
           if (/out|susp/i.test(st)) inj.add(pid);
         });
@@ -632,42 +698,33 @@ export default function App() {
       }
 
       const scanGames: HotScanGame[] = [];
-      const todo: Array<{ id: string; name: string; team: string; opp: string; gi: number }> = [];
-      for (const e of ev) {
+      const players: HotPlayer[] = [];
+
+      for (let idx = 0; idx < ev.length; idx++) {
+        const e = ev[idx];
         const t = e.teams.map((tm) => ({ ...tm, players: [] }));
         const gi = scanGames.push({ eid: e.id, start: e.date, name: e.shortName, t }) - 1;
-        setHotScanMsg(`Loading rosters… ${gi + 1}/${ev.length}`);
-        const rosters = await Promise.all(t.map((x) => fetchTeamRoster(x.id, new Map())));
-        rosters.forEach((plist, k) =>
-          plist.forEach((a) => {
-            if (!inj.has(a.id) && !/out|susp/i.test(a.st)) {
-              todo.push({
-                id: a.id,
-                name: a.name,
-                team: t[k].abbr,
-                opp: t[1 - k].abbr,
-                gi,
-              });
-            }
-          })
-        );
-      }
+        setHotScanMsg(`Loading team cache… ${idx + 1}/${ev.length}`);
 
-      let done = 0;
-      const players: HotPlayer[] = [];
-      await runPool(
-        todo,
-        async (p) => {
-          try {
-            const lg = await fetchPlayerGamelog(p.id);
+        const docs = await Promise.all(
+          t.map((tm) => getTeamDayWithCache(day, tm).catch(() => null))
+        );
+
+        docs.forEach((doc, k) => {
+          if (!doc) return;
+          const oppAbbr = t[1 - k]?.abbr || '';
+          doc.roster.forEach((a) => {
+            if (inj.has(a.id) || /out|susp/i.test(a.st)) return;
+            const lg = doc.gamelogs[a.id];
+            if (!lg) return;
             const m = lg.slice(0, 20);
-            if (m.length >= 5 && m.reduce((a, g) => a + g.MIN, 0) / m.length >= 12) {
+            if (m.length >= 5 && m.reduce((sum, g) => sum + g.MIN, 0) / m.length >= 12) {
               players.push({
-                pid: p.id,
-                name: p.name,
-                team: p.team,
-                opp: p.opp,
-                gi: p.gi,
+                pid: a.id,
+                name: a.name,
+                team: doc.abbr || t[k].abbr,
+                opp: oppAbbr,
+                gi,
                 v: {
                   PTS: m.map((g) => g.PTS),
                   AST: m.map((g) => g.AST),
@@ -676,16 +733,11 @@ export default function App() {
                 },
               });
             }
-          } catch {
-            addLog(`Scan skipped ${p.name}`);
-          }
-          done++;
-          if (done % 5 === 0 || done === todo.length) {
-            setHotScanMsg(`Checking players… ${done}/${todo.length}`);
-          }
-        },
-        8
-      );
+          });
+        });
+
+        setHotData({ day, ts: Date.now(), games: [...scanGames], players: [...players] });
+      }
 
       const nextHot: HotScanData = { day, ts: Date.now(), games: scanGames, players };
       try {
@@ -695,6 +747,7 @@ export default function App() {
       }
       setHotData(nextHot);
       setHotScanMsg('');
+      void refreshApiMetrics();
     } catch (e) {
       setHotScanMsg('');
       showToast(`Scan failed: ${(e as Error).message}`);
@@ -711,6 +764,7 @@ export default function App() {
   });
   const [teams, setTeams] = useState<TeamInfo[]>([]);
   const [rostersLoading, setRostersLoading] = useState<boolean>(false);
+  const [rostersRefreshing, setRostersRefreshing] = useState<boolean>(false);
   const [outSet, setOutSet] = useState<Set<string>>(new Set());
   const [analysedOutSet, setAnalysedOutSet] = useState<Set<string>>(new Set());
   const [minWo, setMinWo] = useState<number>(3);
@@ -719,6 +773,7 @@ export default function App() {
   const [analyzeProgress, setAnalyzeProgress] = useState<string>('');
   const [gameCtx, setGameCtx] = useState<GameContext | null>(null);
   const activeCtxGameId = useRef<string>('');
+  const teamDayGamelogsRef = useRef<Record<string, Record<string, GameLogEntry[]>>>({});
 
   // Candidates & Legs Screen State
   const [teamsByGame, setTeamsByGame] = useState<Record<string, TeamInfo[]>>({});
@@ -789,6 +844,7 @@ export default function App() {
 
   const handlePickGame = useCallback(
     async (rawTeams: TeamInfo[], shortName: string, eid: string, start: string) => {
+      const targetDay = auDay(start ? new Date(start) : new Date());
       setCurGame({ name: shortName, eid, start });
       setGameCtx(null);
       activeCtxGameId.current = eid;
@@ -797,11 +853,13 @@ export default function App() {
       setInjMsg('');
       setNewOuts([]);
       setOutSet(new Set());
+      setTeams(rawTeams);
       setTeamsByGame((prev) => ({ ...prev, [eid]: rawTeams }));
       setRostersLoading(true);
+      setRostersRefreshing(true);
       navigate(2);
 
-      void fetchGameContext(
+      void fetchGameContextWithCache(
         rawTeams,
         eid,
         start,
@@ -817,45 +875,70 @@ export default function App() {
       );
 
       try {
-        let inj = new Map<string, string>();
-        try {
-          inj = await fetchInjuries(eid);
-        } catch (e) {
+        const injuriesPromise = getInjuriesWithCache(eid).catch((e) => {
           addLog(`Injuries failed: ${(e as Error).message}`);
-        }
-
-        const rosterLists = await Promise.all(rawTeams.map((tm) => fetchTeamRoster(tm.id, inj)));
-        const preOut = new Set<string>();
-        const loadedTeams: TeamInfo[] = rawTeams.map((tm, idx) => {
-          const players = rosterLists[idx] || [];
-          players.forEach((p) => {
-            if (/out|susp/i.test(p.st)) preOut.add(p.id);
-          });
-          return { ...tm, players };
+          return new Map<string, string>();
         });
-        setTeams(loadedTeams);
-        setTeamsByGame((prev) => ({ ...prev, [eid]: loadedTeams }));
-        setOutSet(preOut);
+
+        const progressiveTeams: TeamInfo[] = rawTeams.map((tm) => ({ ...tm }));
+        const preOut = new Set<string>();
+
+        const applyTeamDocToState = (idx: number, roster: TeamInfo['players'], gamelogs: Record<string, GameLogEntry[]>, injMap: Map<string, string>) => {
+          const docId = `${targetDay}_${rawTeams[idx].id}`;
+          teamDayGamelogsRef.current[docId] = gamelogs;
+          const mergedPlayers = roster.map((p) => {
+            const st = injMap.get(p.id) || p.st || '';
+            if (/out|susp/i.test(st)) preOut.add(p.id);
+            return { ...p, st };
+          });
+          progressiveTeams[idx] = { ...rawTeams[idx], players: mergedPlayers };
+          if (activeCtxGameId.current === eid) {
+            setTeams([...progressiveTeams]);
+            setTeamsByGame((prev) => ({ ...prev, [eid]: [...progressiveTeams] }));
+            setOutSet(new Set(preOut));
+            setRostersLoading(false);
+          }
+        };
+
+        const freshDocs = await Promise.all(
+          rawTeams.map((tm, idx) =>
+            getTeamDayWithCache(targetDay, tm, {
+              onCached: (cachedDoc) => {
+                applyTeamDocToState(idx, cachedDoc.roster, cachedDoc.gamelogs, new Map());
+              },
+            })
+          )
+        );
+
+        const injMap = await injuriesPromise;
+        preOut.clear();
+        freshDocs.forEach((doc, idx) => {
+          applyTeamDocToState(idx, doc.roster, doc.gamelogs, injMap);
+        });
+        void refreshApiMetrics();
       } catch (e) {
         showToast(`Could not load rosters (${(e as Error).message})`);
         navigate(1);
       } finally {
         setRostersLoading(false);
+        setRostersRefreshing(false);
       }
     },
-    [addLog, navigate, showToast]
+    [addLog, navigate, refreshApiMetrics, showToast]
   );
 
   const runAnalysis = useCallback(
     async (overrideOut?: Set<string>) => {
       const targetOut = overrideOut || outSet;
+      const targetDay = auDay(curGame.start ? new Date(curGame.start) : new Date());
       setAnalysedOutSet(new Set(targetOut));
       setAnalyzing(true);
-      const total = teams.reduce((a, t) => a + t.players.length, 0);
-      let done = 0;
-      setAnalyzeProgress(`Checking last 5 games… 0/${total}`);
+      setCands([]);
+      setDiag({ n: 0, short: 0, mins: 0 });
+      setAnalyzeProgress(`Loading team logs… 0/${teams.length}`);
+      navigate(3);
 
-      const found: CandidateLeg[] = [];
+      const allFound: CandidateLeg[] = [];
       const shadowEntries: ShadowLegLog[] = [];
       const diagCounter = { n: 0, short: 0, mins: 0 };
       const outNames = teams.flatMap((t) => t.players.filter((p) => targetOut.has(p.id)).map((p) => p.name));
@@ -863,146 +946,162 @@ export default function App() {
         ? Math.max(0, (new Date(curGame.start).getTime() - Date.now()) / 3600000)
         : 0;
       const activeCtx = (curGame.eid && ctxByGame[curGame.eid]) || gameCtx;
+      let teamsDone = 0;
 
       try {
-        for (const tm of teams) {
-          const logsMap: Record<string, GameLogEntry[]> = {};
-          await runPool(
-            tm.players,
-            async (p) => {
+        await Promise.all(
+          teams.map(async (tm) => {
+            const docId = `${targetDay}_${tm.id}`;
+            let logsMap = teamDayGamelogsRef.current[docId];
+            if (!logsMap || !Object.keys(logsMap).length) {
               try {
-                logsMap[p.id] = await fetchPlayerGamelog(p.id);
+                const doc = await getTeamDayWithCache(targetDay, tm);
+                logsMap = doc.gamelogs;
+                teamDayGamelogsRef.current[docId] = logsMap;
               } catch {
-                addLog(`Gamelog failed: ${p.name}`);
+                logsMap = {};
+                addLog(`Team log failed: ${tm.abbr}`);
               }
-              done++;
-              setAnalyzeProgress(`Checking last 5 games… ${done}/${total}`);
-            },
-            6
-          );
+            }
 
-          const played: Record<string, Set<string>> = {};
-          Object.keys(logsMap).forEach((id) => {
-            played[id] = new Set(logsMap[id].map((g) => g.id));
-          });
+            const played: Record<string, Set<string>> = {};
+            Object.keys(logsMap).forEach((id) => {
+              played[id] = new Set(logsMap[id].map((g) => g.id));
+            });
 
-          const absent = [...targetOut].filter((id) => tm.players.some((p) => p.id === id));
-          const missing = absent.some((id) => !logsMap[id]);
-          if (missing) {
-            showToast(`${tm.abbr}: an out player's log failed, so with-out split was skipped`);
-          }
+            const absent = [...targetOut].filter((id) => tm.players.some((p) => p.id === id));
+            const missing = absent.some((id) => !logsMap[id]);
+            if (missing) {
+              showToast(`${tm.abbr}: an out player's log failed, so with-out split was skipped`);
+            }
 
-          tm.players
-            .filter((p) => !targetOut.has(p.id) && logsMap[p.id])
-            .forEach((p) => {
-              const lg = logsMap[p.id];
-              const n5 = lg.slice(0, 5);
-              diagCounter.n++;
-              if (n5.length < 5) {
-                diagCounter.short++;
-                return;
-              }
-              const avgMin5 = n5.reduce((a, g) => a + g.MIN, 0) / 5;
-              if (avgMin5 < minMin) {
-                diagCounter.mins++;
-                return;
-              }
-              const useWo = absent.length > 0 && !missing;
-              const wo = useWo
-                ? lg.filter((g) => absent.every((o) => !played[o]?.has(g.id))).slice(0, 5)
-                : n5;
-              const small = useWo && wo.length < minWo;
-
-              STAT_KEYS.forEach((s) => {
-                const [lo, hi] = RANGES[s];
-                const lines: number[] = [];
-                for (let t = lo; t <= hi; t++) {
-                  if (n5.every((g) => g[s] >= t) && wo.every((g) => g[s] >= t)) {
-                    lines.push(t);
-                  }
+            tm.players
+              .filter((p) => !targetOut.has(p.id) && logsMap[p.id])
+              .forEach((p) => {
+                const lg = logsMap[p.id];
+                const n5 = lg.slice(0, 5);
+                diagCounter.n++;
+                if (n5.length < 5) {
+                  diagCounter.short++;
+                  return;
                 }
-                if (lines.length) {
-                  const selLine = lines[lines.length - 1];
-                  const last5Vals = n5.map((g) => g[s]);
-                  const last10Vals = lg.slice(0, 10).map((g) => g[s]);
-                  const woVals = wo.map((g) => g[s]);
-                  const v20 = lg.slice(0, 20).map((g) => g[s]);
-                  const cand: CandidateLeg = {
-                    pid: p.id,
-                    name: p.name,
-                    team: tm.abbr,
-                    stat: s,
-                    lines,
-                    sel: selLine,
-                    n: last5Vals,
-                    w: woVals,
-                    woOn: useWo,
-                    small,
-                    inj: p.st || '',
-                    v: v20,
-                    odds: 0,
-                    eid: curGame.eid,
-                    game: curGame.name,
-                    start: curGame.start,
-                  };
-                  found.push(cand);
+                const avgMin5 = n5.reduce((a, g) => a + g.MIN, 0) / 5;
+                if (avgMin5 < minMin) {
+                  diagCounter.mins++;
+                  return;
+                }
+                const useWo = absent.length > 0 && !missing;
+                const wo = useWo
+                  ? lg.filter((g) => absent.every((o) => !played[o]?.has(g.id))).slice(0, 5)
+                  : n5;
+                const small = useWo && wo.length < minWo;
 
-                  if (curGame.eid) {
-                    const avg5 = last5Vals.reduce((a, b) => a + b, 0) / last5Vals.length;
-                    const defR = oppDefRatio(cand, teams, activeCtx);
-                    shadowEntries.push({
-                      id: `${curGame.eid}|${p.id}|${s}|${selLine}`,
+                STAT_KEYS.forEach((s) => {
+                  const [lo, hi] = RANGES[s];
+                  const lines: number[] = [];
+                  for (let t = lo; t <= hi; t++) {
+                    if (n5.every((g) => g[s] >= t) && wo.every((g) => g[s] >= t)) {
+                      lines.push(t);
+                    }
+                  }
+                  if (lines.length) {
+                    const selLine = lines[lines.length - 1];
+                    const last5Vals = n5.map((g) => g[s]);
+                    const last10Vals = lg.slice(0, 10).map((g) => g[s]);
+                    const woVals = wo.map((g) => g[s]);
+                    const v20 = lg.slice(0, 20).map((g) => g[s]);
+                    const cand: CandidateLeg = {
                       pid: p.id,
                       name: p.name,
                       team: tm.abbr,
                       stat: s,
-                      line: selLine,
+                      lines,
+                      sel: selLine,
+                      n: last5Vals,
+                      w: woVals,
+                      woOn: useWo,
+                      small,
+                      inj: p.st || '',
+                      v: v20,
                       odds: 0,
-                      streak: streakOf(cand),
-                      last5: last5Vals,
-                      last10: last10Vals,
-                      withoutValues: woVals,
-                      avgMin5,
-                      spread: activeCtx?.spread ?? null,
-                      b2b: Boolean(activeCtx?.b2b?.[tm.abbr]),
-                      oppDef: defR != null ? Math.round((defR - 1) * 10000) / 100 : null,
-                      outPlayers: outNames,
-                      hoursToTip,
-                      avgDivLine: selLine > 0 ? avg5 / selLine : 0,
-                      game: curGame.name,
+                      avgMin5: +avgMin5.toFixed(1),
                       eid: curGame.eid,
+                      game: curGame.name,
                       start: curGame.start,
-                      res: null,
-                      act: null,
-                      settled: false,
-                      createdAt: Date.now(),
-                    });
+                    };
+                    allFound.push(cand);
+
+                    if (curGame.eid) {
+                      const avg5 = last5Vals.reduce((a, b) => a + b, 0) / last5Vals.length;
+                      const defR = oppDefRatio(cand, teams, activeCtx);
+                      shadowEntries.push({
+                        id: `${curGame.eid}|${p.id}|${s}|${selLine}`,
+                        pid: p.id,
+                        name: p.name,
+                        team: tm.abbr,
+                        stat: s,
+                        line: selLine,
+                        odds: 0,
+                        streak: streakOf(cand),
+                        last5: last5Vals,
+                        last10: last10Vals,
+                        withoutValues: woVals,
+                        avgMin5,
+                        spread: activeCtx?.spread ?? null,
+                        b2b: Boolean(activeCtx?.b2b?.[tm.abbr]),
+                        oppDef: defR != null ? Math.round((defR - 1) * 10000) / 100 : null,
+                        outPlayers: outNames,
+                        hoursToTip,
+                        avgDivLine: selLine > 0 ? avg5 / selLine : 0,
+                        game: curGame.name,
+                        eid: curGame.eid,
+                        start: curGame.start,
+                        res: null,
+                        act: null,
+                        settled: false,
+                        createdAt: Date.now(),
+                      });
+                    }
                   }
-                }
+                });
               });
-            });
-        }
+
+            teamsDone++;
+            setCands([...allFound]);
+            setDiag({ ...diagCounter });
+            setStatTab((prev) =>
+              allFound.some((c) => c.stat === prev)
+                ? prev
+                : STAT_KEYS.find((s) => allFound.some((c) => c.stat === s)) || 'PTS'
+            );
+            setAnalyzeProgress(
+              teamsDone < teams.length
+                ? `Loading team logs… ${teamsDone}/${teams.length} · ${allFound.length} legs ready`
+                : ''
+            );
+          })
+        );
 
         if (shadowEntries.length) {
           recordShadowLogs(shadowEntries);
+          const mergedTeamsMap = curGame.eid ? { ...teamsByGame, [curGame.eid]: teams } : teamsByGame;
+          void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), mergedTeamsMap);
         }
-        setCands(found);
-        setDiag(diagCounter);
-        setStatTab(STAT_KEYS.find((s) => found.some((c) => c.stat === s)) || 'PTS');
+        setStatTab(STAT_KEYS.find((s) => allFound.some((c) => c.stat === s)) || 'PTS');
         setAnalyzeProgress('');
-        navigate(3);
+        void refreshApiMetrics();
       } finally {
         setAnalyzing(false);
       }
     },
-    [addLog, ctxByGame, curGame, gameCtx, minMin, minWo, navigate, outSet, showToast, teams]
+    [addLog, ctxByGame, curGame, gameCtx, minMin, minWo, navigate, outSet, refreshApiMetrics, showToast, teams, teamsByGame]
   );
 
   const syncPickedAndShadowOdds = useCallback(
-    (updatedCands: CandidateLeg[]) => {
+    (updatedCands: CandidateLeg[], bkTitle?: string) => {
       updatedCands.forEach((c) => {
         if (c.odds > 0) {
-          updateShadowLogOdds(c.eid || curGame.eid, c.pid, c.stat, c.sel, c.odds);
+          updateShadowLogOdds(c.eid || curGame.eid, c.pid, c.stat, c.sel, c.odds, bkTitle);
         }
       });
       setPickedLegs((prev) =>
@@ -1022,17 +1121,24 @@ export default function App() {
     [curGame.eid]
   );
 
-  // Odds API actions
+  // Server-side Odds API actions (10-min shared cache, key stays on server, 500 credits/mo free tier)
   const handleGetOdds = async () => {
-    const key = getOddsApiKey();
-    if (!key) {
-      showToast('Open Settings and paste your Odds API key first');
+    const matchedGame = [...(games || []), ...(todayGames || [])].find((g) => g.id === curGame.eid);
+    if (matchedGame?.completed) {
+      setOddsMsg('This game has already finished — skipping live odds fetch to save credits.');
       return;
     }
     setOddsLoading(true);
     setOddsMsg('');
     try {
-      const bks = await fetchEventOdds(key, teams);
+      const neededStats = Array.from(new Set(cands.map((c) => c.stat)));
+      const { bookmakers: bks, cached, stale, creditsUsed, quota, warning } = await fetchEventOdds(
+        teams,
+        neededStats,
+        { eid: curGame.eid, game: curGame.name, start: curGame.start }
+      );
+      setOddsServerConfigured(true);
+      if (quota) setOddsQuota(quota);
       setBookmakers(bks);
       if (!bks.length) {
         setOddsMsg('No bookmakers returned for this game.');
@@ -1043,10 +1149,30 @@ export default function App() {
       setSelectedBkIdx(idx);
       const { nextCands, pricedCount } = applyBookmakerPrices(cands, bks[idx]);
       setCands(nextCands);
-      syncPickedAndShadowOdds(nextCands);
-      setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title}. Type any missing odds by hand.`);
+      syncPickedAndShadowOdds(nextCands, bks[idx].title);
+      void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+      const creditNote = cached
+        ? stale
+          ? 'cached · monthly limit reached'
+          : 'shared cache · 0 credits'
+        : `${creditsUsed} credit${creditsUsed === 1 ? '' : 's'} used`;
+      const remNote =
+        quota?.remaining != null ? ` · ${quota.remaining}/${quota.monthlyLimit || 500} left` : '';
+      setOddsMsg(
+        warning
+          ? `${warning} (${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title})`
+          : `${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title} (${creditNote}${remNote}). Type any missing odds by hand.`
+      );
+      void refreshApiMetrics();
     } catch (e) {
-      showToast(`Odds failed: ${(e as Error).message}`);
+      const msg = (e as Error).message || 'Could not load odds';
+      if (msg.includes('not configured')) {
+        setOddsServerConfigured(false);
+        showToast('Odds API is not configured on the server yet.');
+      } else {
+        if (msg.includes('limit reached')) void refreshApiMetrics();
+        showToast(`Odds failed: ${msg}`);
+      }
     } finally {
       setOddsLoading(false);
     }
@@ -1057,16 +1183,17 @@ export default function App() {
     if (!bookmakers || !bookmakers[idx]) return;
     const { nextCands, pricedCount } = applyBookmakerPrices(cands, bookmakers[idx]);
     setCands(nextCands);
-    syncPickedAndShadowOdds(nextCands);
+    syncPickedAndShadowOdds(nextCands, bookmakers[idx].title);
+    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
     setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bookmakers[idx].title}. Type any missing odds by hand.`);
   };
 
-  // Injury recheck on Legs screen
+  // Injury recheck on Legs screen (3-min shared server cache)
   const handleRecheckInjuries = async () => {
     setInjLoading(true);
     setNewOuts([]);
     try {
-      const st = await fetchInjuries(curGame.eid);
+      const st = await getInjuriesWithCache(curGame.eid);
       const teamIds = new Set(teams.flatMap((t) => t.players.map((p) => p.id)));
       const findName = (id: string) => {
         for (const t of teams) {
@@ -1087,6 +1214,7 @@ export default function App() {
       } else {
         setInjMsg(`No new players ruled out. Checked ${when}. Questionable players are tagged on their cards.`);
       }
+      void refreshApiMetrics();
     } catch (e) {
       setInjMsg('Could not check injuries.');
       showToast(`Injury check failed: ${(e as Error).message}`);
@@ -1183,7 +1311,14 @@ export default function App() {
       )
     );
     if (odds > 0) {
-      updateShadowLogOdds(targetEid, currentLeg.pid, currentLeg.stat, currentLeg.sel, odds);
+      updateShadowLogOdds(
+        targetEid,
+        currentLeg.pid,
+        currentLeg.stat,
+        currentLeg.sel,
+        odds,
+        bookmakers?.[selectedBkIdx]?.title
+      );
     }
 
     const total = nextPicked.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
@@ -1250,6 +1385,7 @@ export default function App() {
         res: null,
         k: streakOf(c),
         m: +marginOf(c).toFixed(2),
+        avgMin: c.avgMin5 != null ? +c.avgMin5.toFixed(1) : undefined,
         eid: c.eid || curGame.eid || undefined,
         game: c.game || curGame.name || undefined,
         start: c.start || curGame.start || undefined,
@@ -1263,6 +1399,7 @@ export default function App() {
     const bet = makeSavedBet(m, index, stake, actualOdds);
     const updated = [bet, ...allBets];
     persistBetsState(updated, [bet]);
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
     if (m.manual) {
       setPickedLegs([]);
       setCands((prev) => prev.map((c) => ({ ...c, pick: false })));
@@ -1270,7 +1407,6 @@ export default function App() {
     if (slipMultis.length === 1) {
       setSlipOpen(false);
       setBetsView('bets');
-      setPrevStage(stage);
       navigate(4);
       void syncNow(true);
     } else {
@@ -1289,9 +1425,9 @@ export default function App() {
     const orderedCreated = [...created].reverse();
     const updated = [...orderedCreated, ...allBets];
     persistBetsState(updated, created);
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
     setSlipOpen(false);
     setBetsView('bets');
-    setPrevStage(stage);
     navigate(4);
     void syncNow(true);
   };
@@ -1314,6 +1450,16 @@ export default function App() {
     let noId = 0;
     let failed = 0;
 
+    const shadowAvgByEidPid = new Map<string, number>();
+    const shadowAvgByPid = new Map<string, number>();
+    getAllShadowLogs().forEach((sl) => {
+      if (sl.avgMin5 > 0) {
+        if (sl.eid) shadowAvgByEidPid.set(`${sl.eid}|${sl.pid}`, sl.avgMin5);
+        shadowAvgByPid.set(sl.pid, sl.avgMin5);
+      }
+    });
+    const settledEids = new Set<string>();
+
     const updatedAll = currentAll.map((b) => ({
       ...b,
       legs: b.legs.map((l) => ({ ...l })),
@@ -1331,9 +1477,10 @@ export default function App() {
       try {
         for (const eid of uniqueIds) {
           if (!cache[eid]) {
-            cache[eid] = await fetchBoxscore(eid);
+            cache[eid] = await getBoxscoreWithCache(eid);
           }
           if (cache[eid].done) {
+            settledEids.add(eid);
             settleShadowLogs(eid, cache[eid]);
           }
         }
@@ -1350,7 +1497,20 @@ export default function App() {
             l.act = null;
           } else {
             l.act = a[l.stat];
-            l.res = a[l.stat] >= l.line;
+            const hit = a[l.stat] >= l.line;
+            l.res = hit;
+            if (!hit) {
+              const resolvedAvgMin =
+                l.avgMin ??
+                shadowAvgByEidPid.get(`${legEid}|${l.pid}`) ??
+                shadowAvgByPid.get(l.pid);
+              const rev = buildLegMissReview(a[l.stat], l.line, a, bx, resolvedAvgMin);
+              l.missReason = rev.missReason;
+              l.actMin = rev.actMin;
+              if (rev.avgMin !== undefined) l.avgMin = rev.avgMin;
+              if (rev.fouls !== undefined) l.fouls = rev.fouls;
+              if (rev.gameMargin !== undefined) l.gameMargin = rev.gameMargin;
+            }
           }
         });
         const liveLegs = x.legs.filter((l) => l.res !== 'void');
@@ -1414,6 +1574,13 @@ export default function App() {
     persistBetsState(updatedAll, changedBets);
     setSettling(false);
 
+    if (settledEids.size > 0) {
+      const eidsArr = Array.from(settledEids);
+      void syncClosingPricesForEvents(eidsArr).then(() =>
+        syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame)
+      );
+    }
+
     const parts: string[] = [];
     if (won || lost || voided)
       parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
@@ -1425,7 +1592,8 @@ export default function App() {
     }
     setSyncMsg(parts.join(' ') || 'Nothing changed.');
     void syncNow(true);
-  }, [addLog, persistBetsState, showBanner, showToast, syncNow]);
+    void refreshApiMetrics();
+  }, [addLog, persistBetsState, refreshApiMetrics, showBanner, showToast, syncNow, teamsByGame]);
 
   const refreshLive = useCallback(async () => {
     if (document.hidden || !authUser || appLocked) return;
@@ -1452,7 +1620,7 @@ export default function App() {
     await Promise.all(
       ids.map(async (id) => {
         try {
-          nextBoxes[id] = await fetchBoxscore(id);
+          nextBoxes[id] = await getBoxscoreWithCache(id);
         } catch (e) {
           addLog(`Live failed: ${(e as Error).message}`);
         }
@@ -1592,10 +1760,15 @@ export default function App() {
     setSyncMsg('');
     if (t === 'home') navigate(0);
     else if (t === 'picks') navigate(pickStage);
-    else if (t === 'set') navigate(5);
-    else {
+    else if (t === 'set') {
+      navigate(5);
+      void refreshApiMetrics();
+      void fetchOddsServerStatus().then((st) => {
+        setOddsServerConfigured(st.configured);
+        if (st.quota) setOddsQuota(st.quota);
+      });
+    } else {
       setBetsView(t === 'stats' ? 'stats' : 'bets');
-      if (stage !== 4) setPrevStage(stage);
       navigate(4);
       void syncNow(true);
       void refreshLive();
@@ -1639,18 +1812,8 @@ export default function App() {
     }
   };
 
-  const handleBackup = async () => {
-    const json = JSON.stringify(allBets);
-    try {
-      await navigator.clipboard.writeText(json);
-      setSyncMsg('Backup copied. Paste it somewhere safe, like Notes.');
-    } catch {
-      setModal({ type: 'backup', json });
-    }
-  };
-
   const headerTitle = stage === 4 ? (betsView === 'stats' ? 'Stats' : 'Bets') : STAGE_TITLES[stage];
-  const showBack = stage === 2 || stage === 3 || stage === 6;
+  const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7;
 
   if (!authReady) {
     return (
@@ -1697,7 +1860,7 @@ export default function App() {
           <div className="flex items-center gap-2 min-w-0">
             {showBack && (
               <button
-                onClick={() => navigate(stage === 6 ? 5 : ((stage - 1) as Stage))}
+                onClick={() => navigate(stage === 6 || stage === 7 ? 5 : ((stage - 1) as Stage))}
                 className="min-w-[40px] min-h-[40px] -ml-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
                 aria-label="Back"
               >
@@ -1711,7 +1874,7 @@ export default function App() {
             {stage === 0 && <PWAInstallButton variant="compact" />}
             {stage === 1 && (
               <button
-                onClick={() => void loadGames(dateStr)}
+                onClick={() => void loadGames(dateStr, true)}
                 className="min-w-[40px] min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
                 aria-label="Refresh games"
               >
@@ -1818,7 +1981,6 @@ export default function App() {
             onPickGame={(t, n, eid, d) => void handlePickGame(t, n, eid, d)}
             onGoToBets={() => {
               setBetsView('bets');
-              setPrevStage(0);
               navigate(4);
               void syncNow(true);
               void refreshLive();
@@ -1848,6 +2010,7 @@ export default function App() {
             teams={teams}
             outSet={outSet}
             rostersLoading={rostersLoading}
+            rostersRefreshing={rostersRefreshing}
             minWo={minWo}
             minMin={minMin}
             analyzing={analyzing}
@@ -1885,9 +2048,13 @@ export default function App() {
             selectedBkIndex={selectedBkIdx}
             oddsMsg={oddsMsg}
             oddsLoading={oddsLoading}
+            oddsQuota={oddsQuota}
+            oddsConfigured={oddsServerConfigured}
             injMsg={injMsg}
             injLoading={injLoading}
             newOutsCount={newOuts.length}
+            analyzing={analyzing}
+            analyzeProgress={analyzeProgress}
             photosOn={photosOnState}
             isDark={isDark}
             onSelectStat={setStatTab}
@@ -1916,7 +2083,14 @@ export default function App() {
                 )
               );
               if (nextOdds > 0) {
-                updateShadowLogOdds(targetEid, target.pid, target.stat, line, nextOdds);
+                updateShadowLogOdds(
+                  targetEid,
+                  target.pid,
+                  target.stat,
+                  line,
+                  nextOdds,
+                  bookmakers?.[selectedBkIdx]?.title
+                );
               }
             }}
             onUpdateOdds={(idx, odds) => {
@@ -1932,7 +2106,14 @@ export default function App() {
                 )
               );
               if (odds > 0) {
-                updateShadowLogOdds(targetEid, target.pid, target.stat, target.sel, odds);
+                updateShadowLogOdds(
+                  targetEid,
+                  target.pid,
+                  target.stat,
+                  target.sel,
+                  odds,
+                  bookmakers?.[selectedBkIdx]?.title
+                );
               }
             }}
             onTogglePick={handleTogglePick}
@@ -1980,7 +2161,8 @@ export default function App() {
             biometricLabel={biometricLabel}
             biometricEnabled={Boolean(biometricConfig?.enabled)}
             biometricBusy={biometricBusy}
-            oddsKeySaved={oddsKeySaved}
+            oddsServerConfigured={oddsServerConfigured}
+            apiMetrics={apiMetrics}
             learnOn={learnOnState}
             confSizeOn={confSizeState}
             alertsOn={alertsOnState}
@@ -1994,7 +2176,7 @@ export default function App() {
             onToggleBiometric={handleToggleBiometric}
             onLockNow={handleLockNow}
             onOpenHelp={() => navigate(6)}
-            onOpenOddsKey={() => setModal({ type: 'oddsKey', initial: getOddsApiKey() })}
+            onRefreshApiMetrics={() => void refreshApiMetrics()}
             onToggleLearn={() => {
               const next = !learnOnState;
               setLearnOn(next);
@@ -2056,10 +2238,18 @@ export default function App() {
             onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
             onExportCsv={() => void handleExportCsv()}
             onExportShadowLog={() => downloadShadowLogCsv()}
+            onOpenResearch={() => navigate(7)}
+            onUpdateDailyBudget={(limit) => {
+              void updateDailyOddsBudgetServer(limit)
+                .then(() => refreshApiMetrics())
+                .catch((e) => showToast((e as Error).message || 'Could not update daily credit budget'));
+            }}
           />
         )}
 
         {stage === 6 && <HelpScreen logs={logs} onClearLogs={() => setLogs([])} />}
+
+        {stage === 7 && <ResearchScreen onToast={showToast} />}
       </main>
 
       {/* Sticky Cross-Game Basket Bar (Stages 1 & 2) */}
@@ -2201,11 +2391,6 @@ export default function App() {
       <ConfigModal
         modal={modal}
         onClose={() => setModal({ type: 'none' })}
-        onSaveOddsKey={(k) => {
-          setOddsApiKey(k);
-          setOddsKeySaved(Boolean(k.trim()));
-          persistProfilePatch({ oddsApiKey: k.trim() });
-        }}
         onSaveSheet={(url, token) => {
           setSheetConfig(url, token);
           setSheetConnected(Boolean(url.trim()));
@@ -2286,6 +2471,34 @@ export default function App() {
         onDisableBiometric={handleDisableBiometric}
         onToggleAutoLock={handleToggleAutoLock}
         onLockNow={handleLockNow}
+      />
+
+      <FirstLoginOddsModal
+        open={oddsSetupOpen}
+        userEmail={authUser?.email}
+        keyScope={oddsQuota?.keyScope || 'none'}
+        onDismiss={() => {
+          if (authUser) {
+            try {
+              localStorage.setItem(`lp_odds_setup_seen_${authUser.uid}`, '1');
+            } catch {
+              // ignore storage errors
+            }
+          }
+          setOddsSetupOpen(false);
+        }}
+        onOpenSettings={() => {
+          if (authUser) {
+            try {
+              localStorage.setItem(`lp_odds_setup_seen_${authUser.uid}`, '1');
+            } catch {
+              // ignore storage errors
+            }
+          }
+          setOddsSetupOpen(false);
+          navigate(5);
+          void refreshApiMetrics();
+        }}
       />
     </div>
   );

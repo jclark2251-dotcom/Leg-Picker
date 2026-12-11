@@ -4,6 +4,7 @@ import { Calendar, Loader2, Search, Share2, X } from 'lucide-react';
 import { BoxScoreResult, SavedBet, SavedLeg } from '../types';
 import { addDays, auDay, betDay, fmtAuDateTime } from '../lib/dates';
 import { plOf } from '../lib/analytics';
+import { formatMissReviewLine } from '../lib/missReview';
 import { ShareableSlip, slipFromSavedBet } from '../lib/shareSlip';
 import { MatchupLabel } from '../components/TeamLogo';
 import { PlayerPhoto } from '../components/PlayerPhoto';
@@ -196,6 +197,11 @@ const BetCard: React.FC<BetCardProps> = ({
               className="h-full bg-[#ff5a1f] rounded-full transition-all duration-500 ease-out"
               style={{ width: `${pctBar}%` }}
             />
+          </div>
+        )}
+        {l.res === false && l.missReason && (
+          <div className="mt-1 pl-7 text-xs text-slate-500 dark:text-slate-400">
+            {formatMissReviewLine(l)}
           </div>
         )}
       </div>
