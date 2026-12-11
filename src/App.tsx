@@ -81,10 +81,9 @@ import { sendNtfyTest, syncWithSheet, triggerMorningDigest } from './lib/sync';
 import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
 import {
   batchUpsertUserBetsToCloud,
-  checkRedirectResult,
   ensureUserProfile,
-  GoogleSignInOptions,
   saveUserBetToCloud,
+  setAuthPersistence,
   signInWithGoogle,
   signOutUser,
   subscribeAuth,
@@ -160,7 +159,6 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
-  // Auth, Remember Me, Face ID Lock & Cloud Sync State
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authOpen, setAuthOpen] = useState<boolean>(false);
@@ -229,7 +227,6 @@ export default function App() {
 
   useEffect(() => {
     void checkPlatformBiometricAvailable().then((avail) => setBiometricAvailable(avail));
-    void checkRedirectResult();
   }, []);
 
   useEffect(() => {
@@ -421,24 +418,21 @@ export default function App() {
   const handleToggleRememberMe = (next: boolean) => {
     setRememberMe(next);
     setRememberMePref(next);
+    setAuthPersistence(next);
   };
 
-  const handleSignInGoogle = async (opts?: Omit<GoogleSignInOptions, 'rememberMe'>) => {
+  const handleSignInGoogle = async () => {
     setAuthLoading(true);
     setAuthError('');
     setBiometricError('');
     try {
-      await signInWithGoogle({
-        rememberMe,
-        loginHint: opts?.loginHint,
-        forceSelectAccount: opts?.forceSelectAccount ?? true,
-      });
+      await signInWithGoogle();
       setAppLocked(false);
       setAuthOpen(false);
       setSyncMsg('Signed in and synced.');
     } catch (e) {
       const msg = (e as Error)?.message || 'Sign-in cancelled or failed';
-      if (!/popup-closed-by-user/i.test(msg)) {
+      if (!/popup-closed-by-user|cancelled-popup-request/i.test(msg)) {
         setAuthError(msg);
       }
     } finally {
@@ -1396,7 +1390,7 @@ export default function App() {
         loading={authLoading || biometricBusy}
         error={appLocked ? biometricError || authError : authError}
         onToggleRememberMe={handleToggleRememberMe}
-        onSignInGoogle={(opts) => void handleSignInGoogle(opts)}
+        onSignInGoogle={() => void handleSignInGoogle()}
         onUnlockBiometric={() => void handleUnlockBiometric()}
         onSwitchAccount={() => void handleSignOut()}
       />

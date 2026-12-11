@@ -15,7 +15,7 @@ interface LoginScreenProps {
   loading: boolean;
   error: string;
   onToggleRememberMe: (next: boolean) => void;
-  onSignInGoogle: (opts?: { loginHint?: string; forceSelectAccount?: boolean }) => void;
+  onSignInGoogle: () => void;
   onUnlockBiometric: () => void;
   onSwitchAccount: () => void;
 }
@@ -140,12 +140,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
                   <button
                     type="button"
-                    onClick={() =>
-                      onSignInGoogle({
-                        loginHint: user.email || undefined,
-                        forceSelectAccount: false,
-                      })
-                    }
+                    onClick={onSignInGoogle}
                     disabled={loading}
                     className="w-full min-h-[46px] rounded-2xl bg-slate-100 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 font-semibold text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-60"
                   >
@@ -245,13 +240,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <div className="space-y-2.5">
                   <button
                     type="button"
-                    onClick={() =>
-                      onSignInGoogle(
-                        lastAccount
-                          ? { loginHint: lastAccount.email, forceSelectAccount: false }
-                          : { forceSelectAccount: true }
-                      )
-                    }
+                    onClick={onSignInGoogle}
                     disabled={loading}
                     className="w-full min-h-[50px] rounded-2xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-sm shadow-md shadow-[#ff5a1f]/25 flex items-center justify-center gap-2 active:scale-[0.98] transition-transform disabled:opacity-60"
                   >
@@ -262,7 +251,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   {lastAccount && (
                     <button
                       type="button"
-                      onClick={() => onSignInGoogle({ forceSelectAccount: true })}
+                      onClick={onSignInGoogle}
                       disabled={loading}
                       className="w-full min-h-[44px] rounded-2xl bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform disabled:opacity-60"
                     >

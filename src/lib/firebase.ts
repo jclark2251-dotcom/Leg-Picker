@@ -3,12 +3,10 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   getAuth,
-  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   setPersistence,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   User,
 } from 'firebase/auth';
@@ -200,37 +198,14 @@ function sanitizeBetPayload(bet: SavedBet, uid: string): Record<string, unknown>
   return out;
 }
 
-export interface GoogleSignInOptions {
-  rememberMe?: boolean;
-  loginHint?: string;
-  forceSelectAccount?: boolean;
+export function setAuthPersistence(rememberMe: boolean): void {
+  void setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence).catch(() => {});
 }
 
-export async function signInWithGoogle(options: GoogleSignInOptions = {}): Promise<User> {
-  const { rememberMe = true, loginHint, forceSelectAccount = true } = options;
-  await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+export async function signInWithGoogle(): Promise<User> {
   const provider = new GoogleAuthProvider();
-  const params: Record<string, string> = {};
-  if (forceSelectAccount) {
-    params.prompt = 'select_account';
-  }
-  if (loginHint) {
-    params.login_hint = loginHint;
-  }
-  if (Object.keys(params).length > 0) {
-    provider.setCustomParameters(params);
-  }
   const cred = await signInWithPopup(auth, provider);
   return cred.user;
-}
-
-export async function checkRedirectResult(): Promise<User | null> {
-  try {
-    const cred = await getRedirectResult(auth);
-    return cred?.user || null;
-  } catch {
-    return null;
-  }
 }
 
 export async function signOutUser(): Promise<void> {
