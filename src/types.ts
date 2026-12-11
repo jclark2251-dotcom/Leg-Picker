@@ -57,6 +57,9 @@ export interface CandidateLeg {
   odds: number;
   prices?: Record<number, number>;
   pick?: boolean;
+  eid?: string;
+  game?: string;
+  start?: string;
 }
 
 export interface MultiSlip {
@@ -76,6 +79,9 @@ export interface SavedLeg {
   act?: number | null;
   k?: number;
   m?: number;
+  eid?: string;
+  game?: string;
+  start?: string;
 }
 
 export interface SavedBet {

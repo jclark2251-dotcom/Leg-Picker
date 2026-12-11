@@ -25,6 +25,7 @@ import {
   NavTab,
   RANGES,
   SavedBet,
+  ShadowLegLog,
   Stage,
   STAT_KEYS,
   StatKey,
@@ -48,10 +49,16 @@ import {
   computeInsights,
   confidenceOf,
   marginOf,
+  oppDefRatio,
   recalculateBetOdds,
   streakOf,
 } from './lib/analytics';
-import { recordShadowLogs, settleShadowLogs, downloadShadowLogCsv } from './lib/shadowLog';
+import {
+  recordShadowLogs,
+  settleShadowLogs,
+  downloadShadowLogCsv,
+  updateShadowLogOdds,
+} from './lib/shadowLog';
 import {
   getAllBetsRaw,
   getHotScanData,
@@ -714,6 +721,9 @@ export default function App() {
   const activeCtxGameId = useRef<string>('');
 
   // Candidates & Legs Screen State
+  const [teamsByGame, setTeamsByGame] = useState<Record<string, TeamInfo[]>>({});
+  const [ctxByGame, setCtxByGame] = useState<Record<string, GameContext>>({});
+  const [pickedLegs, setPickedLegs] = useState<CandidateLeg[]>([]);
   const [cands, setCands] = useState<CandidateLeg[]>([]);
   const [diag, setDiag] = useState<{ n: number; short: number; mins: number }>({ n: 0, short: 0, mins: 0 });
   const [statTab, setStatTab] = useState<StatKey>('PTS');
@@ -787,6 +797,7 @@ export default function App() {
       setInjMsg('');
       setNewOuts([]);
       setOutSet(new Set());
+      setTeamsByGame((prev) => ({ ...prev, [eid]: rawTeams }));
       setRostersLoading(true);
       navigate(2);
 
@@ -795,9 +806,11 @@ export default function App() {
         eid,
         start,
         (base) => {
+          setCtxByGame((prev) => ({ ...prev, [eid]: base }));
           if (activeCtxGameId.current === eid) setGameCtx(base);
         },
         (full) => {
+          setCtxByGame((prev) => ({ ...prev, [eid]: full }));
           if (activeCtxGameId.current === eid) setGameCtx(full);
         },
         addLog
@@ -821,6 +834,7 @@ export default function App() {
           return { ...tm, players };
         });
         setTeams(loadedTeams);
+        setTeamsByGame((prev) => ({ ...prev, [eid]: loadedTeams }));
         setOutSet(preOut);
       } catch (e) {
         showToast(`Could not load rosters (${(e as Error).message})`);
@@ -842,7 +856,13 @@ export default function App() {
       setAnalyzeProgress(`Checking last 5 games… 0/${total}`);
 
       const found: CandidateLeg[] = [];
+      const shadowEntries: ShadowLegLog[] = [];
       const diagCounter = { n: 0, short: 0, mins: 0 };
+      const outNames = teams.flatMap((t) => t.players.filter((p) => targetOut.has(p.id)).map((p) => p.name));
+      const hoursToTip = curGame.start
+        ? Math.max(0, (new Date(curGame.start).getTime() - Date.now()) / 3600000)
+        : 0;
+      const activeCtx = (curGame.eid && ctxByGame[curGame.eid]) || gameCtx;
 
       try {
         for (const tm of teams) {
@@ -882,7 +902,8 @@ export default function App() {
                 diagCounter.short++;
                 return;
               }
-              if (n5.reduce((a, g) => a + g.MIN, 0) / 5 < minMin) {
+              const avgMin5 = n5.reduce((a, g) => a + g.MIN, 0) / 5;
+              if (avgMin5 < minMin) {
                 diagCounter.mins++;
                 return;
               }
@@ -901,26 +922,70 @@ export default function App() {
                   }
                 }
                 if (lines.length) {
-                  found.push({
+                  const selLine = lines[lines.length - 1];
+                  const last5Vals = n5.map((g) => g[s]);
+                  const last10Vals = lg.slice(0, 10).map((g) => g[s]);
+                  const woVals = wo.map((g) => g[s]);
+                  const v20 = lg.slice(0, 20).map((g) => g[s]);
+                  const cand: CandidateLeg = {
                     pid: p.id,
                     name: p.name,
                     team: tm.abbr,
                     stat: s,
                     lines,
-                    sel: lines[lines.length - 1],
-                    n: n5.map((g) => g[s]),
-                    w: wo.map((g) => g[s]),
+                    sel: selLine,
+                    n: last5Vals,
+                    w: woVals,
                     woOn: useWo,
                     small,
                     inj: p.st || '',
-                    v: lg.slice(0, 20).map((g) => g[s]),
+                    v: v20,
                     odds: 0,
-                  });
+                    eid: curGame.eid,
+                    game: curGame.name,
+                    start: curGame.start,
+                  };
+                  found.push(cand);
+
+                  if (curGame.eid) {
+                    const avg5 = last5Vals.reduce((a, b) => a + b, 0) / last5Vals.length;
+                    const defR = oppDefRatio(cand, teams, activeCtx);
+                    shadowEntries.push({
+                      id: `${curGame.eid}|${p.id}|${s}|${selLine}`,
+                      pid: p.id,
+                      name: p.name,
+                      team: tm.abbr,
+                      stat: s,
+                      line: selLine,
+                      odds: 0,
+                      streak: streakOf(cand),
+                      last5: last5Vals,
+                      last10: last10Vals,
+                      withoutValues: woVals,
+                      avgMin5,
+                      spread: activeCtx?.spread ?? null,
+                      b2b: Boolean(activeCtx?.b2b?.[tm.abbr]),
+                      oppDef: defR != null ? Math.round((defR - 1) * 10000) / 100 : null,
+                      outPlayers: outNames,
+                      hoursToTip,
+                      avgDivLine: selLine > 0 ? avg5 / selLine : 0,
+                      game: curGame.name,
+                      eid: curGame.eid,
+                      start: curGame.start,
+                      res: null,
+                      act: null,
+                      settled: false,
+                      createdAt: Date.now(),
+                    });
+                  }
                 }
               });
             });
         }
 
+        if (shadowEntries.length) {
+          recordShadowLogs(shadowEntries);
+        }
         setCands(found);
         setDiag(diagCounter);
         setStatTab(STAT_KEYS.find((s) => found.some((c) => c.stat === s)) || 'PTS');
@@ -930,7 +995,31 @@ export default function App() {
         setAnalyzing(false);
       }
     },
-    [addLog, minMin, minWo, navigate, outSet, showToast, teams]
+    [addLog, ctxByGame, curGame, gameCtx, minMin, minWo, navigate, outSet, showToast, teams]
+  );
+
+  const syncPickedAndShadowOdds = useCallback(
+    (updatedCands: CandidateLeg[]) => {
+      updatedCands.forEach((c) => {
+        if (c.odds > 0) {
+          updateShadowLogOdds(c.eid || curGame.eid, c.pid, c.stat, c.sel, c.odds);
+        }
+      });
+      setPickedLegs((prev) =>
+        prev.map((p) => {
+          const match = updatedCands.find(
+            (c) =>
+              c.pid === p.pid &&
+              c.stat === p.stat &&
+              (c.eid || curGame.eid) === (p.eid || curGame.eid)
+          );
+          if (!match) return p;
+          const nextOdds = match.prices ? match.prices[p.sel] || p.odds : match.odds || p.odds;
+          return { ...p, prices: match.prices || p.prices, odds: nextOdds };
+        })
+      );
+    },
+    [curGame.eid]
   );
 
   // Odds API actions
@@ -954,6 +1043,7 @@ export default function App() {
       setSelectedBkIdx(idx);
       const { nextCands, pricedCount } = applyBookmakerPrices(cands, bks[idx]);
       setCands(nextCands);
+      syncPickedAndShadowOdds(nextCands);
       setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title}. Type any missing odds by hand.`);
     } catch (e) {
       showToast(`Odds failed: ${(e as Error).message}`);
@@ -967,6 +1057,7 @@ export default function App() {
     if (!bookmakers || !bookmakers[idx]) return;
     const { nextCands, pricedCount } = applyBookmakerPrices(cands, bookmakers[idx]);
     setCands(nextCands);
+    syncPickedAndShadowOdds(nextCands);
     setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bookmakers[idx].title}. Type any missing odds by hand.`);
   };
 
@@ -1025,18 +1116,13 @@ export default function App() {
   };
 
   const handleBuildManual = () => {
-    const picked = cands.filter((c) => c.pick);
-    if (!picked.length) return;
-    const missing = picked.filter((c) => !(c.odds > 0));
-    if (missing.length) {
-      showToast(`Add odds for ${missing.map((c) => c.name).join(', ')} first`);
-      return;
-    }
+    if (!pickedLegs.length) return;
+    const total = pickedLegs.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
     setSlipMultis([
       {
-        legs: picked,
-        total: picked.reduce((a, c) => a * c.odds, 1),
-        same: new Set(picked.map((c) => c.name)).size < picked.length,
+        legs: pickedLegs,
+        total,
+        same: new Set(pickedLegs.map((c) => c.name)).size < pickedLegs.length,
         manual: true,
       },
     ]);
@@ -1045,28 +1131,131 @@ export default function App() {
     setSlipOpen(true);
   };
 
-  const makeSavedBet = (m: MultiSlip, index: number, stake: number, actualOdds: number): SavedBet => ({
-    id: Date.now() + index,
-    upd: Date.now(),
-    game: curGame.name || 'Game',
-    eid: curGame.eid,
-    start: curGame.start,
-    stake,
-    odds: actualOdds || m.total,
-    status: 'pending',
-    calc: +m.total.toFixed(3),
-    conf: Math.round(confidenceOf(m.legs, teams, gameCtx, currentInsights).score),
-    legs: m.legs.map((c) => ({
-      pid: c.pid,
-      name: c.name,
-      stat: c.stat,
-      line: c.sel,
-      odds: c.odds,
-      res: null,
-      k: streakOf(c),
-      m: +marginOf(c).toFixed(2),
-    })),
-  });
+  const handleTogglePick = (idx: number) => {
+    const target = cands[idx];
+    if (!target) return;
+    const targetEid = target.eid || curGame.eid;
+    setPickedLegs((prev) => {
+      const exists = prev.some(
+        (p) => p.pid === target.pid && p.stat === target.stat && (p.eid || '') === targetEid
+      );
+      if (exists) {
+        return prev.filter(
+          (p) => !(p.pid === target.pid && p.stat === target.stat && (p.eid || '') === targetEid)
+        );
+      }
+      return [
+        ...prev,
+        {
+          ...target,
+          eid: targetEid,
+          game: target.game || curGame.name,
+          start: target.start || curGame.start,
+          pick: true,
+        },
+      ];
+    });
+  };
+
+  const handleRemovePickedLeg = (leg: CandidateLeg) => {
+    const targetEid = leg.eid || curGame.eid;
+    setPickedLegs((prev) =>
+      prev.filter((p) => !(p.pid === leg.pid && p.stat === leg.stat && (p.eid || '') === targetEid))
+    );
+  };
+
+  const handleClearPickedLegs = () => {
+    setPickedLegs([]);
+  };
+
+  const handleUpdateManualLegOdds = (legIndex: number, odds: number) => {
+    const currentLeg = pickedLegs[legIndex];
+    if (!currentLeg) return;
+    const nextPicked = pickedLegs.map((p, i) => (i === legIndex ? { ...p, odds } : p));
+    setPickedLegs(nextPicked);
+
+    const targetEid = currentLeg.eid || curGame.eid;
+    setCands((prev) =>
+      prev.map((c) =>
+        c.pid === currentLeg.pid && c.stat === currentLeg.stat && (c.eid || curGame.eid) === targetEid
+          ? { ...c, odds }
+          : c
+      )
+    );
+    if (odds > 0) {
+      updateShadowLogOdds(targetEid, currentLeg.pid, currentLeg.stat, currentLeg.sel, odds);
+    }
+
+    const total = nextPicked.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
+    setSlipMultis([
+      {
+        legs: nextPicked,
+        total,
+        same: new Set(nextPicked.map((c) => c.name)).size < nextPicked.length,
+        manual: true,
+      },
+    ]);
+  };
+
+  const handleRemoveManualLeg = (legIndex: number) => {
+    const nextPicked = pickedLegs.filter((_, i) => i !== legIndex);
+    setPickedLegs(nextPicked);
+    if (!nextPicked.length) {
+      setSlipMultis([]);
+      setSlipOpen(false);
+      return;
+    }
+    const total = nextPicked.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
+    setSlipMultis([
+      {
+        legs: nextPicked,
+        total,
+        same: new Set(nextPicked.map((c) => c.name)).size < nextPicked.length,
+        manual: true,
+      },
+    ]);
+  };
+
+  const makeSavedBet = (m: MultiSlip, index: number, stake: number, actualOdds: number): SavedBet => {
+    const legEids = Array.from(new Set(m.legs.map((c) => c.eid || curGame.eid).filter(Boolean)));
+    const legGameNames = Array.from(new Set(m.legs.map((c) => c.game || curGame.name).filter(Boolean)));
+    const isSingleGame = legEids.length <= 1;
+    const rawGameTitle =
+      legGameNames.length <= 1
+        ? legGameNames[0] || curGame.name || 'Game'
+        : `${legGameNames.slice(0, 2).join(' · ')}${legGameNames.length > 2 ? ` +${legGameNames.length - 2}` : ''}`;
+    const earliestStart =
+      m.legs
+        .map((c) => c.start)
+        .filter((s): s is string => Boolean(s))
+        .sort()[0] || curGame.start;
+
+    return {
+      id: Date.now() + index,
+      upd: Date.now(),
+      game: rawGameTitle.slice(0, 80),
+      eid: isSingleGame ? legEids[0] || curGame.eid || undefined : undefined,
+      start: earliestStart ? earliestStart.slice(0, 40) : undefined,
+      stake,
+      odds: actualOdds || m.total,
+      status: 'pending',
+      calc: +m.total.toFixed(3),
+      conf: Math.round(confidenceOf(m.legs, teams, gameCtx, currentInsights, teamsByGame, ctxByGame).score),
+      legs: m.legs.map((c) => ({
+        pid: c.pid,
+        name: c.name,
+        stat: c.stat,
+        line: c.sel,
+        odds: c.odds,
+        res: null,
+        k: streakOf(c),
+        m: +marginOf(c).toFixed(2),
+        eid: c.eid || curGame.eid || undefined,
+        game: c.game || curGame.name || undefined,
+        start: c.start || curGame.start || undefined,
+      })),
+    };
+  };
 
   const handleSaveBet = (index: number, stake: number, actualOdds: number) => {
     const m = slipMultis[index];
@@ -1075,6 +1264,7 @@ export default function App() {
     const updated = [bet, ...allBets];
     persistBetsState(updated, [bet]);
     if (m.manual) {
+      setPickedLegs([]);
       setCands((prev) => prev.map((c) => ({ ...c, pick: false })));
     }
     if (slipMultis.length === 1) {
@@ -1132,18 +1322,29 @@ export default function App() {
 
     for (const x of updatedAll) {
       if (x.del || x.status !== 'pending') continue;
-      if (!x.eid) {
+      const legIds = x.legs.map((l) => l.eid || x.eid || '');
+      if (legIds.some((id) => !id)) {
         noId++;
         continue;
       }
+      const uniqueIds = [...new Set(legIds)];
       try {
-        const bx = cache[x.eid] || (cache[x.eid] = await fetchBoxscore(x.eid));
-        if (!bx.done) {
+        for (const eid of uniqueIds) {
+          if (!cache[eid]) {
+            cache[eid] = await fetchBoxscore(eid);
+          }
+          if (cache[eid].done) {
+            settleShadowLogs(eid, cache[eid]);
+          }
+        }
+        if (uniqueIds.some((eid) => !cache[eid]?.done)) {
           notFinal++;
           continue;
         }
         x.legs.forEach((l) => {
-          const a = bx.m[l.pid];
+          const legEid = l.eid || x.eid || '';
+          const bx = cache[legEid];
+          const a = bx?.m[l.pid];
           if (!a || a.dnp) {
             l.res = 'void';
             l.act = null;
@@ -1230,12 +1431,21 @@ export default function App() {
     if (document.hidden || !authUser || appLocked) return;
     const now = Date.now();
     const pendBets = allBetsRef.current.filter((x) => {
-      if (x.del || x.status !== 'pending' || !x.eid) return false;
+      if (x.del || x.status !== 'pending') return false;
+      const hasAnyId = Boolean(x.eid) || x.legs.some((l) => Boolean(l.eid));
+      if (!hasAnyId) return false;
       if (stage === 4) return true;
-      const t = x.start ? new Date(x.start).getTime() : 0;
-      return t && t <= now + 300000 && t >= now - 8 * 36e5;
+      const times = [x.start, ...x.legs.map((l) => l.start)]
+        .filter((s): s is string => Boolean(s))
+        .map((s) => new Date(s).getTime())
+        .filter((t) => Number.isFinite(t));
+      return times.some((t) => t <= now + 300000 && t >= now - 8 * 36e5);
     });
-    const ids = [...new Set(pendBets.map((x) => x.eid!))];
+    const ids = [
+      ...new Set(
+        pendBets.flatMap((x) => [x.eid, ...x.legs.map((l) => l.eid)]).filter((id): id is string => Boolean(id))
+      ),
+    ];
     if (!ids.length) return;
 
     const nextBoxes: Record<string, BoxScoreResult> = {};
@@ -1253,10 +1463,13 @@ export default function App() {
       const merged = { ...prev, ...nextBoxes };
       // Check in-app leg alerts
       pendBets.forEach((x) => {
-        const lv = x.eid ? merged[x.eid] : undefined;
-        if (!lv || lv.state === 'pre') return;
         let hit = 0;
+        let startedCount = 0;
         x.legs.forEach((l, i) => {
+          const legEid = l.eid || x.eid;
+          const lv = legEid ? merged[legEid] : undefined;
+          if (!lv || lv.state === 'pre') return;
+          startedCount++;
           const a = lv.m[l.pid];
           if (a && !a.dnp && a[l.stat] >= l.line) {
             hit++;
@@ -1269,7 +1482,7 @@ export default function App() {
             );
           }
         });
-        if (hit && hit === x.legs.length) {
+        if (startedCount > 0 && hit && hit === x.legs.length) {
           triggerAlert(
             `${x.id}|all`,
             'Every leg has hit 🎉',
@@ -1365,9 +1578,12 @@ export default function App() {
 
   // Bottom bar helpers for Legs screen
   const pricedCount = useMemo(() => cands.filter((c) => c.odds >= 1.2).length, [cands]);
-  const pickedLegs = useMemo(() => cands.filter((c) => c.pick), [cands]);
-  const manualTotalOdds = pickedLegs.reduce((a, c) => a * (c.odds || 1), 1);
+  const manualTotalOdds = pickedLegs.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
   const manualAllPriced = pickedLegs.length > 0 && pickedLegs.every((c) => c.odds > 0);
+  const distinctPickedGames = useMemo(
+    () => new Set(pickedLegs.map((p) => p.eid || p.game || curGame.eid)).size,
+    [pickedLegs, curGame.eid]
+  );
 
   const activeNavTab: NavTab =
     stage === 0 ? 'home' : stage < 4 ? 'picks' : stage === 4 ? (betsView === 'stats' ? 'stats' : 'bets') : 'set';
@@ -1565,7 +1781,11 @@ export default function App() {
       {/* Main Content */}
       <main
         className={`max-w-5xl mx-auto px-4 pt-3.5 ${
-          stage === 3 ? 'pb-[calc(190px+env(safe-area-inset-bottom))]' : 'pb-[calc(92px+env(safe-area-inset-bottom))]'
+          stage === 3
+            ? 'pb-[calc(190px+env(safe-area-inset-bottom))]'
+            : (stage === 1 || stage === 2) && pickedLegs.length > 0
+              ? 'pb-[calc(150px+env(safe-area-inset-bottom))]'
+              : 'pb-[calc(92px+env(safe-area-inset-bottom))]'
         }`}
       >
         <OfflineIndicator />
@@ -1650,7 +1870,9 @@ export default function App() {
 
         {stage === 3 && (
           <LegsScreen
+            curGameId={curGame.eid}
             cands={cands}
+            pickedLegs={pickedLegs}
             stat={statTab}
             hotOnly={hotOnly}
             hotN={hotN}
@@ -1670,25 +1892,53 @@ export default function App() {
             isDark={isDark}
             onSelectStat={setStatTab}
             onToggleHotOnly={() => setHotOnly((v) => !v)}
-            onSelectLine={(idx, line) =>
+            onSelectLine={(idx, line) => {
+              const target = cands[idx];
+              if (!target) return;
+              const nextOdds = target.prices ? target.prices[line] || 0 : target.odds;
+              const targetEid = target.eid || curGame.eid;
               setCands((prev) =>
                 prev.map((c, i) =>
                   i === idx
                     ? {
                         ...c,
                         sel: line,
-                        odds: c.prices ? c.prices[line] || 0 : c.odds,
+                        odds: nextOdds,
                       }
                     : c
                 )
-              )
-            }
-            onUpdateOdds={(idx, odds) =>
-              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, odds } : c)))
-            }
-            onTogglePick={(idx) =>
-              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, pick: !c.pick } : c)))
-            }
+              );
+              setPickedLegs((prev) =>
+                prev.map((p) =>
+                  p.pid === target.pid && p.stat === target.stat && (p.eid || curGame.eid) === targetEid
+                    ? { ...p, sel: line, odds: nextOdds }
+                    : p
+                )
+              );
+              if (nextOdds > 0) {
+                updateShadowLogOdds(targetEid, target.pid, target.stat, line, nextOdds);
+              }
+            }}
+            onUpdateOdds={(idx, odds) => {
+              const target = cands[idx];
+              if (!target) return;
+              const targetEid = target.eid || curGame.eid;
+              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, odds } : c)));
+              setPickedLegs((prev) =>
+                prev.map((p) =>
+                  p.pid === target.pid && p.stat === target.stat && (p.eid || curGame.eid) === targetEid
+                    ? { ...p, odds }
+                    : p
+                )
+              );
+              if (odds > 0) {
+                updateShadowLogOdds(targetEid, target.pid, target.stat, target.sel, odds);
+              }
+            }}
+            onTogglePick={handleTogglePick}
+            onRemovePickedLeg={handleRemovePickedLeg}
+            onClearPickedLegs={handleClearPickedLegs}
+            onSwitchGame={() => navigate(1)}
             onSelectBookmaker={handleSelectBookmaker}
             onGetOdds={() => void handleGetOdds()}
             onRecheckInjuries={() => void handleRecheckInjuries()}
@@ -1721,7 +1971,7 @@ export default function App() {
           />
         )}
 
-        {stage === 4 && betsView === 'stats' && <StatsScreen bets={activeBets} />}
+        {stage === 4 && betsView === 'stats' && <StatsScreen bets={activeBets} isDark={isDark} />}
 
         {stage === 5 && (
           <SettingsScreen
@@ -1805,11 +2055,45 @@ export default function App() {
             onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
             onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
             onExportCsv={() => void handleExportCsv()}
+            onExportShadowLog={() => downloadShadowLogCsv()}
           />
         )}
 
         {stage === 6 && <HelpScreen logs={logs} onClearLogs={() => setLogs([])} />}
       </main>
+
+      {/* Sticky Cross-Game Basket Bar (Stages 1 & 2) */}
+      {(stage === 1 || stage === 2) && pickedLegs.length > 0 && (
+        <div className="fixed left-0 right-0 bottom-[calc(58px+env(safe-area-inset-bottom))] z-20 bg-white/95 dark:bg-[#141922]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-4 py-2.5">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                {pickedLegs.length} custom {pickedLegs.length === 1 ? 'leg' : 'legs'}
+                {distinctPickedGames > 1 ? ` · ${distinctPickedGames} games` : ''}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num truncate">
+                {manualAllPriced ? `Simple: $${manualTotalOdds.toFixed(2)}` : 'Pick more legs or open slip to add odds'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleClearPickedLegs}
+                className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={handleBuildManual}
+                className="min-h-[40px] px-4 rounded-xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-sm shadow-md shadow-[#ff5a1f]/20 active:scale-[0.98] transition-transform"
+              >
+                View slip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Sticky Build Bar (only on Legs screen) */}
       {stage === 3 && (
@@ -1836,12 +2120,20 @@ export default function App() {
             >
               Build
             </button>
+            <button
+              type="button"
+              onClick={() => navigate(1)}
+              className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200 hover:border-[#ff5a1f] whitespace-nowrap"
+            >
+              + Another game
+            </button>
             {pickedLegs.length > 0 && (
               <button
                 onClick={handleBuildManual}
                 className="w-full sm:w-auto sm:px-5 min-h-[42px] rounded-xl border-2 border-[#ff5a1f] bg-white dark:bg-[#141922] text-[#ff5a1f] font-bold text-sm active:scale-[0.98] transition-transform"
               >
-                Build from my {pickedLegs.length} pick{pickedLegs.length > 1 ? 's' : ''} ·{' '}
+                Build from my {pickedLegs.length} pick{pickedLegs.length > 1 ? 's' : ''}
+                {distinctPickedGames > 1 ? ` (${distinctPickedGames} games)` : ''} ·{' '}
                 {manualAllPriced ? `$${manualTotalOdds.toFixed(2)}` : 'add odds'}
               </button>
             )}
@@ -1889,6 +2181,8 @@ export default function App() {
         bets={activeBets}
         teams={teams}
         ctx={gameCtx}
+        teamsByGame={teamsByGame}
+        ctxByGame={ctxByGame}
         insights={currentInsights}
         photosOn={photosOnState}
         gameName={curGame.name}
@@ -1897,6 +2191,8 @@ export default function App() {
         onSaveBet={handleSaveBet}
         onSaveAll={handleSaveAllMultis}
         onShareSlip={(slip) => setShareSlip(slip)}
+        onUpdateManualLegOdds={handleUpdateManualLegOdds}
+        onRemoveManualLeg={handleRemoveManualLeg}
       />
 
       <ShareSlipModal slip={shareSlip} defaultDark={isDark} onClose={() => setShareSlip(null)} />

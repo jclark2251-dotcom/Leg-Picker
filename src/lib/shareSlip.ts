@@ -7,6 +7,7 @@ export interface ShareableSlipLeg {
   stat: string;
   line: number;
   odds: number;
+  game?: string;
   margin?: number;
   res?: boolean | 'void' | null;
   act?: number | null;
@@ -61,27 +62,44 @@ export function slipFromMulti(
       stat: c.stat,
       line: c.sel,
       odds: c.odds,
+      game: c.game,
       margin: marginOf(c),
     })),
     filenameSlug: slugify(`${title}-${m.legs.length}legs`),
   };
 }
 
-export function slipFromSavedBet(bet: SavedBet, lv?: BoxScoreResult): ShareableSlip {
+export function slipFromSavedBet(
+  bet: SavedBet,
+  lv?: BoxScoreResult,
+  liveBoxes?: Record<string, BoxScoreResult>
+): ShareableSlip {
   const dateLabel = fmtAuDateTime(bet.start);
   const subtitle = [dateLabel, `${bet.legs.length} legs`].filter(Boolean).join(' · ');
+
+  const boxForLeg = (l: SavedBet['legs'][number]) => (l.eid && liveBoxes?.[l.eid]) || lv;
+  const anyLiveIn = bet.legs.some((l) => boxForLeg(l)?.state === 'in');
 
   let statusLabel = bet.status.toUpperCase();
   if (bet.status === 'void') {
     statusLabel = 'VOID (REFUND)';
-  } else if (bet.status === 'pending' && lv && lv.state === 'in') {
-    const liveLegs = bet.legs.filter((l) => l.res !== 'void');
+  } else if (bet.status === 'pending' && anyLiveIn) {
+    const liveLegs = bet.legs.filter((l) => {
+      if (l.res === 'void') return false;
+      const legLv = boxForLeg(l);
+      const a = legLv?.m[l.pid];
+      if (a?.dnp && legLv && legLv.state !== 'pre') return false;
+      return true;
+    });
     const voidCount = bet.legs.length - liveLegs.length;
     const hit = liveLegs.filter((l) => {
-      const a = lv.m[l.pid];
+      const legLv = boxForLeg(l);
+      const a = legLv?.m[l.pid];
       return a && !a.dnp && a[l.stat] >= l.line;
     }).length;
-    if (hit === liveLegs.length) {
+    if (liveLegs.length === 0) {
+      statusLabel = 'ALL VOID';
+    } else if (hit === liveLegs.length) {
       statusLabel = voidCount ? `ALL HIT (${voidCount} VOID)` : 'ALL HIT';
     } else {
       statusLabel = voidCount ? `LIVE ${hit}/${liveLegs.length} (${voidCount} VOID)` : `LIVE ${hit}/${bet.legs.length}`;
@@ -99,18 +117,24 @@ export function slipFromSavedBet(bet: SavedBet, lv?: BoxScoreResult): ShareableS
     combinedOdds: Number(bet.odds) || 0,
     stake: bet.stake > 0 ? bet.stake : undefined,
     legs: bet.legs.map((l) => {
-      const liveStat = lv?.m[l.pid];
+      const legLv = boxForLeg(l);
+      const liveStat = legLv?.m[l.pid];
       let act = l.act;
       let res = l.res;
-      if (res == null && liveStat && !liveStat.dnp && lv && lv.state !== 'pre') {
-        act = liveStat[l.stat];
-        if (act >= l.line) res = true;
+      if (res == null && liveStat && legLv && legLv.state !== 'pre') {
+        if (liveStat.dnp) {
+          res = 'void';
+        } else {
+          act = liveStat[l.stat];
+          if (act >= l.line) res = true;
+        }
       }
       return {
         name: l.name,
         stat: l.stat,
         line: l.line,
         odds: Number(l.odds) || 0,
+        game: l.game,
         res,
         act,
       };
@@ -122,6 +146,7 @@ export function slipFromSavedBet(bet: SavedBet, lv?: BoxScoreResult): ShareableS
 export function formatSlipText(slip: ShareableSlip): string {
   const lines: string[] = [];
   const tag = slip.statusLabel && slip.statusLabel !== 'MULTI SLIP' ? ` [${slip.statusLabel}]` : '';
+  const multiGame = new Set(slip.legs.map((l) => l.game).filter(Boolean)).size > 1;
   lines.push(`🏀 ${slip.title} (${slip.legs.length}-leg multi)${tag}`);
   if (slip.subtitle) lines.push(slip.subtitle);
   lines.push('');
@@ -130,8 +155,9 @@ export function formatSlipText(slip: ShareableSlip): string {
     const prefix =
       l.res === true ? '✅' : l.res === false ? '❌' : l.res === 'void' ? '⚪' : '•';
     const oddsStr = l.odds > 0 ? ` ($${l.odds.toFixed(2)})` : '';
+    const gameStr = multiGame && l.game ? ` [${l.game}]` : '';
     const actStr = l.act != null ? ` · got ${l.act}` : l.res === 'void' ? ' · DNP (Void)' : '';
-    lines.push(`${prefix} ${l.name} — ${l.stat} ${l.line}+${oddsStr}${actStr}`);
+    lines.push(`${prefix} ${l.name} — ${l.stat} ${l.line}+${gameStr}${oddsStr}${actStr}`);
   });
 
   lines.push('');
@@ -323,6 +349,7 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
   ctx.lineTo(contentRight, headerH);
   ctx.stroke();
 
+  const multiGame = new Set(slip.legs.map((l) => l.game).filter(Boolean)).size > 1;
   slip.legs.forEach((leg, i) => {
     const rowY = headerH + i * rowH;
 
@@ -404,7 +431,8 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
 
     ctx.font = `600 14px ${mono}`;
     ctx.fillStyle = palette.muted;
-    ctx.fillText(`${leg.stat} ${leg.line}+`, textX, rowY + 47);
+    const subLeft = `${leg.stat} ${leg.line}+${multiGame && leg.game ? ` · ${leg.game}` : ''}`;
+    ctx.fillText(truncateText(ctx, subLeft, maxNameW), textX, rowY + 47);
   });
 
   const divY = headerH + legsBlockH + dividerH / 2;

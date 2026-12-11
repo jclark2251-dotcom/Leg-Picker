@@ -164,6 +164,12 @@ function sanitizeLeg(l: SavedLeg): SavedLeg {
   if (l.act != null && Number.isFinite(Number(l.act))) clean.act = Number(l.act);
   if (l.k != null && Number.isFinite(Number(l.k))) clean.k = Number(l.k);
   if (l.m != null && Number.isFinite(Number(l.m))) clean.m = Number(l.m);
+  const eid = clampStr(l.eid, 40);
+  if (eid) clean.eid = eid;
+  const game = clampStr(l.game, 40);
+  if (game) clean.game = game;
+  const start = clampStr(l.start, 40);
+  if (start) clean.start = start;
   return clean;
 }
 

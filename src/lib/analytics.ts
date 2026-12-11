@@ -7,7 +7,7 @@ import {
   StatKey,
   TeamInfo,
 } from '../types';
-import { addDays, auDay, betDay } from './dates';
+import { addDays, AU_TZ, auDay, betDay } from './dates';
 import {
   getActiveBets,
   getStakePct,
@@ -55,14 +55,77 @@ export function getSettledSorted(bets: SavedBet[]): SavedBet[] {
     .sort((a, b) => new Date(a.start || a.id).getTime() - new Date(b.start || b.id).getTime());
 }
 
-export function getBalancePoints(bets: SavedBet[]): Array<{ v: number }> {
-  let bal = getStartingBankroll();
-  const pts = [{ v: bal }];
-  getSettledSorted(bets).forEach((x) => {
-    bal += plOf(x);
-    pts.push({ v: bal });
+export interface BankrollPoint {
+  idx: number;
+  v: number;
+  delta: number;
+  day: string;
+  label: string;
+  fullDate: string;
+  game: string;
+  status: 'start' | 'won' | 'lost' | 'void';
+  stake: number;
+  odds: number;
+}
+
+export function getBankrollTimeline(bets: SavedBet[]): BankrollPoint[] {
+  const startBal = getStartingBankroll();
+  let bal = startBal;
+  const shortFmt = new Intl.DateTimeFormat('en-AU', {
+    timeZone: AU_TZ,
+    day: 'numeric',
+    month: 'short',
   });
+  const fullFmt = new Intl.DateTimeFormat('en-AU', {
+    timeZone: AU_TZ,
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  const settled = getSettledSorted(bets);
+  const firstDay = settled[0] ? betDay(settled[0].start, settled[0].id) : auDay(new Date());
+
+  const pts: BankrollPoint[] = [
+    {
+      idx: 0,
+      v: Number(bal.toFixed(2)),
+      delta: 0,
+      day: firstDay,
+      label: 'Start',
+      fullDate: 'Starting bankroll',
+      game: 'Starting bankroll',
+      status: 'start',
+      stake: 0,
+      odds: 0,
+    },
+  ];
+
+  settled.forEach((x, i) => {
+    const delta = plOf(x);
+    bal += delta;
+    const dt = new Date(x.start || x.id);
+    const validDate = !Number.isNaN(dt.getTime()) ? dt : new Date(x.id);
+    pts.push({
+      idx: i + 1,
+      v: Number(bal.toFixed(2)),
+      delta: Number(delta.toFixed(2)),
+      day: betDay(x.start, x.id),
+      label: shortFmt.format(validDate),
+      fullDate: fullFmt.format(validDate),
+      game: x.game || 'Multi',
+      status: x.status === 'won' || x.status === 'lost' || x.status === 'void' ? x.status : 'void',
+      stake: x.stake,
+      odds: x.odds,
+    });
+  });
+
   return pts;
+}
+
+export function getBalancePoints(bets: SavedBet[]): Array<{ v: number }> {
+  return getBankrollTimeline(bets).map((p) => ({ v: p.v }));
 }
 
 export function getRunStats(settled: SavedBet[]): {
@@ -223,10 +286,31 @@ export function targetPrice(bets: SavedBet[]): number {
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 
-export function oppDefRatio(c: CandidateLeg, teams: TeamInfo[], ctx: GameContext | null): number | null {
-  if (!ctx?.def) return null;
-  const opp = teams.find((t) => t.abbr !== c.team)?.abbr;
-  const d = opp && ctx.def[opp]?.[c.stat];
+function resolveLegGameContext(
+  c: CandidateLeg,
+  teams: TeamInfo[],
+  ctx: GameContext | null,
+  teamsByGame?: Record<string, TeamInfo[]>,
+  ctxByGame?: Record<string, GameContext>
+): { legTeams: TeamInfo[]; legCtx: GameContext | null } {
+  const legTeams = (c.eid && teamsByGame?.[c.eid]) || teams;
+  const legCtx =
+    (c.eid && ctxByGame?.[c.eid]) ||
+    (!c.eid || legTeams.some((t) => t.abbr === c.team) ? ctx : null);
+  return { legTeams, legCtx };
+}
+
+export function oppDefRatio(
+  c: CandidateLeg,
+  teams: TeamInfo[],
+  ctx: GameContext | null,
+  teamsByGame?: Record<string, TeamInfo[]>,
+  ctxByGame?: Record<string, GameContext>
+): number | null {
+  const { legTeams, legCtx } = resolveLegGameContext(c, teams, ctx, teamsByGame, ctxByGame);
+  if (!legCtx?.def) return null;
+  const opp = legTeams.find((t) => t.abbr !== c.team)?.abbr;
+  const d = opp && legCtx.def[opp]?.[c.stat];
   return d ? d.r : null;
 }
 
@@ -234,17 +318,20 @@ export function legScore(
   c: CandidateLeg,
   teams: TeamInfo[],
   ctx: GameContext | null,
-  ins: InsightsResult | null
+  ins: InsightsResult | null,
+  teamsByGame?: Record<string, TeamInfo[]>,
+  ctxByGame?: Record<string, GameContext>
 ): number {
+  const { legTeams, legCtx } = resolveLegGameContext(c, teams, ctx, teamsByGame, ctxByGame);
   let sc = 55 * clamp((marginOf(c) - 1) / 0.6, 0, 1) + 30 * clamp((streakOf(c) - 5) / 10, 0, 1);
   if (c.small) sc -= 10;
   sc -= Math.min(30, 15 * getCandidateFlags(c, ins).length);
   if (c.inj && !/out/i.test(c.inj)) sc -= 10;
-  const r = oppDefRatio(c, teams, ctx);
+  const r = oppDefRatio(c, legTeams, legCtx);
   if (r != null) sc += r >= 1.05 ? 5 : r <= 0.95 ? -5 : 0;
-  if (ctx) {
-    if (ctx.b2b[c.team]) sc -= 5;
-    if (ctx.spread != null && ctx.spread >= 10) sc -= 5;
+  if (legCtx) {
+    if (legCtx.b2b[c.team]) sc -= 5;
+    if (legCtx.spread != null && legCtx.spread >= 10) sc -= 5;
   }
   return clamp(sc, 0, 100);
 }
@@ -253,9 +340,11 @@ export function confidenceOf(
   legs: CandidateLeg[],
   teams: TeamInfo[],
   ctx: GameContext | null,
-  ins: InsightsResult | null
+  ins: InsightsResult | null,
+  teamsByGame?: Record<string, TeamInfo[]>,
+  ctxByGame?: Record<string, GameContext>
 ): { score: number; tier: 'High' | 'Medium' | 'Low' } {
-  const sc = legs.map((l) => legScore(l, teams, ctx, ins));
+  const sc = legs.map((l) => legScore(l, teams, ctx, ins, teamsByGame, ctxByGame));
   const mean = sc.reduce((a, b) => a + b, 0) / sc.length;
   const score = 0.6 * mean + 0.4 * Math.min(...sc);
   return {
@@ -317,11 +406,13 @@ export function stakeForMulti(
   bets: SavedBet[],
   teams: TeamInfo[],
   ctx: GameContext | null,
-  ins: InsightsResult | null
+  ins: InsightsResult | null,
+  teamsByGame?: Record<string, TeamInfo[]>,
+  ctxByGame?: Record<string, GameContext>
 ): { stake: number; mult: number; cf: { score: number; tier: 'High' | 'Medium' | 'Low' } } | null {
   if (!getStartingBankroll()) return null;
   const bal = getMoneySummary(bets).bal;
-  const cf = confidenceOf(legs, teams, ctx, ins);
+  const cf = confidenceOf(legs, teams, ctx, ins, teamsByGame, ctxByGame);
   const pctVal = getStakePct();
   const base = (bal * pctVal) / 100 / (totalMultis || 1);
   const mult = isConfSizeOn() ? clamp(0.5 + (cf.score - 20) / 60, 0.5, 1.5) : 1;
@@ -372,10 +463,12 @@ export function buildAutoMultis(
   const usedTodayPids = new Set<string>();
   bets.forEach((x) => {
     if (x.del || x.status === 'void') return;
-    const d = auDay(new Date(x.start || x.id));
-    if (d === todayStr) {
-      x.legs.forEach((l) => usedTodayPids.add(l.pid));
-    }
+    x.legs.forEach((l) => {
+      const d = auDay(new Date(l.start || x.start || x.id));
+      if (d === todayStr) {
+        usedTodayPids.add(l.pid);
+      }
+    });
   });
 
   let pool = cands

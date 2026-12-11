@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Share2 } from 'lucide-react';
+import { Share2, X } from 'lucide-react';
 import {
   CandidateLeg,
   GameContext,
@@ -29,6 +29,8 @@ interface SlipSheetProps {
   bets: SavedBet[];
   teams: TeamInfo[];
   ctx: GameContext | null;
+  teamsByGame?: Record<string, TeamInfo[]>;
+  ctxByGame?: Record<string, GameContext>;
   insights: InsightsResult | null;
   photosOn: boolean;
   gameName: string;
@@ -37,6 +39,8 @@ interface SlipSheetProps {
   onSaveBet: (index: number, stake: number, actualOdds: number) => void;
   onSaveAll: (entries: Array<{ index: number; stake: number; actualOdds: number }>) => void;
   onShareSlip: (slip: ShareableSlip) => void;
+  onUpdateManualLegOdds?: (legIndex: number, odds: number) => void;
+  onRemoveManualLeg?: (legIndex: number) => void;
 }
 
 export const SlipSheet: React.FC<SlipSheetProps> = ({
@@ -48,6 +52,8 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   bets,
   teams,
   ctx,
+  teamsByGame,
+  ctxByGame,
   insights,
   photosOn,
   gameName,
@@ -56,24 +62,55 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   onSaveBet,
   onSaveAll,
   onShareSlip,
+  onUpdateManualLegOdds,
+  onRemoveManualLeg,
 }) => {
   const [stakes, setStakes] = useState<Record<number, string>>({});
   const [actualOdds, setActualOdds] = useState<Record<number, string>>({});
   const [savedIndexes, setSavedIndexes] = useState<Record<number, boolean>>({});
+  const [saveErrors, setSaveErrors] = useState<Record<number, string>>({});
+  const wasOpenRef = useRef<boolean>(false);
+  const prevTotalsRef = useRef<Record<number, string>>({});
 
   useEffect(() => {
-    if (!open) return;
-    const initStakes: Record<number, string> = {};
-    const initOdds: Record<number, string> = {};
-    multis.forEach((m, i) => {
-      const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights);
-      initStakes[i] = sg?.stake ? String(sg.stake) : '';
-      initOdds[i] = m.total.toFixed(2);
-    });
-    setStakes(initStakes);
-    setActualOdds(initOdds);
-    setSavedIndexes({});
-  }, [open, multis, bets, teams, ctx, insights]);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (justOpened) {
+      const initStakes: Record<number, string> = {};
+      const initOdds: Record<number, string> = {};
+      const initTotals: Record<number, string> = {};
+      multis.forEach((m, i) => {
+        const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights, teamsByGame, ctxByGame);
+        initStakes[i] = sg?.stake ? String(sg.stake) : '';
+        const totStr = m.total > 0 ? m.total.toFixed(2) : '';
+        initOdds[i] = totStr;
+        initTotals[i] = totStr;
+      });
+      prevTotalsRef.current = initTotals;
+      setStakes(initStakes);
+      setActualOdds(initOdds);
+      setSavedIndexes({});
+      setSaveErrors({});
+    } else {
+      setActualOdds((prev) => {
+        const next = { ...prev };
+        multis.forEach((m, i) => {
+          const newTot = m.total > 0 ? m.total.toFixed(2) : '';
+          const oldTot = prevTotalsRef.current[i] ?? '';
+          if (newTot !== oldTot && (prev[i] === oldTot || !prev[i])) {
+            next[i] = newTot;
+          }
+          prevTotalsRef.current[i] = newTot;
+        });
+        return next;
+      });
+    }
+  }, [open, multis, bets, teams, ctx, teamsByGame, ctxByGame, insights]);
 
   const shouldReduceMotion = useReducedMotion();
 
@@ -81,8 +118,6 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   const pricedCount = cands.filter((c) => c.odds >= 1.2).length;
   const underCount = cands.filter((c) => c.odds > 0 && c.odds < 1.2).length;
   const isManual = Boolean(multis[0]?.manual);
-
-  const [saveErrors, setSaveErrors] = useState<Record<number, string>>({});
 
   const handleSaveOne = (i: number) => {
     const m = multis[i];
@@ -178,9 +213,21 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
             )}
 
             {multis.map((m, i) => {
-              const cf = confidenceOf(m.legs, teams, ctx, insights);
+              const cf = confidenceOf(m.legs, teams, ctx, insights, teamsByGame, ctxByGame);
               const winProb = estimateMultiWinProb(m.legs, bets);
-              const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights);
+              const sg = stakeForMulti(m.legs, multis.length, bets, teams, ctx, insights, teamsByGame, ctxByGame);
+              const distinctGameKeys = new Set(m.legs.map((l) => l.eid || l.game || gameName));
+              const distinctGameCount = distinctGameKeys.size;
+              const distinctGameNames = Array.from(new Set(m.legs.map((l) => l.game).filter((g): g is string => Boolean(g))));
+              const slipTitle =
+                distinctGameCount > 1 && distinctGameNames.length > 0
+                  ? `${distinctGameNames.slice(0, 2).join(' · ')}${distinctGameNames.length > 2 ? ` +${distinctGameNames.length - 2}` : ''}`
+                  : distinctGameNames[0] || gameName;
+              const slipStart =
+                m.legs
+                  .map((l) => l.start)
+                  .filter((s): s is string => Boolean(s))
+                  .sort()[0] || gameStart;
               const actVal = parseFloat(actualOdds[i] || '');
               const effectiveOdds = actVal > 0 ? actVal : m.total;
               const impliedPct = effectiveOdds > 1 ? Math.round((100 / effectiveOdds)) : 0;
@@ -215,6 +262,7 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                       {m.manual ? 'Your multi' : multis.length > 1 ? `Multi ${i + 1}` : 'Slip'}
                     </span>
                     <span className="text-xs text-slate-500 dark:text-slate-400">
+                      {distinctGameCount > 1 ? `${distinctGameCount} games · ` : ''}
                       {m.legs.length} legs ·{' '}
                       <strong
                         className={
@@ -234,22 +282,53 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                     {m.legs.map((c, li) => {
                       const legHist = winProb.perLeg[li];
                       return (
-                        <div key={`${c.pid}-${c.stat}-${li}`} className="flex items-center justify-between gap-2 py-2.5">
+                        <div key={`${c.eid || ''}-${c.pid}-${c.stat}-${li}`} className="flex items-center justify-between gap-2 py-2.5">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
                             <div className="min-w-0">
-                              <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
-                                {c.name}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                                  {c.name}
+                                </span>
+                                {distinctGameCount > 1 && c.game && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                    {c.game}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                                {c.stat} {c.sel}+ · ${c.odds.toFixed(2)}
+                                {c.stat} {c.sel}+ · {c.odds > 0 ? `$${c.odds.toFixed(2)}` : 'no odds'}
                                 {legHist && legHist.total > 0 ? ` · ${legHist.hits}/${legHist.total} (${legHist.pct}%)` : ''}
                               </div>
                             </div>
                           </div>
-                          <span className="text-xs font-semibold font-mono-num text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg shrink-0">
-                            {marginOf(c).toFixed(2)}x
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {m.manual && onUpdateManualLegOdds && (
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step="0.01"
+                                placeholder="Odds"
+                                value={c.odds || ''}
+                                onChange={(e) => onUpdateManualLegOdds(li, parseFloat(e.target.value) || 0)}
+                                aria-label={`${c.name} ${c.stat} odds`}
+                                className="w-16 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2 text-xs font-semibold font-mono-num text-right text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
+                              />
+                            )}
+                            <span className="text-xs font-semibold font-mono-num text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg">
+                              {marginOf(c).toFixed(2)}x
+                            </span>
+                            {m.manual && onRemoveManualLeg && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveManualLeg(li)}
+                                aria-label={`Remove ${c.name}`}
+                                className="p-1 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -388,8 +467,8 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                       onClick={() =>
                         onShareSlip(
                           slipFromMulti(m, {
-                            gameName,
-                            gameStart,
+                            gameName: slipTitle,
+                            gameStart: slipStart,
                             stake: parseFloat(stakes[i] || '0') || 0,
                             actualOdds: parseFloat(actualOdds[i] || '') || m.total,
                             confidenceTier: cf.tier,

@@ -29,6 +29,7 @@ interface BetCardProps {
   bet: SavedBet;
   index: number;
   lv?: BoxScoreResult;
+  liveBoxes: Record<string, BoxScoreResult>;
   photosOn: boolean;
   isDark: boolean;
   prefersReduced: boolean;
@@ -39,20 +40,24 @@ interface BetCardProps {
   onShareBet: (slip: ShareableSlip) => void;
 }
 
-const getBetTag = (bet: SavedBet, lv?: BoxScoreResult) => {
+const getBetTag = (bet: SavedBet, lv: BoxScoreResult | undefined, liveBoxes: Record<string, BoxScoreResult>) => {
   if (bet.status === 'void') return 'VOID (REFUND)';
+  const boxForLeg = (l: SavedLeg) => (l.eid && liveBoxes[l.eid]) || lv;
+  const anyLiveIn = bet.legs.some((l) => boxForLeg(l)?.state === 'in');
+
   const liveLegs = bet.legs.filter((l) => {
     if (l.res === 'void') return false;
-    const a = lv?.m[l.pid];
-    if (a?.dnp) return false;
+    const legLv = boxForLeg(l);
+    const a = legLv?.m[l.pid];
+    if (a?.dnp && legLv && legLv.state !== 'pre') return false;
     return true;
   });
   const voidCount = bet.legs.length - liveLegs.length;
 
-  if (bet.status === 'pending' && lv && lv.state === 'in') {
+  if (bet.status === 'pending' && anyLiveIn) {
     if (!liveLegs.length) return 'ALL VOID';
     const hit = liveLegs.filter((l) => {
-      const a = lv.m[l.pid];
+      const a = boxForLeg(l)?.m[l.pid];
       return a && !a.dnp && a[l.stat] >= l.line;
     }).length;
     if (hit === liveLegs.length) {
@@ -70,6 +75,7 @@ const BetCard: React.FC<BetCardProps> = ({
   bet,
   index,
   lv,
+  liveBoxes,
   photosOn,
   isDark,
   prefersReduced,
@@ -94,18 +100,29 @@ const BetCard: React.FC<BetCardProps> = ({
   const liveLegs = useMemo(() => bet.legs.filter((l) => l.res !== 'void'), [bet.legs]);
   const hasVoidLegs = liveLegs.length < bet.legs.length;
   const voidCount = bet.legs.length - liveLegs.length;
+  const distinctLegGames = useMemo(
+    () => new Set(bet.legs.map((l) => l.game).filter((g): g is string => Boolean(g))).size,
+    [bet.legs]
+  );
+  const isCrossGame = distinctLegGames > 1;
 
-  const tag = getBetTag(bet, lv);
-  const gameSubtitle =
-    lv && lv.state === 'in'
+  const tag = getBetTag(bet, lv, liveBoxes);
+  const legBoxes = bet.legs.map((l) => (l.eid && liveBoxes[l.eid]) || lv).filter((b): b is BoxScoreResult => Boolean(b));
+  const liveBoxesIn = legBoxes.filter((b) => b.state === 'in');
+  const gameSubtitle = isCrossGame
+    ? liveBoxesIn.length > 0
+      ? `🔴 ${liveBoxesIn.length} game${liveBoxesIn.length > 1 ? 's' : ''} live · ${fmtAuDateTime(bet.start)}`
+      : `${distinctLegGames} games · ${fmtAuDateTime(bet.start)}`
+    : lv && lv.state === 'in'
       ? `🔴 ${lv.detail} · ${lv.score}`
       : lv && lv.state === 'post' && bet.status === 'pending'
         ? `Final · ${lv.score}`
         : fmtAuDateTime(bet.start);
 
   const renderLeg = (l: SavedLeg, idx: number) => {
-    const a = lv?.m[l.pid];
-    const isDnp = Boolean(a?.dnp && lv && lv.state !== 'pre');
+    const legLv = (l.eid && liveBoxes[l.eid]) || lv;
+    const a = legLv?.m[l.pid];
+    const isDnp = Boolean(a?.dnp && legLv && legLv.state !== 'pre');
     const isVoid = l.res === 'void' || isDnp;
     let ic = '⏳';
     let tx = '';
@@ -120,7 +137,7 @@ const BetCard: React.FC<BetCardProps> = ({
     } else if (isVoid) {
       ic = '⚪';
       tx = ' · Scratched / Out (Void)';
-    } else if (a && !a.dnp && lv && lv.state !== 'pre') {
+    } else if (a && !a.dnp && legLv && legLv.state !== 'pre') {
       const cur = a[l.stat];
       if (cur >= l.line) {
         ic = '🟢';
@@ -132,7 +149,7 @@ const BetCard: React.FC<BetCardProps> = ({
     }
 
     return (
-      <div key={`${l.pid}-${l.stat}-${idx}`} className="mt-2.5">
+      <div key={`${l.eid || ''}-${l.pid}-${l.stat}-${idx}`} className="mt-2.5">
         <div className="flex items-center justify-between gap-2">
           <div
             className={`flex items-center gap-2 text-sm flex-wrap transition-colors duration-200 ${
@@ -148,6 +165,11 @@ const BetCard: React.FC<BetCardProps> = ({
             <span className={isVoid ? 'line-through text-slate-500 dark:text-slate-400' : 'font-medium'}>
               {l.name} {l.stat} {l.line}+
             </span>
+            {isCrossGame && l.game && (
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                {l.game}
+              </span>
+            )}
             <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
               ${(+l.odds).toFixed(2)}
               {tx}
@@ -325,7 +347,7 @@ const BetCard: React.FC<BetCardProps> = ({
           Pending
         </button>
         <button
-          onClick={() => onShareBet(slipFromSavedBet(bet, lv))}
+          onClick={() => onShareBet(slipFromSavedBet(bet, lv, liveBoxes))}
           className="min-h-[36px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 transition-transform active:scale-95"
         >
           <Share2 className="w-3.5 h-3.5 text-[#ff5a1f]" />
@@ -407,6 +429,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
           (l) =>
             l.name.toLowerCase().includes(q) ||
             l.stat.toLowerCase().includes(q) ||
+            (l.game || '').toLowerCase().includes(q) ||
             `${l.stat} ${l.line}+`.toLowerCase().includes(q)
         );
         if (!gameMatch && !legMatch) return false;
@@ -610,6 +633,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
                 bet={x}
                 index={index}
                 lv={x.eid ? liveBoxes[x.eid] : undefined}
+                liveBoxes={liveBoxes}
                 photosOn={photosOn}
                 isDark={isDark}
                 prefersReduced={prefersReduced}

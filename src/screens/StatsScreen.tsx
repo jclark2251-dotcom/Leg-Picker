@@ -1,17 +1,19 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { SavedBet, SavedLeg } from '../types';
 import {
   computeInsights,
-  getBalancePoints,
+  getBankrollTimeline,
   getRunStats,
   getSettledSorted,
   plOf,
 } from '../lib/analytics';
+import { addDays, auDay } from '../lib/dates';
 import { getStartingBankroll } from '../lib/storage';
-import { BalanceChart } from '../components/BalanceChart';
+import { BankrollChart } from '../components/BankrollChart';
 
 interface StatsScreenProps {
   bets: SavedBet[];
+  isDark?: boolean;
 }
 
 interface AggStat {
@@ -37,12 +39,32 @@ function groupBy(arr: SavedLeg[], keyFn: (l: SavedLeg) => string, labelFn: (l: S
   return Object.values(m).map((v) => ({ l: labelFn(v[0]), a: aggregate(v) }));
 }
 
-export const StatsScreen: React.FC<StatsScreenProps> = ({ bets }) => {
+export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
+  const [range, setRange] = useState<'all' | '30d' | '7d'>('all');
   const settledBets = useMemo(() => getSettledSorted(bets), [bets]);
-  const balancePts = useMemo(() => getBalancePoints(bets), [bets]);
+  const timeline = useMemo(() => getBankrollTimeline(bets), [bets]);
   const runStats = useMemo(() => getRunStats(settledBets), [settledBets]);
   const insights = useMemo(() => computeInsights(bets), [bets]);
   const bank = getStartingBankroll();
+  const resolvedDark =
+    isDark ?? (typeof document !== 'undefined' && document.documentElement.classList.contains('dark'));
+
+  const { chartData, chartBaseline } = useMemo(() => {
+    if (range === 'all' || timeline.length < 2) {
+      return { chartData: timeline, chartBaseline: bank };
+    }
+    const cutoff = addDays(auDay(new Date()), range === '7d' ? -6 : -29);
+    const firstMatchIdx = timeline.findIndex((p, i) => i > 0 && p.day >= cutoff);
+    if (firstMatchIdx === -1) {
+      return { chartData: [], chartBaseline: timeline[timeline.length - 1]?.v ?? bank };
+    }
+    const anchor = timeline[firstMatchIdx - 1] || timeline[0];
+    const sliced = [
+      { ...anchor, idx: 0, label: 'Start', status: 'start' as const },
+      ...timeline.slice(firstMatchIdx).map((p, i) => ({ ...p, idx: i + 1 })),
+    ];
+    return { chartData: sliced, chartBaseline: anchor.v };
+  }, [bank, range, timeline]);
 
   const legs = useMemo(() => {
     const arr: SavedLeg[] = [];
@@ -113,24 +135,79 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets }) => {
     </div>
   );
 
+  const latestVal = timeline[timeline.length - 1]?.v ?? bank;
+  const periodEndVal = chartData.length ? chartData[chartData.length - 1].v : latestVal;
+  const periodNet = periodEndVal - chartBaseline;
+  const periodGrowthPct =
+    chartBaseline > 0 ? (periodNet / chartBaseline) * 100 : null;
+
   const balanceCard = (
     <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
-      <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-        Balance over time
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          Bankroll growth over time
+        </div>
+        {settledBets.length >= 1 && (
+          <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-lg p-0.5 gap-0.5 border border-slate-200 dark:border-slate-800">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: '30d', label: '30d' },
+                { id: '7d', label: '7d' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setRange(opt.id)}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                  range === opt.id
+                    ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-      {settledBets.length < 2 ? (
+      {settledBets.length < 1 ? (
         <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
-          The chart appears after your second settled bet.
+          The chart appears after your first settled bet.
         </div>
       ) : (
-        <div className="mt-2">
-          <div className="flex items-baseline justify-between mb-2">
-            <span className="text-2xl font-extrabold font-mono-num text-slate-900 dark:text-white">
-              {fmtMoney(balancePts[balancePts.length - 1].v)}
+        <div className="mt-2.5">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap mb-3">
+            <div className="flex items-baseline gap-2.5 flex-wrap">
+              <span className="text-2xl font-extrabold font-mono-num text-slate-900 dark:text-white">
+                {fmtMoney(latestVal)}
+              </span>
+              <span
+                className={`text-xs font-bold font-mono-num px-2 py-0.5 rounded-md ${
+                  periodNet >= 0
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {periodNet >= 0 ? '+' : ''}
+                {fmtMoney(periodNet)}
+                {periodGrowthPct != null
+                  ? ` (${periodGrowthPct >= 0 ? '+' : ''}${periodGrowthPct.toFixed(1)}%)`
+                  : ''}
+              </span>
+            </div>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {bank ? `from ${fmtMoney(chartBaseline)}` : 'profit / loss'}
             </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{bank ? 'balance' : 'profit / loss'}</span>
           </div>
-          <BalanceChart pts={balancePts} w={340} h={150} />
+          {chartData.length >= 2 ? (
+            <BankrollChart data={chartData} baseline={chartBaseline} isDark={resolvedDark} />
+          ) : (
+            <div className="h-[180px] flex items-center justify-center rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs text-slate-500 dark:text-slate-400">
+              No settled bets in this timeframe.
+            </div>
+          )}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
             <div>
               <div className="text-xs text-slate-500 dark:text-slate-400">Best run</div>

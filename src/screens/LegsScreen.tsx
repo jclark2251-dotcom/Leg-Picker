@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Flame, Loader2, RefreshCw } from 'lucide-react';
+import { ChevronRight, Flame, Loader2, Plus, RefreshCw, X } from 'lucide-react';
 import {
   Bookmaker,
   CandidateLeg,
@@ -20,7 +20,9 @@ import { TeamLogo } from '../components/TeamLogo';
 import { PlayerPhoto } from '../components/PlayerPhoto';
 
 interface LegsScreenProps {
+  curGameId: string;
   cands: CandidateLeg[];
+  pickedLegs: CandidateLeg[];
   stat: StatKey;
   hotOnly: boolean;
   hotN: number;
@@ -43,6 +45,9 @@ interface LegsScreenProps {
   onSelectLine: (candIndex: number, line: number) => void;
   onUpdateOdds: (candIndex: number, odds: number) => void;
   onTogglePick: (candIndex: number) => void;
+  onRemovePickedLeg: (leg: CandidateLeg) => void;
+  onClearPickedLegs: () => void;
+  onSwitchGame: () => void;
   onSelectBookmaker: (idx: number) => void;
   onGetOdds: () => void;
   onRecheckInjuries: () => void;
@@ -51,7 +56,9 @@ interface LegsScreenProps {
 }
 
 export const LegsScreen: React.FC<LegsScreenProps> = ({
+  curGameId,
   cands,
+  pickedLegs,
   stat,
   hotOnly,
   hotN,
@@ -74,6 +81,9 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
   onSelectLine,
   onUpdateOdds,
   onTogglePick,
+  onRemovePickedLeg,
+  onClearPickedLegs,
+  onSwitchGame,
   onSelectBookmaker,
   onGetOdds,
   onRecheckInjuries,
@@ -237,6 +247,71 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
         </details>
       )}
 
+      {/* Cross-Game Picked Legs Basket */}
+      {pickedLegs.length > 0 && (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border-2 border-[#ff5a1f]/40 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-[#ff5a1f]">
+                Your custom multi ({pickedLegs.length} {pickedLegs.length === 1 ? 'leg' : 'legs'})
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {new Set(pickedLegs.map((p) => p.eid || curGameId)).size > 1
+                  ? `${new Set(pickedLegs.map((p) => p.eid || curGameId)).size} games combined`
+                  : 'Switch games to add legs from other matchups'}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onSwitchGame}
+                className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-semibold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1 hover:border-[#ff5a1f]"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#ff5a1f]" />
+                <span>Add from another game</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClearPickedLegs}
+                className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {pickedLegs.map((p) => (
+              <div
+                key={`${p.eid || ''}-${p.pid}-${p.stat}`}
+                className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-700 text-xs"
+              >
+                <span className="font-semibold text-slate-900 dark:text-white">{p.name}</span>
+                <span className="font-mono-num text-slate-600 dark:text-slate-300">
+                  {p.stat} {p.sel}+
+                </span>
+                {p.game && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                    {p.game}
+                  </span>
+                )}
+                <span className="font-mono-num font-bold text-[#ff5a1f]">
+                  {p.odds > 0 ? `$${p.odds.toFixed(2)}` : 'no odds'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRemovePickedLeg(p)}
+                  aria-label={`Remove ${p.name} ${p.stat}`}
+                  className="p-0.5 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Stat Tabs + Hot Filter */}
       <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
         {STAT_KEYS.map((s) => {
@@ -326,6 +401,9 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {visibleList.map(({ c, idx }) => {
             const isPriced = c.odds >= 1.2;
+            const isPicked = pickedLegs.some(
+              (p) => p.pid === c.pid && p.stat === c.stat && (p.eid || '') === (c.eid || curGameId)
+            );
             const streak = streakOf(c);
             const isRuledOut = /out/i.test(c.inj || '');
             const defR = oppDefRatio(c, teams, ctx);
@@ -339,7 +417,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
 
             return (
               <div
-                key={`${c.pid}-${c.stat}`}
+                key={`${c.eid || curGameId}-${c.pid}-${c.stat}`}
                 className={`rounded-2xl bg-white dark:bg-[#141922] p-3.5 transition-all ${
                   isPriced
                     ? 'border-2 border-emerald-500 shadow-[0_0_0_4px_rgba(14,159,110,0.12)]'
@@ -359,12 +437,12 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
                     <button
                       onClick={() => onTogglePick(idx)}
                       className={`min-h-[34px] px-3 rounded-full text-xs font-semibold border transition-colors ${
-                        c.pick
+                        isPicked
                           ? 'bg-[#ff5a1f] border-[#ff5a1f] text-white'
                           : 'bg-[#f4f5f8] dark:bg-[#0b0e14] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
                       }`}
                     >
-                      {c.pick ? '✓ Added' : '+ Add'}
+                      {isPicked ? '✓ Added' : '+ Add'}
                     </button>
                   </div>
                 </div>

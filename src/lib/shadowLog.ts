@@ -1,4 +1,4 @@
-import { BoxScoreResult, ShadowLegLog } from '../types';
+import { BoxScoreResult, ShadowLegLog, StatKey } from '../types';
 
 export function getAllShadowLogs(): ShadowLegLog[] {
   try {
@@ -21,11 +21,30 @@ export function recordShadowLogs(newLogs: ShadowLegLog[]): void {
   const map = new Map<string, ShadowLegLog>();
   existing.forEach((l) => map.set(l.id, l));
   newLogs.forEach((l) => {
-    if (!map.has(l.id)) {
+    const prev = map.get(l.id);
+    if (!prev) {
       map.set(l.id, l);
+    } else if (l.odds > 0 && !(prev.odds > 0)) {
+      map.set(l.id, { ...prev, odds: l.odds });
     }
   });
   saveShadowLogs(Array.from(map.values()));
+}
+
+export function updateShadowLogOdds(eid: string, pid: string, stat: StatKey, line: number, odds: number): void {
+  if (!eid || !(odds > 0)) return;
+  const id = `${eid}|${pid}|${stat}|${line}`;
+  const logs = getAllShadowLogs();
+  let changed = false;
+  logs.forEach((l) => {
+    if (l.id === id && l.odds !== odds) {
+      l.odds = odds;
+      changed = true;
+    }
+  });
+  if (changed) {
+    saveShadowLogs(logs);
+  }
 }
 
 export function settleShadowLogs(eid: string, bx: BoxScoreResult): void {
