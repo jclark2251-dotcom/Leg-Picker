@@ -19,7 +19,7 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null;
     }
 
     function isOwner(userId) {
@@ -186,8 +186,7 @@ service cloud.firestore {
           && isValidId(betId)
           && isValidUserBet(incoming())
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && incoming().updatedAt == request.time;
         allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(betId)
