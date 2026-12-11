@@ -94,6 +94,7 @@ import {
 } from './lib/firebase';
 import {
   checkPlatformBiometricAvailable,
+  clearLastAccount,
   disableBiometric,
   enrollBiometric,
   getBiometricLabel,
@@ -249,12 +250,17 @@ export default function App() {
           setAppLocked(true);
         }
       } else {
+        const last = getLastAccount();
+        if (last && !rememberMe) {
+          clearLastAccount();
+          setLastAccount(null);
+        }
         setBiometricConfig(null);
         setAppLocked(false);
       }
       setAuthReady(true);
     });
-  }, []);
+  }, [rememberMe]);
 
   useEffect(() => {
     const onVisLock = () => {
@@ -1653,7 +1659,6 @@ export default function App() {
             themeMode={themeMode}
             bankroll={bankrollState}
             stakePct={stakePctState}
-            sheetConnected={sheetConnected}
             onOpenAuth={() => setAuthOpen(true)}
             onToggleBiometric={handleToggleBiometric}
             onLockNow={handleLockNow}
@@ -1718,24 +1723,7 @@ export default function App() {
             }}
             onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
             onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
-            onOpenSheet={() => {
-              const cfg = getSheetConfig();
-              setModal({ type: 'sheet', url: cfg.u, token: cfg.t });
-            }}
-            onSyncNow={() => void syncNow(false)}
-            onSendDigest={async () => {
-              setSyncMsg('Building your digest. This can take about a minute.');
-              try {
-                await triggerMorningDigest();
-                setSyncMsg('Digest sent. Check your phone.');
-              } catch (e) {
-                setSyncMsg('');
-                showToast(`Digest failed: ${(e as Error).message}`);
-              }
-            }}
             onExportCsv={() => void handleExportCsv()}
-            onBackup={() => void handleBackup()}
-            onRestore={() => setModal({ type: 'restore' })}
           />
         )}
 

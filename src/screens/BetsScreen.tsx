@@ -309,7 +309,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
 
   const filteredBets = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return bets.filter((x) => {
+    const list = bets.filter((x) => {
       if (statusFilter !== 'all' && x.status !== statusFilter) return false;
 
       if (datePreset !== 'all') {
@@ -331,6 +331,20 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
       }
 
       return true;
+    });
+
+    return list.sort((a, b) => {
+      const aPending = a.status === 'pending';
+      const bPending = b.status === 'pending';
+      if (aPending && !bPending) return -1;
+      if (!aPending && bPending) return 1;
+
+      const aTime = a.start ? new Date(a.start).getTime() : a.id;
+      const bTime = b.start ? new Date(b.start).getTime() : b.id;
+      if (aPending && bPending) {
+        return aTime - bTime;
+      }
+      return bTime - aTime;
     });
   }, [bets, search, statusFilter, datePreset, customDate, todayAu, sevenDaysAgo]);
 

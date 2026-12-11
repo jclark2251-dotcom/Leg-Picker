@@ -20,7 +20,6 @@ interface SettingsScreenProps {
   themeMode: ThemeMode;
   bankroll: number;
   stakePct: number;
-  sheetConnected: boolean;
   onOpenAuth: () => void;
   onToggleBiometric: () => void;
   onLockNow: () => void;
@@ -36,12 +35,7 @@ interface SettingsScreenProps {
   onCycleTheme: () => void;
   onOpenBankroll: () => void;
   onOpenStakePct: () => void;
-  onOpenSheet: () => void;
-  onSyncNow: () => void;
-  onSendDigest: () => void;
   onExportCsv: () => void;
-  onBackup: () => void;
-  onRestore: () => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
@@ -60,7 +54,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   themeMode,
   bankroll,
   stakePct,
-  sheetConnected,
   onOpenAuth,
   onToggleBiometric,
   onLockNow,
@@ -76,12 +69,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onCycleTheme,
   onOpenBankroll,
   onOpenStakePct,
-  onOpenSheet,
-  onSyncNow,
-  onSendDigest,
   onExportCsv,
-  onBackup,
-  onRestore,
 }) => {
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -274,41 +262,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
       <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Sync across devices
+          Data Export
         </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          <button onClick={onOpenSheet} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Google Sheet</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400">
-              {sheetConnected ? 'Connected ✓' : 'Not connected'}
-            </span>
-          </button>
-          <button onClick={onSyncNow} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Sync now</span>
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
-          <button onClick={onSendDigest} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Send morning digest now</span>
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
-        </div>
-      </section>
-
-      <section>
-        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Your data
-        </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden">
           <button onClick={onExportCsv} className={rowBtn}>
             <span className="text-[15px] text-slate-900 dark:text-white">Export bets (CSV)</span>
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
-          <button onClick={onBackup} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Copy backup</span>
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
-          <button onClick={onRestore} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Restore from backup</span>
             <ChevronRight className="w-4 h-4 text-slate-400" />
           </button>
         </div>
