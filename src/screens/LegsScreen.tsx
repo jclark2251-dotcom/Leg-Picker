@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Flame, Loader2, RefreshCw } from 'lucide-react';
 import {
   Bookmaker,
@@ -84,12 +84,21 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
   const insights = useMemo(() => computeInsights(bets), [bets]);
   const lineRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
+  const [streakTab, setStreakTab] = useState<'streak7' | 'watch'>('streak7');
+
   const visibleList = useMemo(
     () =>
       cands
         .map((c, idx) => ({ c, idx }))
-        .filter(({ c }) => c.stat === stat && (!hotOnly || streakOf(c) >= hotN)),
-    [cands, stat, hotOnly, hotN]
+        .filter(({ c }) => {
+          if (c.stat !== stat) return false;
+          const sk = streakOf(c);
+          if (hotOnly && sk < hotN) return false;
+          if (streakTab === 'streak7' && sk < 7) return false;
+          if (streakTab === 'watch' && sk >= 7) return false;
+          return true;
+        }),
+    [cands, stat, hotOnly, hotN, streakTab]
   );
 
   useEffect(() => {
@@ -256,6 +265,29 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
         >
           <Flame className="w-3.5 h-3.5" />
           <span>{hotN}+</span>
+        </button>
+      </div>
+
+      <div className="flex bg-[#e5e7eb] dark:bg-slate-800 rounded-xl p-1 gap-1">
+        <button
+          onClick={() => setStreakTab('streak7')}
+          className={`flex-1 min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+            streakTab === 'streak7'
+              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          Streak 7+ ({cands.filter((c) => c.stat === stat && streakOf(c) >= 7).length})
+        </button>
+        <button
+          onClick={() => setStreakTab('watch')}
+          className={`flex-1 min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+            streakTab === 'watch'
+              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          Watch only (&lt; 7) ({cands.filter((c) => c.stat === stat && streakOf(c) < 7).length})
         </button>
       </div>
 

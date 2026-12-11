@@ -72,12 +72,23 @@ export function slipFromSavedBet(bet: SavedBet, lv?: BoxScoreResult): ShareableS
   const subtitle = [dateLabel, `${bet.legs.length} legs`].filter(Boolean).join(' · ');
 
   let statusLabel = bet.status.toUpperCase();
-  if (bet.status === 'pending' && lv && lv.state === 'in') {
-    const hit = bet.legs.filter((l) => {
+  if (bet.status === 'void') {
+    statusLabel = 'VOID (REFUND)';
+  } else if (bet.status === 'pending' && lv && lv.state === 'in') {
+    const liveLegs = bet.legs.filter((l) => l.res !== 'void');
+    const voidCount = bet.legs.length - liveLegs.length;
+    const hit = liveLegs.filter((l) => {
       const a = lv.m[l.pid];
       return a && !a.dnp && a[l.stat] >= l.line;
     }).length;
-    statusLabel = hit === bet.legs.length ? 'ALL HIT' : `LIVE ${hit}/${bet.legs.length}`;
+    if (hit === liveLegs.length) {
+      statusLabel = voidCount ? `ALL HIT (${voidCount} VOID)` : 'ALL HIT';
+    } else {
+      statusLabel = voidCount ? `LIVE ${hit}/${liveLegs.length} (${voidCount} VOID)` : `LIVE ${hit}/${bet.legs.length}`;
+    }
+  } else if (bet.status === 'won') {
+    const voidCount = bet.legs.filter((l) => l.res === 'void').length;
+    if (voidCount) statusLabel = `WON (${voidCount} VOID)`;
   }
 
   return {
@@ -119,7 +130,7 @@ export function formatSlipText(slip: ShareableSlip): string {
     const prefix =
       l.res === true ? '✅' : l.res === false ? '❌' : l.res === 'void' ? '⚪' : '•';
     const oddsStr = l.odds > 0 ? ` ($${l.odds.toFixed(2)})` : '';
-    const actStr = l.act != null ? ` · got ${l.act}` : l.res === 'void' ? ' · DNP' : '';
+    const actStr = l.act != null ? ` · got ${l.act}` : l.res === 'void' ? ' · DNP (Void)' : '';
     lines.push(`${prefix} ${l.name} — ${l.stat} ${l.line}+${oddsStr}${actStr}`);
   });
 
@@ -132,6 +143,8 @@ export function formatSlipText(slip: ShareableSlip): string {
       lines.push(`Stake: $${slip.stake.toFixed(2)} → Won $${payout.toFixed(2)}`);
     } else if (slip.status === 'lost') {
       lines.push(`Stake: $${slip.stake.toFixed(2)} (Settled Lost)`);
+    } else if (slip.status === 'void') {
+      lines.push(`Stake: $${slip.stake.toFixed(2)} (Refunded · Void)`);
     } else {
       lines.push(`Stake: $${slip.stake.toFixed(2)} → Est. Return $${payout.toFixed(2)}`);
     }
@@ -272,7 +285,7 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
   const badgeX = contentRight - badgeW;
   const badgeY = cardY + 21;
   roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 8);
-  if (slip.status === 'won' || badgeText === 'ALL HIT') {
+  if (slip.status === 'won' || badgeText.startsWith('ALL HIT') || badgeText.startsWith('WON')) {
     ctx.fillStyle = palette.greenSoft;
     ctx.fill();
     ctx.fillStyle = palette.green;
@@ -280,6 +293,10 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
     ctx.fillStyle = palette.redSoft;
     ctx.fill();
     ctx.fillStyle = palette.red;
+  } else if (slip.status === 'void' || badgeText.startsWith('VOID')) {
+    ctx.fillStyle = palette.border;
+    ctx.fill();
+    ctx.fillStyle = palette.muted;
   } else {
     ctx.fillStyle = palette.accentSoft;
     ctx.fill();
@@ -424,12 +441,19 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
   ctx.fillText('COMBINED ODDS', contentLeft, footTop + 12);
 
   ctx.font = `800 36px ${mono}`;
-  ctx.fillStyle = slip.status === 'lost' ? palette.red : palette.green;
+  ctx.fillStyle = slip.status === 'lost' ? palette.red : slip.status === 'void' ? palette.muted : palette.green;
   ctx.fillText(`$${slip.combinedOdds.toFixed(2)}`, contentLeft, footTop + 48);
 
   if (slip.stake && slip.stake > 0) {
     const payout = slip.stake * slip.combinedOdds;
-    const returnLabel = slip.status === 'won' ? 'WON RETURN' : slip.status === 'lost' ? 'SETTLED' : 'EST. RETURN';
+    const returnLabel =
+      slip.status === 'won'
+        ? 'WON RETURN'
+        : slip.status === 'lost'
+          ? 'SETTLED'
+          : slip.status === 'void'
+            ? 'REFUNDED'
+            : 'EST. RETURN';
     ctx.textAlign = 'right';
     ctx.font = `600 12px ${sans}`;
     ctx.fillStyle = palette.muted;
@@ -438,7 +462,7 @@ export async function renderSlipCardPng(slip: ShareableSlip, dark = true): Promi
     ctx.font = `800 32px ${mono}`;
     ctx.fillStyle = slip.status === 'lost' ? palette.muted : palette.text;
     ctx.fillText(
-      slip.status === 'lost' ? '$0.00' : `$${payout.toFixed(2)}`,
+      slip.status === 'lost' ? '$0.00' : slip.status === 'void' ? `$${slip.stake.toFixed(2)}` : `$${payout.toFixed(2)}`,
       contentRight,
       footTop + 48
     );

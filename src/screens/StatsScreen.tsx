@@ -75,10 +75,11 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets }) => {
       .map(([name, fn]) => {
         const a = b.filter(fn);
         if (!a.length) return null;
+        const decided = a.filter((x) => x.status === 'won' || x.status === 'lost');
         const w = a.filter((x) => x.status === 'won').length;
-        const st = a.reduce((t, x) => t + x.stake, 0);
+        const st = decided.reduce((t, x) => t + x.stake, 0);
         const pl = a.reduce((t, x) => t + plOf(x), 0);
-        return { name, n: a.length, w, pct: Math.round((100 * w) / a.length), st, roi: st ? (pl / st) * 100 : 0 };
+        return { name, n: a.length, w, pct: decided.length ? Math.round((100 * w) / decided.length) : 0, st, roi: st ? (pl / st) * 100 : 0 };
       })
       .filter((v): v is NonNullable<typeof v> => Boolean(v));
   }, [settledBets]);

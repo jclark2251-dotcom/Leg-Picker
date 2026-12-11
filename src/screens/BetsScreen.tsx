@@ -8,7 +8,7 @@ import { ShareableSlip, slipFromSavedBet } from '../lib/shareSlip';
 import { MatchupLabel } from '../components/TeamLogo';
 import { PlayerPhoto } from '../components/PlayerPhoto';
 
-type StatusFilter = 'all' | 'pending' | 'won' | 'lost';
+type StatusFilter = 'all' | 'pending' | 'won' | 'lost' | 'void';
 type DatePreset = 'all' | 'today' | '7d' | 'custom';
 
 interface BetsScreenProps {
@@ -18,7 +18,8 @@ interface BetsScreenProps {
   photosOn: boolean;
   isDark: boolean;
   onSettle: () => void;
-  onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending') => void;
+  onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending' | 'void') => void;
+  onToggleLegVoid?: (betId: number, legPid: string) => void;
   onEditBet: (bet: SavedBet) => void;
   onDeleteBet: (bet: SavedBet) => void;
   onShareBet: (slip: ShareableSlip) => void;
@@ -31,19 +32,36 @@ interface BetCardProps {
   photosOn: boolean;
   isDark: boolean;
   prefersReduced: boolean;
-  onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending') => void;
+  onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending' | 'void') => void;
+  onToggleLegVoid?: (betId: number, legPid: string) => void;
   onEditBet: (bet: SavedBet) => void;
   onDeleteBet: (bet: SavedBet) => void;
   onShareBet: (slip: ShareableSlip) => void;
 }
 
 const getBetTag = (bet: SavedBet, lv?: BoxScoreResult) => {
+  if (bet.status === 'void') return 'VOID (REFUND)';
+  const liveLegs = bet.legs.filter((l) => {
+    if (l.res === 'void') return false;
+    const a = lv?.m[l.pid];
+    if (a?.dnp) return false;
+    return true;
+  });
+  const voidCount = bet.legs.length - liveLegs.length;
+
   if (bet.status === 'pending' && lv && lv.state === 'in') {
-    const hit = bet.legs.filter((l) => {
+    if (!liveLegs.length) return 'ALL VOID';
+    const hit = liveLegs.filter((l) => {
       const a = lv.m[l.pid];
       return a && !a.dnp && a[l.stat] >= l.line;
     }).length;
-    return hit === bet.legs.length ? 'ALL HIT' : `LIVE ${hit}/${bet.legs.length}`;
+    if (hit === liveLegs.length) {
+      return voidCount ? `ALL HIT (${voidCount} VOID)` : 'ALL HIT';
+    }
+    return voidCount ? `LIVE ${hit}/${liveLegs.length} (${voidCount} VOID)` : `LIVE ${hit}/${bet.legs.length}`;
+  }
+  if (bet.status === 'won') {
+    return voidCount ? `WON (${voidCount} VOID)` : 'WON';
   }
   return bet.status.toUpperCase();
 };
@@ -56,6 +74,7 @@ const BetCard: React.FC<BetCardProps> = ({
   isDark,
   prefersReduced,
   onMarkStatus,
+  onToggleLegVoid,
   onEditBet,
   onDeleteBet,
   onShareBet,
@@ -72,6 +91,10 @@ const BetCard: React.FC<BetCardProps> = ({
     }
   }, [bet.status, prefersReduced]);
 
+  const liveLegs = useMemo(() => bet.legs.filter((l) => l.res !== 'void'), [bet.legs]);
+  const hasVoidLegs = liveLegs.length < bet.legs.length;
+  const voidCount = bet.legs.length - liveLegs.length;
+
   const tag = getBetTag(bet, lv);
   const gameSubtitle =
     lv && lv.state === 'in'
@@ -82,6 +105,8 @@ const BetCard: React.FC<BetCardProps> = ({
 
   const renderLeg = (l: SavedLeg, idx: number) => {
     const a = lv?.m[l.pid];
+    const isDnp = Boolean(a?.dnp && lv && lv.state !== 'pre');
+    const isVoid = l.res === 'void' || isDnp;
     let ic = '⏳';
     let tx = '';
     let pctBar: number | null = null;
@@ -92,9 +117,9 @@ const BetCard: React.FC<BetCardProps> = ({
     } else if (l.res === false) {
       ic = '❌';
       tx = l.act != null ? ` · got ${l.act}` : '';
-    } else if (l.res === 'void') {
+    } else if (isVoid) {
       ic = '⚪';
-      tx = ' · did not play';
+      tx = ' · Scratched / Out (Void)';
     } else if (a && !a.dnp && lv && lv.state !== 'pre') {
       const cur = a[l.stat];
       if (cur >= l.line) {
@@ -108,22 +133,42 @@ const BetCard: React.FC<BetCardProps> = ({
 
     return (
       <div key={`${l.pid}-${l.stat}-${idx}`} className="mt-2.5">
-        <div
-          className={`flex items-center gap-2 text-sm flex-wrap transition-colors duration-200 ${
-            l.res === false ? 'text-rose-600 dark:text-rose-400 font-medium' : 'text-slate-900 dark:text-slate-100'
-          }`}
-        >
-          <span>{ic}</span>
-          <PlayerPhoto pid={l.pid} name={l.name} size={22} enabled={photosOn} />
-          <span className="font-medium">
-            {l.name} {l.stat} {l.line}+
-          </span>
-          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-            ${(+l.odds).toFixed(2)}
-            {tx}
-          </span>
+        <div className="flex items-center justify-between gap-2">
+          <div
+            className={`flex items-center gap-2 text-sm flex-wrap transition-colors duration-200 ${
+              l.res === false
+                ? 'text-rose-600 dark:text-rose-400 font-medium'
+                : isVoid
+                  ? 'text-slate-500 dark:text-slate-400'
+                  : 'text-slate-900 dark:text-slate-100'
+            }`}
+          >
+            <span>{ic}</span>
+            <PlayerPhoto pid={l.pid} name={l.name} size={22} enabled={photosOn} />
+            <span className={isVoid ? 'line-through text-slate-500 dark:text-slate-400' : 'font-medium'}>
+              {l.name} {l.stat} {l.line}+
+            </span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+              ${(+l.odds).toFixed(2)}
+              {tx}
+            </span>
+          </div>
+          {onToggleLegVoid && (
+            <button
+              type="button"
+              onClick={() => onToggleLegVoid(bet.id, l.pid)}
+              title={l.res === 'void' ? 'Restore leg to active' : 'Mark player as pulled out / DNP (Void)'}
+              className={`text-[11px] px-2 py-0.5 rounded-lg border font-semibold transition-colors shrink-0 ${
+                l.res === 'void'
+                  ? 'bg-slate-200 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  : 'bg-transparent border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {l.res === 'void' ? 'Unvoid' : 'Scratch / Out'}
+            </button>
+          )}
         </div>
-        {pctBar !== null && (
+        {pctBar !== null && !isVoid && (
           <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden mt-1.5">
             <div
               className="h-full bg-[#ff5a1f] rounded-full transition-all duration-500 ease-out"
@@ -140,14 +185,18 @@ const BetCard: React.FC<BetCardProps> = ({
       ? 'border-emerald-500/40 dark:border-emerald-500/35'
       : bet.status === 'lost'
         ? 'border-rose-500/40 dark:border-rose-500/35'
-        : 'border-slate-200 dark:border-slate-800';
+        : bet.status === 'void'
+          ? 'border-slate-300 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/20'
+          : 'border-slate-200 dark:border-slate-800';
 
   const pulseRingTone =
     bet.status === 'won'
       ? 'ring-emerald-500/35'
       : bet.status === 'lost'
         ? 'ring-rose-500/35'
-        : 'ring-[#ff5a1f]/35';
+        : bet.status === 'void'
+          ? 'ring-slate-400/35'
+          : 'ring-[#ff5a1f]/35';
 
   return (
     <motion.div
@@ -191,11 +240,13 @@ const BetCard: React.FC<BetCardProps> = ({
             exit={prefersReduced ? { opacity: 0 } : { opacity: 0, scale: 0.86, y: 2 }}
             transition={{ duration: prefersReduced ? 0.01 : 0.16, ease: [0.22, 1, 0.36, 1] }}
             className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md whitespace-nowrap transition-colors duration-200 ${
-              bet.status === 'won' || tag === 'ALL HIT'
+              bet.status === 'won' || tag.startsWith('ALL HIT')
                 ? 'bg-emerald-600 text-white'
                 : bet.status === 'lost'
                   ? 'bg-rose-600 text-white'
-                  : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
+                  : bet.status === 'void' || tag.startsWith('VOID')
+                    ? 'bg-slate-600 text-white dark:bg-slate-700'
+                    : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
             }`}
           >
             {tag}
@@ -207,8 +258,25 @@ const BetCard: React.FC<BetCardProps> = ({
 
       <div>{bet.legs.map((l, idx) => renderLeg(l, idx))}</div>
 
-      <div className="text-xs text-slate-500 dark:text-slate-400 mt-3 font-mono-num">
-        ${bet.stake.toFixed(2)} stake at ${(+bet.odds).toFixed(2)}
+      {hasVoidLegs && (
+        <div className="mt-3 rounded-xl bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 px-3 py-2 text-xs text-slate-700 dark:text-slate-300 flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 font-medium">
+            <span className="w-2 h-2 rounded-full bg-amber-500" />
+            <span>
+              {voidCount} player{voidCount > 1 ? 's' : ''} pulled out / void (Sportsbet rule)
+            </span>
+          </div>
+          <span className="font-bold font-mono-num text-slate-900 dark:text-white">
+            {liveLegs.length === 0 ? 'Full Refund (Not a loss)' : `Adjusted Odds: $${(+bet.odds).toFixed(2)}`}
+          </span>
+        </div>
+      )}
+
+      <div className="text-xs text-slate-500 dark:text-slate-400 mt-3 font-mono-num flex items-center justify-between">
+        <span>${bet.stake.toFixed(2)} stake at ${(+bet.odds).toFixed(2)}</span>
+        {bet.status === 'void' && (
+          <span className="text-slate-600 dark:text-slate-400 font-semibold">Stake refunded (Not a loss)</span>
+        )}
       </div>
 
       <div className="flex flex-wrap gap-1.5 mt-3">
@@ -233,6 +301,17 @@ const BetCard: React.FC<BetCardProps> = ({
           }`}
         >
           Lost
+        </button>
+        <button
+          onClick={() => onMarkStatus(bet.id, 'void')}
+          aria-pressed={bet.status === 'void'}
+          className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold transition-all active:scale-95 ${
+            bet.status === 'void'
+              ? 'border-slate-500/50 bg-slate-500/20 text-slate-900 dark:text-slate-100 font-bold'
+              : 'border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          Void
         </button>
         <button
           onClick={() => onMarkStatus(bet.id, 'pending')}
@@ -277,6 +356,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
   isDark,
   onSettle,
   onMarkStatus,
+  onToggleLegVoid,
   onEditBet,
   onDeleteBet,
   onShareBet,
@@ -287,15 +367,17 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
   const [datePreset, setDatePreset] = useState<DatePreset>('all');
   const [customDate, setCustomDate] = useState('');
 
-  const { won, lost, settledCount, staked, pl, roi, pend } = useMemo(() => {
+  const { won, lost, voidCount, settledCount, staked, pl, roi, pend } = useMemo(() => {
     const w = bets.filter((x) => x.status === 'won');
     const l = bets.filter((x) => x.status === 'lost');
+    const v = bets.filter((x) => x.status === 'void');
     const st = [...w, ...l];
     const stk = st.reduce((a, x) => a + x.stake, 0);
     const p = st.reduce((a, x) => a + plOf(x), 0);
     return {
       won: w.length,
       lost: l.length,
+      voidCount: v.length,
       settledCount: st.length,
       staked: stk,
       pl: p,
@@ -378,7 +460,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
         <div className="text-right">
           <div className="font-bold text-slate-900 dark:text-white font-mono-num">ROI {roi.toFixed(1)}%</div>
           <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {won} won · {lost} lost
+            {won} won · {lost} lost{voidCount ? ` · ${voidCount} void` : ''}
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {settledCount ? Math.round((100 * won) / settledCount) : 0}% strike · {pend} pending
@@ -428,6 +510,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
                   { id: 'pending', label: `Pending (${pend})` },
                   { id: 'won', label: `Won (${won})` },
                   { id: 'lost', label: `Lost (${lost})` },
+                  { id: 'void', label: `Void (${voidCount})` },
                 ] as const
               ).map(({ id, label }) => (
                 <button
@@ -531,6 +614,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
                 isDark={isDark}
                 prefersReduced={prefersReduced}
                 onMarkStatus={onMarkStatus}
+                onToggleLegVoid={onToggleLegVoid}
                 onEditBet={onEditBet}
                 onDeleteBet={onDeleteBet}
                 onShareBet={onShareBet}

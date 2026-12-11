@@ -101,15 +101,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     }
   }, [isMonday, ws, bets, onMondayReviewReady]);
 
-  const { won, lost, settled, staked, pl, roi, pend } = useMemo(() => {
+  const { won, lost, voided, settled, staked, pl, roi, pend } = useMemo(() => {
     const w = bets.filter((x) => x.status === 'won');
     const l = bets.filter((x) => x.status === 'lost');
+    const v = bets.filter((x) => x.status === 'void');
     const st = [...w, ...l];
     const stk = st.reduce((a, x) => a + x.stake, 0);
     const p = st.reduce((a, x) => a + plOf(x), 0);
     return {
       won: w.length,
       lost: l.length,
+      voided: v.length,
       settled: st.length,
       staked: stk,
       pl: p,
@@ -126,6 +128,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     () => getWeekData(wkSel === 1 ? addDays(ws, -7) : ws, bets),
     [wkSel, ws, bets]
   );
+  const wkLost = useMemo(() => weekSummary.st.filter((x) => x.status === 'lost').length, [weekSummary.st]);
+  const wkVoid = useMemo(() => weekSummary.st.filter((x) => x.status === 'void').length, [weekSummary.st]);
 
   const hotRows = useMemo(() => {
     if (!hotData) return [];
@@ -250,7 +254,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 ROI {roi.toFixed(1)}%
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {won} won · {lost} lost
+                {won} won · {lost} lost{voided ? ` · ${voided} void` : ''}
               </div>
               <button
                 onClick={onGoToBets}
@@ -302,7 +306,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 ? 'Hide'
                 : `${wkSel ? 'Last week' : 'This week'} · ${
                     weekSummary.bets.length
-                      ? `${fmtMoney(weekSummary.pl)} · ${weekSummary.won} won, ${weekSummary.st.length - weekSummary.won} lost`
+                      ? `${fmtMoney(weekSummary.pl)} · ${weekSummary.won} won, ${wkLost} lost${wkVoid ? `, ${wkVoid} void` : ''}`
                       : 'No bets'
                   }`}
               <ChevronRight
@@ -358,7 +362,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         ROI {(weekSummary.staked ? (weekSummary.pl / weekSummary.staked) * 100 : 0).toFixed(1)}%
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400">
-                        {weekSummary.won} won · {weekSummary.st.length - weekSummary.won} lost
+                        {weekSummary.won} won · {wkLost} lost{wkVoid ? ` · ${wkVoid} void` : ''}
                         {weekSummary.pend ? ` · ${weekSummary.pend} pending` : ''}
                       </div>
                     </div>

@@ -48,8 +48,10 @@ import {
   computeInsights,
   confidenceOf,
   marginOf,
+  recalculateBetOdds,
   streakOf,
 } from './lib/analytics';
+import { recordShadowLogs, settleShadowLogs, downloadShadowLogCsv } from './lib/shadowLog';
 import {
   getAllBetsRaw,
   getHotScanData,
@@ -1151,18 +1153,50 @@ export default function App() {
           }
         });
         const liveLegs = x.legs.filter((l) => l.res !== 'void');
-        x.status = liveLegs.some((l) => l.res === false) ? 'lost' : !liveLegs.length ? 'void' : 'won';
+        const hasVoid = liveLegs.length < x.legs.length;
+        if (!liveLegs.length) {
+          x.status = 'void';
+          x.odds = 1.0;
+        } else if (liveLegs.some((l) => l.res === false)) {
+          x.status = 'lost';
+        } else {
+          x.status = 'won';
+          if (hasVoid) {
+            x.odds = recalculateBetOdds(x.legs, x.odds);
+          }
+        }
         x.upd = Date.now();
         changedBets.push(x);
-        if (x.status === 'won' || x.status === 'lost') {
+        if (x.status === 'won' || x.status === 'lost' || x.status === 'void') {
           const miss = x.legs
             .filter((l) => l.res === false)
             .map((l) => `${l.name} ${l.stat} ${l.line}+ (got ${l.act})`);
+          const voidedNames = x.legs
+            .filter((l) => l.res === 'void')
+            .map((l) => l.name);
+
+          let title = 'Bet won 💰';
+          let body = `${x.game}${miss.length ? `: ${miss.join(', ')}` : ': every leg hit'}`;
+          let kind: 'ok' | 'bad' = 'ok';
+
+          if (x.status === 'lost') {
+            title = 'Bet lost ❌';
+            kind = 'bad';
+          } else if (x.status === 'void') {
+            title = 'Bet voided (Refund) ⚪';
+            body = `${x.game}: ${voidedNames.join(', ')} did not play. Stake refunded.`;
+            kind = 'ok';
+          } else if (hasVoid) {
+            title = 'Bet won (Void adjusted) 💰';
+            body = `${x.game}: ${voidedNames.join(', ')} voided. Won at adjusted odds $${(+x.odds).toFixed(2)}.`;
+            kind = 'ok';
+          }
+
           triggerAlert(
             `${x.id}|final`,
-            x.status === 'won' ? 'Bet won 💰' : 'Bet lost ❌',
-            `${x.game}${miss.length ? `: ${miss.join(', ')}` : ': every leg hit'}`,
-            x.status === 'won' ? 'ok' : 'bad',
+            title,
+            body,
+            kind,
             showBanner
           );
         }
@@ -1183,10 +1217,10 @@ export default function App() {
     if (won || lost || voided)
       parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
     if (notFinal) parts.push(`${notFinal} bet${notFinal > 1 ? 's are' : ' is'} waiting for the game to finish.`);
-    if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won or Lost.`);
+    if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won, Lost, or Void.`);
     if (failed) parts.push(`${failed} could not be read from ESPN. See the debug log.`);
     if (updatedAll.some((x) => !x.del && x.legs.some((l) => l.res === 'void') && x.status === 'won')) {
-      parts.push('A bet with a void leg pays a different price, so tap Edit to set the real odds.');
+      parts.push('Multis with voided legs were automatically recalculated under Sportsbet rules.');
     }
     setSyncMsg(parts.join(' ') || 'Nothing changed.');
     void syncNow(true);
@@ -1273,19 +1307,61 @@ export default function App() {
     };
   }, [refreshLive]);
 
-  const updateBet = (id: number, fn: (bet: SavedBet) => void) => {
-    let changedBet: SavedBet | undefined;
-    const next = allBets.map((b) => {
-      if (b.id !== id) return b;
-      const copy = { ...b };
-      fn(copy);
-      copy.upd = Date.now();
-      changedBet = copy;
-      return copy;
-    });
-    persistBetsState(next, changedBet ? [changedBet] : undefined);
-    void syncNow(true);
-  };
+  const updateBet = useCallback(
+    (id: number, fn: (bet: SavedBet) => void) => {
+      let changedBet: SavedBet | undefined;
+      const next = allBets.map((b) => {
+        if (b.id !== id) return b;
+        const copy: SavedBet = { ...b, legs: b.legs.map((l) => ({ ...l })) };
+        fn(copy);
+        copy.upd = Date.now();
+        changedBet = copy;
+        return copy;
+      });
+      persistBetsState(next, changedBet ? [changedBet] : undefined);
+      void syncNow(true);
+    },
+    [allBets, persistBetsState, syncNow]
+  );
+
+  const handleToggleLegVoid = useCallback(
+    (betId: number, legPid: string) => {
+      updateBet(betId, (bet) => {
+        let found = false;
+        bet.legs.forEach((l) => {
+          if (l.pid === legPid) {
+            found = true;
+            if (l.res === 'void') {
+              l.res = null;
+              l.act = null;
+            } else {
+              l.res = 'void';
+              l.act = null;
+            }
+          }
+        });
+        if (!found) return;
+
+        const liveLegs = bet.legs.filter((l) => l.res !== 'void');
+        if (liveLegs.length === 0) {
+          bet.status = 'void';
+          bet.odds = 1.0;
+        } else {
+          bet.odds = recalculateBetOdds(bet.legs, bet.odds);
+          const anyLost = liveLegs.some((l) => l.res === false);
+          const allWon = liveLegs.length > 0 && liveLegs.every((l) => l.res === true);
+          if (anyLost) {
+            bet.status = 'lost';
+          } else if (allWon) {
+            bet.status = 'won';
+          } else {
+            bet.status = 'pending';
+          }
+        }
+      });
+    },
+    [updateBet]
+  );
 
   // Bottom bar helpers for Legs screen
   const pricedCount = useMemo(() => cands.filter((c) => c.odds >= 1.2).length, [cands]);
@@ -1629,7 +1705,16 @@ export default function App() {
             photosOn={photosOnState}
             isDark={isDark}
             onSettle={() => void handleSettle()}
-            onMarkStatus={(id, status) => updateBet(id, (x) => (x.status = status))}
+            onMarkStatus={(id, status) =>
+              updateBet(id, (x) => {
+                x.status = status;
+                if (status === 'void') {
+                  x.legs.forEach((l) => (l.res = 'void'));
+                  x.odds = 1.0;
+                }
+              })
+            }
+            onToggleLegVoid={handleToggleLegVoid}
             onEditBet={(bet) => setModal({ type: 'editBet', bet })}
             onDeleteBet={(bet) => setModal({ type: 'deleteBet', bet })}
             onShareBet={(slip) => setShareSlip(slip)}

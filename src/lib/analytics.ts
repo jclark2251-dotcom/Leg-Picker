@@ -30,6 +30,14 @@ export function streakOf(c: CandidateLeg): number {
 export const plOf = (x: SavedBet): number =>
   x.status === 'won' ? x.stake * (x.odds - 1) : x.status === 'lost' ? -x.stake : 0;
 
+export function recalculateBetOdds(legs: SavedLeg[], fallbackOdds: number): number {
+  const liveLegs = legs.filter((l) => l.res !== 'void');
+  if (!liveLegs.length) return 1.0;
+  if (liveLegs.length === legs.length) return fallbackOdds;
+  const activeProduct = liveLegs.reduce((acc, l) => acc * (Number(l.odds) > 1 ? Number(l.odds) : 1), 1);
+  return Math.max(1.01, parseFloat(activeProduct.toFixed(2)));
+}
+
 export function getMoneySummary(bets: SavedBet[]): { bal: number; risk: number } {
   let pl = 0;
   let risk = 0;
@@ -43,7 +51,7 @@ export function getMoneySummary(bets: SavedBet[]): { bal: number; risk: number }
 
 export function getSettledSorted(bets: SavedBet[]): SavedBet[] {
   return bets
-    .filter((x) => x.status === 'won' || x.status === 'lost')
+    .filter((x) => x.status === 'won' || x.status === 'lost' || x.status === 'void')
     .sort((a, b) => new Date(a.start || a.id).getTime() - new Date(b.start || b.id).getTime());
 }
 
@@ -84,12 +92,13 @@ export function getRunStats(settled: SavedBet[]): {
       l = 0;
       bw = Math.max(bw, w);
       if (!best || p > best.p) best = { p };
-    } else {
+    } else if (x.status === 'lost') {
       l++;
       w = 0;
       bl = Math.max(bl, l);
       if (!worst || p < worst.p) worst = { p };
     }
+    // Note: status === 'void' is a refund/push and does not increment loss streaks
   });
   return { bw, bl, dd, best, worst };
 }
@@ -358,8 +367,25 @@ export function buildAutoMultis(
 ): { multis: MultiSlip[]; skippedCount: number } {
   const learn = isLearnOn();
   const target = targetPrice(bets);
+  const todayStr = auDay(new Date());
+
+  const usedTodayPids = new Set<string>();
+  bets.forEach((x) => {
+    if (x.del || x.status === 'void') return;
+    const d = auDay(new Date(x.start || x.id));
+    if (d === todayStr) {
+      x.legs.forEach((l) => usedTodayPids.add(l.pid));
+    }
+  });
+
   let pool = cands
-    .filter((c) => c.odds >= 1.2 && !/out/i.test(c.inj || '') && !(learn && getCandidateFlags(c, ins).length))
+    .filter(
+      (c) =>
+        c.odds >= 1.2 &&
+        !usedTodayPids.has(c.pid) &&
+        !/out/i.test(c.inj || '') &&
+        !(learn && getCandidateFlags(c, ins).length)
+    )
     .sort(
       (a, b) =>
         Number(Boolean(a.small)) - Number(Boolean(b.small)) ||
@@ -368,11 +394,16 @@ export function buildAutoMultis(
         marginOf(b) - marginOf(a)
     );
 
+  const maxCount = Math.min(2, Math.max(1, desiredCount));
   const multis: MultiSlip[] = [];
-  while (multis.length < desiredCount) {
-    const m = makeSingleMulti(pool, false, target) || makeSingleMulti(pool, true, target);
+  const batchPids = new Set<string>(usedTodayPids);
+
+  while (multis.length < maxCount) {
+    const currentPool = pool.filter((c) => !batchPids.has(c.pid));
+    const m = makeSingleMulti(currentPool, false, target) || makeSingleMulti(currentPool, true, target);
     if (!m) break;
     multis.push(m);
+    m.legs.forEach((l) => batchPids.add(l.pid));
     pool = pool.filter((c) => !m.legs.includes(c));
   }
   const skippedCount = learn ? cands.filter((c) => c.odds >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
@@ -398,7 +429,7 @@ export function getWeekData(ws: string, allBets: SavedBet[]): WeekSummary {
     const d = betDay(x.start, x.id);
     return d >= ws && d <= we;
   });
-  const st = bets.filter((x) => x.status === 'won' || x.status === 'lost');
+  const st = bets.filter((x) => x.status === 'won' || x.status === 'lost' || x.status === 'void');
   const legs: SavedLeg[] = [];
   bets.forEach((x) =>
     x.legs.forEach((l) => {
@@ -427,7 +458,7 @@ export function getWeekData(ws: string, allBets: SavedBet[]): WeekSummary {
     bets,
     st,
     won: st.filter((x) => x.status === 'won').length,
-    staked: st.reduce((a, x) => a + x.stake, 0),
+    staked: st.filter((x) => x.status !== 'void').reduce((a, x) => a + x.stake, 0),
     pl: st.reduce((a, x) => a + plOf(x), 0),
     legs,
     gs,

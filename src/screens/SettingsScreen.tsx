@@ -36,6 +36,7 @@ interface SettingsScreenProps {
   onOpenBankroll: () => void;
   onOpenStakePct: () => void;
   onExportCsv: () => void;
+  onExportShadowLog: () => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
@@ -70,6 +71,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenBankroll,
   onOpenStakePct,
   onExportCsv,
+  onExportShadowLog,
 }) => {
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -264,9 +266,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
           Data Export
         </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
           <button onClick={onExportCsv} className={rowBtn}>
             <span className="text-[15px] text-slate-900 dark:text-white">Export bets (CSV)</span>
+            <ChevronRight className="w-4 h-4 text-slate-400" />
+          </button>
+          <button onClick={onExportShadowLog} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white">Export shadow leg log (CSV)</span>
             <ChevronRight className="w-4 h-4 text-slate-400" />
           </button>
         </div>

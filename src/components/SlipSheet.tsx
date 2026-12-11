@@ -82,21 +82,41 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   const underCount = cands.filter((c) => c.odds > 0 && c.odds < 1.2).length;
   const isManual = Boolean(multis[0]?.manual);
 
+  const [saveErrors, setSaveErrors] = useState<Record<number, string>>({});
+
   const handleSaveOne = (i: number) => {
     const m = multis[i];
     if (!m || savedIndexes[i]) return;
     const st = parseFloat(stakes[i] || '0') || 0;
-    const od = parseFloat(actualOdds[i] || '') || m.total;
+    const od = parseFloat(actualOdds[i] || '');
+    if (!od || od <= 1) {
+      setSaveErrors((p) => ({ ...p, [i]: 'Actual Sportsbet price is required to save.' }));
+      return;
+    }
+    setSaveErrors((p) => ({ ...p, [i]: '' }));
     setSavedIndexes((prev) => ({ ...prev, [i]: true }));
     onSaveBet(i, st, od);
   };
 
   const handleSaveAll = () => {
+    const errors: Record<number, string> = {};
+    multis.forEach((m, i) => {
+      if (savedIndexes[i]) return;
+      const od = parseFloat(actualOdds[i] || '');
+      if (!od || od <= 1) {
+        errors[i] = 'Actual Sportsbet price is required.';
+      }
+    });
+    if (Object.keys(errors).length) {
+      setSaveErrors(errors);
+      return;
+    }
+    setSaveErrors({});
     const entries = multis
       .map((m, i) => ({
         index: i,
         stake: parseFloat(stakes[i] || '0') || 0,
-        actualOdds: parseFloat(actualOdds[i] || '') || m.total,
+        actualOdds: parseFloat(actualOdds[i] || ''),
       }))
       .filter((e) => !savedIndexes[e.index]);
     if (entries.length) {
@@ -342,6 +362,12 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                       />
                     </div>
                     {diffPct && <div className="text-xs text-slate-500 dark:text-slate-400">{diffPct}</div>}
+                    {saveErrors[i] && <div className="text-xs font-semibold text-rose-600 dark:text-rose-400 mt-1">{saveErrors[i]}</div>}
+                    {actualOdds[i] && Math.abs(parseFloat(actualOdds[i]) - m.total) < 0.01 && (
+                      <div className="text-xs font-semibold text-amber-600 dark:text-amber-400 mt-1">
+                        Warning: odds match simple multiply. Please enter actual Sportsbet price.
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-4 flex items-center gap-2">

@@ -168,3 +168,31 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type NavTab = 'home' | 'picks' | 'bets' | 'stats' | 'set';
 export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface ShadowLegLog {
+  id: string;
+  pid: string;
+  name: string;
+  team: string;
+  stat: StatKey;
+  line: number;
+  odds: number;
+  streak: number;
+  last5: number[];
+  last10: number[];
+  withoutValues: number[];
+  avgMin5: number;
+  spread?: number | null;
+  b2b: boolean;
+  oppDef?: number | null;
+  outPlayers: string[];
+  hoursToTip: number;
+  avgDivLine: number;
+  game: string;
+  eid: string;
+  start: string;
+  res?: boolean | 'void' | null;
+  act?: number | null;
+  settled?: boolean;
+  createdAt: number;
+}
