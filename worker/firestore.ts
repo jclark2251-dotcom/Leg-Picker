@@ -1,14 +1,13 @@
-import { base64UrlDecode, base64UrlEncode } from './webpush';
+import firebaseAppletConfig from '../firebase-applet-config.json';
+import type { SavedLeg } from '../src/types';
+import { base64UrlDecode } from './webpush';
 import type { WorkerEnv } from './types';
 
-export const DEFAULT_FIREBASE_PROJECT_ID = 'yodeling-spark-p8kj5';
-export const DEFAULT_FIREBASE_DATABASE_ID = 'ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b';
-
-interface ServiceAccountJson {
-  client_email: string;
-  private_key: string;
-  project_id?: string;
-}
+export const DEFAULT_FIREBASE_PROJECT_ID =
+  firebaseAppletConfig.projectId || 'yodeling-spark-p8kj5';
+export const DEFAULT_FIREBASE_DATABASE_ID =
+  firebaseAppletConfig.firestoreDatabaseId || 'ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b';
+export const DEFAULT_FIREBASE_WEB_API_KEY = firebaseAppletConfig.apiKey || '';
 
 export interface FirestoreValue {
   nullValue?: null;
@@ -17,6 +16,7 @@ export interface FirestoreValue {
   doubleValue?: number;
   timestampValue?: string;
   stringValue?: string;
+  referenceValue?: string;
   arrayValue?: { values?: FirestoreValue[] };
   mapValue?: { fields?: Record<string, FirestoreValue> };
 }
@@ -29,6 +29,7 @@ export interface FirestoreDocument {
 }
 
 const TEXT_ENCODER = new TextEncoder();
+const VALID_DOC_ID_RE = /^[a-zA-Z0-9_\-]{1,128}$/;
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
@@ -36,88 +37,42 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-function pemToPkcs8Der(pem: string): ArrayBuffer {
-  const cleaned = pem
-    .replace(/\\n/g, '\n')
-    .replace(/-----BEGIN [^-]+-----/g, '')
-    .replace(/-----END [^-]+-----/g, '')
-    .replace(/\s+/g, '');
-  const bin = atob(cleaned);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
+export class FirebaseTokenExchangeError extends Error {
+  readonly code: string;
+  readonly permanentRevoked: boolean;
+
+  constructor(code: string, message: string, permanentRevoked: boolean) {
+    super(message);
+    this.name = 'FirebaseTokenExchangeError';
+    this.code = code;
+    this.permanentRevoked = permanentRevoked;
   }
-  return toArrayBuffer(bytes);
 }
 
-let cachedOAuthToken: { cacheKey: string; token: string; expiresAt: number } | null = null;
+export class FirestoreHttpError extends Error {
+  readonly status: number;
 
-function parseServiceAccount(rawJson: string): ServiceAccountJson {
-  const parsed = JSON.parse(rawJson) as Partial<ServiceAccountJson>;
-  if (!parsed.client_email || !parsed.private_key) {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain client_email and private_key');
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'FirestoreHttpError';
+    this.status = status;
   }
-  return parsed as ServiceAccountJson;
 }
 
-export async function getGoogleAccessToken(env: WorkerEnv): Promise<{ token: string; projectId: string }> {
-  const raw = env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (!raw) {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON secret is not configured');
-  }
-  const sa = parseServiceAccount(raw);
-  const projectId = env.FIREBASE_PROJECT_ID || sa.project_id || DEFAULT_FIREBASE_PROJECT_ID;
-  const cacheKey = `${projectId}:${sa.client_email}`;
+export function getExpectedFirebaseProjectId(env: WorkerEnv): string {
+  return (env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
+}
 
-  if (cachedOAuthToken && cachedOAuthToken.cacheKey === cacheKey && Date.now() < cachedOAuthToken.expiresAt - 60_000) {
-    return { token: cachedOAuthToken.token, projectId };
-  }
+export function getExpectedFirebaseDatabaseId(env: WorkerEnv): string {
+  return (env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+}
 
-  const now = Math.floor(Date.now() / 1000);
-  const header = base64UrlEncode(TEXT_ENCODER.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
-  const claimSet = base64UrlEncode(
-    TEXT_ENCODER.encode(
-      JSON.stringify({
-        iss: sa.client_email,
-        scope: 'https://www.googleapis.com/auth/datastore',
-        aud: 'https://oauth2.googleapis.com/token',
-        iat: now,
-        exp: now + 3600,
-      })
-    )
-  );
-  const unsigned = `${header}.${claimSet}`;
-  const signingKey = await crypto.subtle.importKey(
-    'pkcs8',
-    pemToPkcs8Der(sa.private_key),
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', signingKey, TEXT_ENCODER.encode(unsigned));
-  const assertion = `${unsigned}.${base64UrlEncode(sig)}`;
+export function getFirebaseWebApiKey(env: WorkerEnv): string {
+  return (env.FIREBASE_WEB_API_KEY || DEFAULT_FIREBASE_WEB_API_KEY).trim();
+}
 
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion,
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`OAuth token exchange failed (${res.status}): ${errText}`);
-  }
-
-  const data = (await res.json()) as { access_token: string; expires_in?: number };
-  cachedOAuthToken = {
-    cacheKey,
-    token: data.access_token,
-    expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-  };
-  return { token: data.access_token, projectId };
+function firestoreDocumentsBaseUrl(projectId: string, databaseId: string): string {
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
 }
 
 export function fromFirestoreValue(val: FirestoreValue | undefined): unknown {
@@ -128,6 +83,7 @@ export function fromFirestoreValue(val: FirestoreValue | undefined): unknown {
   if ('doubleValue' in val) return Number(val.doubleValue);
   if ('stringValue' in val) return String(val.stringValue);
   if ('timestampValue' in val) return String(val.timestampValue);
+  if ('referenceValue' in val) return String(val.referenceValue);
   if ('arrayValue' in val) {
     return (val.arrayValue?.values || []).map((v) => fromFirestoreValue(v));
   }
@@ -142,14 +98,14 @@ export function fromFirestoreValue(val: FirestoreValue | undefined): unknown {
   return undefined;
 }
 
-export function fromFirestoreDoc<T = Record<string, unknown>>(doc: FirestoreDocument): { id: string; data: T } {
+export function fromFirestoreDoc<T = Record<string, unknown>>(doc: FirestoreDocument): { id: string; name: string; data: T } {
   const parts = doc.name.split('/');
   const id = parts[parts.length - 1] || '';
   const data: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(doc.fields || {})) {
     data[k] = fromFirestoreValue(v);
   }
-  return { id, data: data as T };
+  return { id, name: doc.name, data: data as T };
 }
 
 export function toFirestoreValue(val: unknown): FirestoreValue {
@@ -195,148 +151,283 @@ export function toFirestoreFields(obj: Record<string, unknown>): Record<string, 
   return fields;
 }
 
-export class FirestoreRestClient {
-  private env: WorkerEnv;
-  private databaseId: string;
+const PERMANENT_REFRESH_ERRORS = new Set([
+  'TOKEN_EXPIRED',
+  'USER_DISABLED',
+  'USER_NOT_FOUND',
+  'INVALID_REFRESH_TOKEN',
+  'REVOKED_REFRESH_TOKEN',
+  'INVALID_GRANT',
+  'PROJECT_NUMBER_MISMATCH',
+]);
 
-  constructor(env: WorkerEnv) {
-    this.env = env;
-    this.databaseId = env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID;
+export async function exchangeFirebaseRefreshToken(params: {
+  refreshToken: string;
+  apiKey: string;
+  expectedUid: string;
+}): Promise<{ idToken: string; refreshToken: string; expiresAtMs: number }> {
+  const { refreshToken, apiKey, expectedUid } = params;
+  if (!apiKey) {
+    throw new FirebaseTokenExchangeError('MISSING_API_KEY', 'FIREBASE_WEB_API_KEY is not configured', false);
   }
-
-  private async baseUrl(): Promise<{ url: string; token: string }> {
-    const { token, projectId } = await getGoogleAccessToken(this.env);
-    return {
-      url: `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(this.databaseId)}/documents`,
-      token,
-    };
-  }
-
-  async getDocument<T = Record<string, unknown>>(docPath: string): Promise<{ id: string; data: T } | null> {
-    const { url, token } = await this.baseUrl();
-    const res = await fetch(`${url}/${docPath}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.status === 404) return null;
-    if (!res.ok) {
-      const msg = await res.text().catch(() => '');
-      throw new Error(`Firestore GET ${docPath} failed (${res.status}): ${msg}`);
-    }
-    const doc = (await res.json()) as FirestoreDocument;
-    return fromFirestoreDoc<T>(doc);
-  }
-
-  async listCollection<T = Record<string, unknown>>(
-    collectionPath: string,
-    pageSize = 100
-  ): Promise<Array<{ id: string; data: T }>> {
-    const { url, token } = await this.baseUrl();
-    const results: Array<{ id: string; data: T }> = [];
-    let pageToken = '';
-
-    do {
-      const params = new URLSearchParams({ pageSize: String(pageSize) });
-      if (pageToken) params.set('pageToken', pageToken);
-      const res = await fetch(`${url}/${collectionPath}?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.status === 404) break;
-      if (!res.ok) {
-        const msg = await res.text().catch(() => '');
-        throw new Error(`Firestore LIST ${collectionPath} failed (${res.status}): ${msg}`);
-      }
-      const body = (await res.json()) as {
-        documents?: FirestoreDocument[];
-        nextPageToken?: string;
-      };
-      for (const doc of body.documents || []) {
-        results.push(fromFirestoreDoc<T>(doc));
-      }
-      pageToken = body.nextPageToken || '';
-    } while (pageToken);
-
-    return results;
-  }
-
-  async queryEqual<T = Record<string, unknown>>(
-    parentDocPath: string,
-    collectionId: string,
-    fieldPath: string,
-    value: string | number | boolean,
-    maxResults = 250
-  ): Promise<Array<{ id: string; data: T }>> {
-    const { url, token } = await this.baseUrl();
-    const queryParent = parentDocPath ? `${url}/${parentDocPath}` : url;
-    const res = await fetch(`${queryParent}:runQuery`, {
+  const res = await fetch(
+    `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
+    {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath },
-              op: 'EQUAL',
-              value: toFirestoreValue(value),
-            },
-          },
-          limit: maxResults,
-        },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
       }),
-    });
-    if (!res.ok) {
-      const msg = await res.text().catch(() => '');
-      throw new Error(`Firestore QUERY ${parentDocPath}/${collectionId} failed (${res.status}): ${msg}`);
     }
-    const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
-    const out: Array<{ id: string; data: T }> = [];
+  );
+
+  if (!res.ok) {
+    let errorCode = `HTTP_${res.status}`;
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      if (errBody?.error?.message) {
+        errorCode = String(errBody.error.message).split(':')[0].trim();
+      }
+    } catch {
+      // Ignore parse error; never log request body
+    }
+    const isPermanent =
+      PERMANENT_REFRESH_ERRORS.has(errorCode) || res.status === 400 || res.status === 401;
+    throw new FirebaseTokenExchangeError(
+      errorCode,
+      `Firebase token refresh rejected (${errorCode})`,
+      isPermanent
+    );
+  }
+
+  const data = (await res.json()) as {
+    id_token?: string;
+    refresh_token?: string;
+    expires_in?: string | number;
+    user_id?: string;
+  };
+  if (!data.id_token) {
+    throw new FirebaseTokenExchangeError('EMPTY_ID_TOKEN', 'Token response missing id_token', false);
+  }
+  if (data.user_id && data.user_id !== expectedUid) {
+    throw new FirebaseTokenExchangeError('UID_MISMATCH', 'Refreshed token UID mismatch', true);
+  }
+
+  const expiresInSec = Number(data.expires_in) || 3600;
+  return {
+    idToken: data.id_token,
+    refreshToken: data.refresh_token || refreshToken,
+    expiresAtMs: Date.now() + expiresInSec * 1000,
+  };
+}
+
+export async function getUserProfileWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  idToken: string
+): Promise<{ id: string; data: Record<string, unknown> } | null> {
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
+  const res = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new FirestoreHttpError(res.status, `Firestore GET users/${uid} failed (${res.status})`);
+  }
+  const doc = (await res.json()) as FirestoreDocument;
+  return fromFirestoreDoc<Record<string, unknown>>(doc);
+}
+
+export async function updateUserOddsApiKeyWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  oddsApiKey: string,
+  idToken: string
+): Promise<void> {
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+  const cleanKey = oddsApiKey.trim();
+  if (cleanKey.length > 128) {
+    throw new Error('Odds API key must be 128 characters or fewer');
+  }
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
+  const docName = `projects/${projectId}/databases/${databaseId}/documents/users/${uid}`;
+
+  const res = await fetch(`${baseUrl}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: docName,
+            fields: toFirestoreFields({ oddsApiKey: cleanKey }),
+          },
+          updateMask: {
+            fieldPaths: ['oddsApiKey'],
+          },
+          updateTransforms: [
+            {
+              fieldPath: 'updatedAt',
+              setToServerValue: 'REQUEST_TIME',
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new FirestoreHttpError(
+      res.status,
+      `Firestore update oddsApiKey failed (${res.status}): ${errText.slice(0, 200)}`
+    );
+  }
+}
+
+export async function queryUserPendingBetsWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  idToken: string
+): Promise<{ docs: Array<{ id: string; data: Record<string, unknown> }>; subrequestsUsed: number }> {
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
+  let subrequestsUsed = 0;
+
+  // Attempt filtered query (ownerId == uid AND status == 'pending') which honors rules
+  subrequestsUsed++;
+  const compoundRes = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'bets' }],
+        where: {
+          compositeFilter: {
+            op: 'AND',
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'ownerId' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'status' },
+                  op: 'EQUAL',
+                  value: { stringValue: 'pending' },
+                },
+              },
+            ],
+          },
+        },
+        limit: 250,
+      },
+    }),
+  });
+
+  if (compoundRes.ok) {
+    const rows = (await compoundRes.json()) as Array<{ document?: FirestoreDocument }>;
+    const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
     for (const row of rows) {
       if (row.document) {
-        out.push(fromFirestoreDoc<T>(row.document));
+        const parsed = fromFirestoreDoc<Record<string, unknown>>(row.document);
+        docs.push({ id: parsed.id, data: parsed.data });
       }
     }
-    return out;
+    return { docs, subrequestsUsed };
   }
 
-  async setDocument(docPath: string, fields: Record<string, unknown>, maskFields?: string[]): Promise<void> {
-    const { url, token } = await this.baseUrl();
-    const params = new URLSearchParams();
-    if (maskFields && maskFields.length > 0) {
-      for (const f of maskFields) {
-        params.append('updateMask.fieldPaths', f);
-      }
+  const errBody = await compoundRes.text().catch(() => '');
+  const needsFallback =
+    compoundRes.status === 400 && /FAILED_PRECONDITION|index/i.test(errBody);
+  if (!needsFallback) {
+    if (compoundRes.status === 404) return { docs: [], subrequestsUsed };
+    throw new FirestoreHttpError(
+      compoundRes.status,
+      `Firestore pending bets query failed (${compoundRes.status})`
+    );
+  }
+
+  // Fallback using guaranteed single-field index (ownerId == uid, orderBy __name__ DESC) with cursor pagination
+  const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  let cursorName: string | null = null;
+  const maxPages = 4;
+
+  for (let page = 0; page < maxPages; page++) {
+    subrequestsUsed++;
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId: 'bets' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'ownerId' },
+          op: 'EQUAL',
+          value: { stringValue: uid },
+        },
+      },
+      orderBy: [{ field: { fieldPath: '__name__' }, direction: 'DESCENDING' }],
+      limit: 250,
+    };
+    if (cursorName) {
+      structuredQuery.startAt = {
+        values: [{ referenceValue: cursorName }],
+        before: false,
+      };
     }
-    const qs = params.toString();
-    const res = await fetch(`${url}/${docPath}${qs ? `?${qs}` : ''}`, {
-      method: 'PATCH',
+
+    const pageRes = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
+      method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${idToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        fields: toFirestoreFields(fields),
-      }),
+      body: JSON.stringify({ structuredQuery }),
     });
-    if (!res.ok) {
-      const msg = await res.text().catch(() => '');
-      throw new Error(`Firestore PATCH ${docPath} failed (${res.status}): ${msg}`);
+
+    if (pageRes.status === 404) break;
+    if (!pageRes.ok) {
+      throw new FirestoreHttpError(
+        pageRes.status,
+        `Firestore bets fallback query failed (${pageRes.status})`
+      );
     }
+
+    const rows = (await pageRes.json()) as Array<{ document?: FirestoreDocument }>;
+    let pageCount = 0;
+    let lastDocName = '';
+    for (const row of rows) {
+      if (!row.document) continue;
+      pageCount++;
+      lastDocName = row.document.name;
+      const parsed = fromFirestoreDoc<Record<string, unknown>>(row.document);
+      if (parsed.data.status === 'pending' && parsed.data.del !== true) {
+        docs.push({ id: parsed.id, data: parsed.data });
+      }
+    }
+    if (pageCount < 250 || !lastDocName) break;
+    cursorName = lastDocName;
   }
 
-  async deleteDocument(docPath: string): Promise<void> {
-    const { url, token } = await this.baseUrl();
-    const res = await fetch(`${url}/${docPath}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok && res.status !== 404) {
-      const msg = await res.text().catch(() => '');
-      throw new Error(`Firestore DELETE ${docPath} failed (${res.status}): ${msg}`);
-    }
-  }
+  return { docs, subrequestsUsed };
 }
 
 export async function queryUserSubscriptionsWithIdToken(
@@ -345,7 +436,10 @@ export async function queryUserSubscriptionsWithIdToken(
   uid: string,
   idToken: string
 ): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
-  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
   const res = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
     method: 'POST',
     headers: {
@@ -368,14 +462,17 @@ export async function queryUserSubscriptionsWithIdToken(
   });
   if (res.status === 404) return [];
   if (!res.ok) {
-    const msg = await res.text().catch(() => '');
-    throw new Error(`Firestore subscription query failed (${res.status}): ${msg}`);
+    throw new FirestoreHttpError(
+      res.status,
+      `Firestore subscription query failed (${res.status})`
+    );
   }
   const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
   const out: Array<{ id: string; data: Record<string, unknown> }> = [];
   for (const row of rows) {
     if (row.document) {
-      out.push(fromFirestoreDoc<Record<string, unknown>>(row.document));
+      const parsed = fromFirestoreDoc<Record<string, unknown>>(row.document);
+      out.push({ id: parsed.id, data: parsed.data });
     }
   }
   return out;
@@ -388,8 +485,8 @@ export async function deleteUserSubscriptionWithIdToken(
   subId: string,
   idToken: string
 ): Promise<void> {
-  if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(subId)) return;
-  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+  if (!VALID_DOC_ID_RE.test(uid) || !/^[a-zA-Z0-9_\-]{1,64}$/.test(subId)) return;
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
   const res = await fetch(
     `${baseUrl}/users/${encodeURIComponent(uid)}/pushSubscriptions/${encodeURIComponent(subId)}`,
     {
@@ -398,8 +495,77 @@ export async function deleteUserSubscriptionWithIdToken(
     }
   );
   if (!res.ok && res.status !== 404) {
-    const msg = await res.text().catch(() => '');
-    throw new Error(`Firestore subscription delete failed (${res.status}): ${msg}`);
+    throw new FirestoreHttpError(
+      res.status,
+      `Firestore subscription delete failed (${res.status})`
+    );
+  }
+}
+
+export interface BetSettlementCommitItem {
+  betDocId: string;
+  status: 'won' | 'lost' | 'void';
+  odds: number;
+  legs: SavedLeg[];
+  upd: number;
+}
+
+export async function commitBetSettlementsWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  settlements: BetSettlementCommitItem[],
+  idToken: string
+): Promise<void> {
+  if (!settlements.length) return;
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
+  const docPrefix = `projects/${projectId}/databases/${databaseId}/documents/users/${uid}/bets`;
+
+  const writes = settlements.map((s) => {
+    if (!VALID_DOC_ID_RE.test(s.betDocId)) {
+      throw new Error(`Invalid bet document ID: ${s.betDocId}`);
+    }
+    return {
+      update: {
+        name: `${docPrefix}/${s.betDocId}`,
+        fields: toFirestoreFields({
+          status: s.status,
+          odds: s.odds,
+          legs: s.legs,
+          upd: s.upd,
+        }),
+      },
+      updateMask: {
+        fieldPaths: ['status', 'odds', 'legs', 'upd'],
+      },
+      updateTransforms: [
+        {
+          fieldPath: 'updatedAt',
+          setToServerValue: 'REQUEST_TIME',
+        },
+      ],
+    };
+  });
+
+  const res = await fetch(`${baseUrl}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ writes }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new FirestoreHttpError(
+      res.status,
+      `Firestore commit settlement failed (${res.status}): ${errText.slice(0, 200)}`
+    );
   }
 }
 
@@ -431,7 +597,7 @@ async function getFirebasePublicJwks(): Promise<GoogleJwk[]> {
 export async function verifyFirebaseIdToken(
   idToken: string,
   expectedProjectId: string
-): Promise<{ uid: string; email?: string }> {
+): Promise<{ uid: string; email?: string; expMs: number }> {
   const parts = idToken.split('.');
   if (parts.length !== 3) {
     throw new Error('Malformed Firebase ID token');
@@ -488,5 +654,9 @@ export async function verifyFirebaseIdToken(
     throw new Error('Invalid token signature');
   }
 
-  return { uid: payload.sub, email: payload.email };
+  return {
+    uid: payload.sub,
+    email: payload.email,
+    expMs: payload.exp * 1000,
+  };
 }

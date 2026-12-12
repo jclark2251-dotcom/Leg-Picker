@@ -29,6 +29,12 @@ import {
 } from './src/lib/backtest';
 import { buildLegMissReview } from './src/lib/missReview';
 import {
+  DEFAULT_FIREBASE_DATABASE_ID,
+  DEFAULT_FIREBASE_PROJECT_ID,
+  getUserProfileWithIdToken,
+  updateUserOddsApiKeyWithIdToken,
+} from './worker/firestore';
+import {
   resolveUserTestPushSubscriptions,
   sendTestPushToSubscriptions,
   type TestSubscriptionInput,
@@ -68,9 +74,10 @@ function readFirebaseConfigFile(): FirebaseConfigFile {
 }
 
 const FIREBASE_CONFIG = readFirebaseConfigFile();
-const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
-const FIREBASE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId;
+const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId || DEFAULT_FIREBASE_PROJECT_ID;
+const FIREBASE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId || DEFAULT_FIREBASE_DATABASE_ID;
 const pendingTestPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inMemoryPersonalOddsKeys = new Map<string, string>();
 if (!getApps().length && FIREBASE_PROJECT_ID) {
   initializeApp({ projectId: FIREBASE_PROJECT_ID });
 }
@@ -422,6 +429,7 @@ function isValidEid(v: unknown): v is string {
 interface AuthedRequest extends Request {
   uid?: string;
   email?: string;
+  idToken?: string;
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -440,6 +448,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     const decoded = await getAuth().verifyIdToken(token);
     req.uid = decoded.uid;
     req.email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+    req.idToken = token;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired auth token' });
@@ -1341,29 +1350,86 @@ function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallback
   return { byPrincipal, fallback };
 }
 
+const ODDS_API_KEY_RE = /^[a-zA-Z0-9_\-]{16,128}$/;
+
 function hashKeyId(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
 }
 
-function resolveUserOddsKey(req: Pick<AuthedRequest, 'uid' | 'email'>): {
+async function resolveUserOddsKey(
+  req: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
+  options: { skipFirestore?: boolean } = {}
+): Promise<{
   apiKey: string;
   keyId: string;
   keyScope: 'personal' | 'shared' | 'none';
-} {
+  keyLast4: string | null;
+}> {
+  if (!options.skipFirestore && req.uid && req.idToken && FIREBASE_PROJECT_ID && FIREBASE_DATABASE_ID) {
+    try {
+      const profile = await getUserProfileWithIdToken(
+        FIREBASE_PROJECT_ID,
+        FIREBASE_DATABASE_ID,
+        req.uid,
+        req.idToken
+      );
+      const userKey =
+        typeof profile?.data?.oddsApiKey === 'string' ? profile.data.oddsApiKey.trim() : '';
+      if (userKey && ODDS_API_KEY_RE.test(userKey)) {
+        inMemoryPersonalOddsKeys.set(req.uid, userKey);
+        return {
+          apiKey: userKey,
+          keyId: hashKeyId(userKey),
+          keyScope: 'personal',
+          keyLast4: userKey.slice(-4),
+        };
+      }
+      if (profile && !userKey) {
+        inMemoryPersonalOddsKeys.delete(req.uid);
+      }
+    } catch {
+      // Fall back to in-memory / env keys on transient Firestore failure
+    }
+  }
+
+  const cachedPersonal = !options.skipFirestore && req.uid ? inMemoryPersonalOddsKeys.get(req.uid) || '' : '';
+  if (cachedPersonal && ODDS_API_KEY_RE.test(cachedPersonal)) {
+    return {
+      apiKey: cachedPersonal,
+      keyId: hashKeyId(cachedPersonal),
+      keyScope: 'personal',
+      keyLast4: cachedPersonal.slice(-4),
+    };
+  }
+
   const { byPrincipal, fallback } = parseConfiguredOddsKeys();
   const email = (req.email || '').trim().toLowerCase();
   const uid = (req.uid || '').trim().toLowerCase();
   const personal = (email && byPrincipal.get(email)) || (uid && byPrincipal.get(uid)) || '';
   if (personal) {
-    return { apiKey: personal, keyId: hashKeyId(personal), keyScope: 'personal' };
+    return {
+      apiKey: personal,
+      keyId: hashKeyId(personal),
+      keyScope: 'personal',
+      keyLast4: personal.slice(-4),
+    };
   }
   if (fallback) {
-    return { apiKey: fallback, keyId: hashKeyId(fallback), keyScope: 'shared' };
+    return {
+      apiKey: fallback,
+      keyId: hashKeyId(fallback),
+      keyScope: 'shared',
+      keyLast4: null,
+    };
   }
-  return { apiKey: '', keyId: 'none', keyScope: 'none' };
+  return { apiKey: '', keyId: 'none', keyScope: 'none', keyLast4: null };
 }
 
-function getQuotaForKey(keyId: string, keyScope: 'personal' | 'shared' | 'none'): OddsQuotaInfo {
+function getQuotaForKey(
+  keyId: string,
+  keyScope: 'personal' | 'shared' | 'none',
+  keyLast4: string | null = null
+): OddsQuotaInfo {
   const existing = keyId !== 'none' ? cacheState.oddsQuotaByKey[keyId] : undefined;
   return {
     remaining: existing?.remaining ?? null,
@@ -1372,6 +1438,7 @@ function getQuotaForKey(keyId: string, keyScope: 'personal' | 'shared' | 'none')
     monthlyLimit: existing?.monthlyLimit || ODDS_MONTHLY_LIMIT,
     updatedAt: existing?.updatedAt || 0,
     keyScope,
+    keyLast4: keyScope === 'personal' ? keyLast4 : null,
   };
 }
 
@@ -1402,7 +1469,8 @@ async function fetchOddsApiJson<T>(
   url: string,
   fallbackCost: number,
   keyId: string,
-  keyScope: 'personal' | 'shared'
+  keyScope: 'personal' | 'shared',
+  keyLast4: string | null = null
 ): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
   const res = await fetch(url, {
     headers: { 'User-Agent': 'LegPickerCache/1.0' },
@@ -1417,7 +1485,7 @@ async function fetchOddsApiJson<T>(
   const lastNum = lastRaw != null && lastRaw !== '' ? Number(lastRaw) : NaN;
   const actualCost = Number.isFinite(lastNum) ? lastNum : fallbackCost;
 
-  const prevQuota = getQuotaForKey(keyId, keyScope);
+  const prevQuota = getQuotaForKey(keyId, keyScope, keyLast4);
   if (Number.isFinite(remNum) || Number.isFinite(usedNum) || Number.isFinite(lastNum)) {
     cacheState.oddsQuotaByKey[keyId] = {
       remaining: Number.isFinite(remNum) ? remNum : prevQuota.remaining,
@@ -1437,7 +1505,7 @@ async function fetchOddsApiJson<T>(
     const bodyText = await res.text().catch(() => '');
     if (res.status === 401 || res.status === 429 || /OUT_OF_USAGE_CREDITS/i.test(bodyText)) {
       cacheState.oddsQuotaByKey[keyId] = {
-        ...getQuotaForKey(keyId, keyScope),
+        ...getQuotaForKey(keyId, keyScope, keyLast4),
         remaining: 0,
         monthlyLimit: ODDS_MONTHLY_LIMIT,
         updatedAt: Date.now(),
@@ -1455,7 +1523,7 @@ async function fetchOddsApiJson<T>(
   return {
     data: (await res.json()) as T,
     cost: actualCost,
-    quota: getQuotaForKey(keyId, keyScope),
+    quota: getQuotaForKey(keyId, keyScope, keyLast4),
   };
 }
 
@@ -1463,7 +1531,7 @@ async function fetchOddsServer(
   home: string,
   away: string,
   requestedMarkets: AllowedOddsMarket[],
-  userPrincipal: Pick<AuthedRequest, 'uid' | 'email'>,
+  userPrincipal: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
   snapshotMeta?: { eid?: string; game?: string; start?: string; forceFresh?: boolean; kind?: 'manual' | 'closing' }
 ): Promise<{
   bookmakers: CachedBookmaker[];
@@ -1475,8 +1543,8 @@ async function fetchOddsServer(
   warning?: string;
   updatedAt: number;
 }> {
-  const resolved = resolveUserOddsKey(userPrincipal);
-  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope);
+  const resolved = await resolveUserOddsKey(userPrincipal);
+  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4);
 
   const now = Date.now();
   const normHome = normalizeTeamName(home);
@@ -1547,7 +1615,8 @@ async function fetchOddsServer(
       `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
       0,
       resolved.keyId,
-      resolved.keyScope
+      resolved.keyScope,
+      resolved.keyLast4
     );
     events = eventsRes.data;
     cacheState.oddsEvents = { events, updatedAt: Date.now() };
@@ -1568,7 +1637,8 @@ async function fetchOddsServer(
     `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
     missingMarkets.length,
     resolved.keyId,
-    resolved.keyScope
+    resolved.keyScope,
+    resolved.keyLast4
   );
 
   const mergedBookmakers = mergeBookmakerMarkets(
@@ -1669,9 +1739,9 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         continue;
       }
 
-      const keyOwner = resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
+      const keyOwner = await resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
       if (!keyOwner.apiKey || keyOwner.keyScope === 'none') continue;
-      const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope);
+      const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope, keyOwner.keyLast4);
       if (quota.remaining !== null && quota.remaining < markets.length) continue;
 
       try {
@@ -1737,8 +1807,45 @@ async function startServer(): Promise<void> {
   app.get('/api/push/public-key', (_req: Request, res: Response) => {
     const publicKey = String(process.env.VAPID_PUBLIC_KEY || process.env.VITE_VAPID_PUBLIC_KEY || '').trim();
     const configured = Boolean(publicKey && process.env.VAPID_PRIVATE_KEY);
-    const cronConfigured = Boolean(configured && process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    const cronConfigured = Boolean(configured && process.env.TOKEN_ENCRYPTION_KEY);
     res.json({ publicKey, configured, cronConfigured });
+  });
+
+  app.post('/api/push/register', requireAuth, (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      uid?: unknown;
+      refreshToken?: unknown;
+    };
+    if (body.uid !== undefined && String(body.uid) !== uid) {
+      res.status(403).json({ error: 'Authenticated UID mismatch' });
+      return;
+    }
+    if (typeof body.refreshToken !== 'string' || !body.refreshToken.trim()) {
+      res.status(400).json({ error: 'Valid Firebase refresh token is required' });
+      return;
+    }
+    res.json({ ok: true, registered: true, previewOnly: true });
+  });
+
+  app.post('/api/push/unregister', requireAuth, (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      uid?: unknown;
+    };
+    if (body.uid !== undefined && String(body.uid) !== uid) {
+      res.status(403).json({ error: 'Authenticated UID mismatch' });
+      return;
+    }
+    res.json({ ok: true, unregistered: true, previewOnly: true });
   });
 
   app.post('/api/push/test', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -1775,7 +1882,8 @@ async function startServer(): Promise<void> {
       },
       FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
       FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID || FIREBASE_DATABASE_ID,
-      FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      FIREBASE_WEB_API_KEY: process.env.FIREBASE_WEB_API_KEY,
+      TOKEN_ENCRYPTION_KEY: process.env.TOKEN_ENCRYPTION_KEY,
       VAPID_PUBLIC_KEY: publicKey,
       VAPID_PRIVATE_KEY: privateKey,
       VAPID_SUBJECT: process.env.VAPID_SUBJECT || 'mailto:alerts@legpicker.app',
@@ -1851,17 +1959,17 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/metrics/api-calls', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/metrics/api-calls', requireAuth, async (req: AuthedRequest, res: Response) => {
     const today = auDay();
     ensureDayMetric(today);
     const snapToday = ensureSnapshotMetric(today);
-    const resolved = resolveUserOddsKey(req);
+    const resolved = await resolveUserOddsKey(req);
     const usedToday = cacheState.metrics[today]?.oddsLive || 0;
     const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
     res.json({
       today,
       days: cacheState.metrics,
-      oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+      oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
       dailyOddsBudget: {
         limit,
         usedToday,
@@ -1916,12 +2024,114 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/live/odds/status', requireAuth, (req: AuthedRequest, res: Response) => {
-    const resolved = resolveUserOddsKey(req);
+  app.get('/api/live/odds/status', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const resolved = await resolveUserOddsKey(req);
     res.json({
       configured: Boolean(resolved.apiKey),
-      quota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+      quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
     });
+  });
+
+  app.post('/api/live/odds/key', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    const idToken = req.idToken;
+    if (!uid || !idToken) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const rawKey = (req.body as { apiKey?: unknown } | undefined)?.apiKey;
+    const cleanKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+    if (!ODDS_API_KEY_RE.test(cleanKey)) {
+      res.status(400).json({
+        error: 'Please paste a valid Odds API key (16–128 letters, numbers, underscores, or hyphens).',
+      });
+      return;
+    }
+
+    try {
+      const verifyRes = await fetch(`${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(cleanKey)}`, {
+        headers: { 'User-Agent': 'LegPickerCache/1.0' },
+      });
+      const remRaw = verifyRes.headers.get('x-requests-remaining');
+      const usedRaw = verifyRes.headers.get('x-requests-used');
+      const remNum = remRaw != null && remRaw !== '' ? Number(remRaw) : NaN;
+      const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
+
+      if (!verifyRes.ok) {
+        const bodyText = await verifyRes.text().catch(() => '');
+        const outOfCredits = /OUT_OF_USAGE_CREDITS/i.test(bodyText);
+        if (!outOfCredits && (verifyRes.status === 401 || verifyRes.status === 403 || verifyRes.status === 400)) {
+          res.status(400).json({
+            error: 'The Odds API rejected that key — double-check that you copied the full key from your email.',
+          });
+          return;
+        }
+        if (verifyRes.status >= 500) {
+          res.status(502).json({
+            error: 'Could not reach The Odds API to verify your key right now. Please try again.',
+          });
+          return;
+        }
+      }
+
+      const keyId = hashKeyId(cleanKey);
+      const keyLast4 = cleanKey.slice(-4);
+      const prev = getQuotaForKey(keyId, 'personal', keyLast4);
+      if (Number.isFinite(remNum) || Number.isFinite(usedNum) || verifyRes.status === 429) {
+        cacheState.oddsQuotaByKey[keyId] = {
+          remaining: Number.isFinite(remNum) ? remNum : verifyRes.status === 429 ? 0 : prev.remaining,
+          used: Number.isFinite(usedNum) ? usedNum : prev.used,
+          lastCost: 0,
+          monthlyLimit: ODDS_MONTHLY_LIMIT,
+          updatedAt: Date.now(),
+        };
+        scheduleSaveCache();
+      }
+
+      await updateUserOddsApiKeyWithIdToken(
+        FIREBASE_PROJECT_ID,
+        FIREBASE_DATABASE_ID,
+        uid,
+        cleanKey,
+        idToken
+      );
+      inMemoryPersonalOddsKeys.set(uid, cleanKey);
+
+      res.json({
+        ok: true,
+        configured: true,
+        quota: getQuotaForKey(keyId, 'personal', keyLast4),
+      });
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message || 'Failed to save Odds API key' });
+    }
+  });
+
+  app.delete('/api/live/odds/key', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    const idToken = req.idToken;
+    if (!uid || !idToken) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    try {
+      await updateUserOddsApiKeyWithIdToken(
+        FIREBASE_PROJECT_ID,
+        FIREBASE_DATABASE_ID,
+        uid,
+        '',
+        idToken
+      );
+      inMemoryPersonalOddsKeys.delete(uid);
+      const fallback = await resolveUserOddsKey(req, { skipFirestore: true });
+      res.json({
+        ok: true,
+        configured: Boolean(fallback.apiKey),
+        quota: getQuotaForKey(fallback.keyId, fallback.keyScope, fallback.keyLast4),
+      });
+    } catch (e) {
+      res.status(500).json({ error: (e as Error).message || 'Failed to remove Odds API key' });
+    }
   });
 
   app.get('/api/live/odds', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -1935,7 +2145,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const requestedMarkets = parseRequestedMarkets(req.query.markets);
-    const resolved = resolveUserOddsKey(req);
+    const resolved = await resolveUserOddsKey(req);
     try {
       const result = await fetchOddsServer(home, away, requestedMarkets, req, {
         eid,
@@ -1953,7 +2163,7 @@ async function startServer(): Promise<void> {
           : 502;
       res.status(status).json({
         error: msg,
-        quota: getQuotaForKey(resolved.keyId, resolved.keyScope),
+        quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
       });
     }
   });

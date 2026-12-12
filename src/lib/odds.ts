@@ -49,6 +49,64 @@ export async function fetchOddsServerStatus(): Promise<{
   }
 }
 
+export async function saveUserOddsApiKey(apiKey: string): Promise<{
+  configured: boolean;
+  quota: OddsQuotaInfo | null;
+}> {
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    throw new Error('Sign in required to save your Odds API key.');
+  }
+  const res = await fetch('/api/live/odds/key', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ apiKey }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    configured?: boolean;
+    quota?: OddsQuotaInfo | null;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error || 'Could not save Odds API key.');
+  }
+  return {
+    configured: Boolean(payload.configured),
+    quota: payload.quota || null,
+  };
+}
+
+export async function removeUserOddsApiKey(): Promise<{
+  configured: boolean;
+  quota: OddsQuotaInfo | null;
+}> {
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    throw new Error('Sign in required to remove your Odds API key.');
+  }
+  const res = await fetch('/api/live/odds/key', {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    configured?: boolean;
+    quota?: OddsQuotaInfo | null;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error || 'Could not remove Odds API key.');
+  }
+  return {
+    configured: Boolean(payload.configured),
+    quota: payload.quota || null,
+  };
+}
+
 export async function fetchEventOdds(
   teams: TeamInfo[],
   statsNeeded?: StatKey[],

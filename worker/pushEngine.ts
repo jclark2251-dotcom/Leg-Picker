@@ -1,11 +1,24 @@
 import { fmtAuDateTime } from '../src/lib/dates';
 import { buildLegMissReview } from '../src/lib/missReview';
 import type { BoxPlayerStat, BoxScoreResult, SavedBet, SavedLeg } from '../src/types';
+import { decryptUserSecret, encryptUserSecret } from './crypto';
 import {
-  DEFAULT_FIREBASE_DATABASE_ID,
-  DEFAULT_FIREBASE_PROJECT_ID,
+  flushCronCycleMutations,
+  loadRoundRobinCronBatch,
+  type UserCycleMutation,
+} from './d1';
+import {
+  type BetSettlementCommitItem,
+  commitBetSettlementsWithIdToken,
   deleteUserSubscriptionWithIdToken,
-  FirestoreRestClient,
+  exchangeFirebaseRefreshToken,
+  FirebaseTokenExchangeError,
+  FirestoreHttpError,
+  getExpectedFirebaseDatabaseId,
+  getExpectedFirebaseProjectId,
+  getFirebaseWebApiKey,
+  getUserProfileWithIdToken,
+  queryUserPendingBetsWithIdToken,
   queryUserSubscriptionsWithIdToken,
 } from './firestore';
 import type {
@@ -19,10 +32,12 @@ import type {
 import { sendWebPushNotification } from './webpush';
 
 const ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba';
-const STATE_DOC_ID = 'worker';
-const LOCK_DOC_PATH = 'systemState/cronWorkerLock';
 const LOCK_TTL_MS = 90_000;
 const DEDUPE_RETENTION_MS = 14 * 86_400_000;
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60_000;
+const SUBREQUEST_HARD_CAP = 44; // Cloudflare Free limit is 50; reserve margin for final D1 batch
+const MAX_USERS_PER_TICK = 6;
+const USER_FETCH_BATCH_LIMIT = 25;
 
 let memoryCronRunning = false;
 
@@ -230,8 +245,10 @@ async function fetchTeamRosterInjuries(teamId: string): Promise<Map<string, stri
   return out;
 }
 
+export type SettledBetStatus = 'won' | 'lost' | 'void';
+
 export interface EvaluatedBetResult {
-  settledBet?: SavedBet;
+  settledBet?: SavedBet & { status: SettledBetStatus };
   settledHasVoid?: boolean;
   notifications: Array<{ payload: PushMessagePayload; ttlSeconds: number }>;
   stateChanged: boolean;
@@ -381,29 +398,34 @@ export function evaluatePendingBet(params: {
   const liveLegs = workingBet.legs.filter((l) => l.res !== 'void');
   const hasVoid = liveLegs.length < workingBet.legs.length;
 
+  let settledStatus: SettledBetStatus;
   if (!liveLegs.length) {
-    workingBet.status = 'void';
+    settledStatus = 'void';
     workingBet.odds = 1.0;
   } else if (liveLegs.some((l) => l.res === false)) {
-    workingBet.status = 'lost';
+    settledStatus = 'lost';
   } else {
-    workingBet.status = 'won';
+    settledStatus = 'won';
     if (hasVoid) {
       workingBet.odds = recalculateBetOddsWorker(workingBet.legs, workingBet.odds);
     }
   }
-  workingBet.upd = nowMs;
+  const settledBet: SavedBet & { status: SettledBetStatus } = {
+    ...workingBet,
+    status: settledStatus,
+    upd: nowMs,
+  };
 
-  if (workingBet.status === 'won') {
-    const wonDedupeKey = `won|${workingBet.id}`;
+  if (settledBet.status === 'won') {
+    const wonDedupeKey = `won|${settledBet.id}`;
     if (!state.sentKeys[wonDedupeKey]) {
       state.sentKeys[wonDedupeKey] = nowMs;
       stateChanged = true;
       if (prefs.notifyBetWon) {
-        const voidedNames = workingBet.legs.filter((l) => l.res === 'void').map((l) => l.name);
+        const voidedNames = settledBet.legs.filter((l) => l.res === 'void').map((l) => l.name);
         const body = hasVoid
-          ? `${workingBet.game}: ${voidedNames.join(', ')} voided. Won at adjusted $${Number(workingBet.odds).toFixed(2)}.`
-          : `${workingBet.game}: every leg hit ($${Number(workingBet.odds).toFixed(2)}).`;
+          ? `${settledBet.game}: ${voidedNames.join(', ')} voided. Won at adjusted $${Number(settledBet.odds).toFixed(2)}.`
+          : `${settledBet.game}: every leg hit ($${Number(settledBet.odds).toFixed(2)}).`;
         notifications.push({
           ttlSeconds: 86400,
           payload: {
@@ -411,10 +433,10 @@ export function evaluatePendingBet(params: {
             body,
             icon: '/pwa-192x192.png',
             badge: '/pwa-192x192.png',
-            tag: `won-${workingBet.id}`,
-            url: `/?tab=bets&betId=${workingBet.id}&type=won`,
-            betId: workingBet.id,
-            eid: workingBet.eid,
+            tag: `won-${settledBet.id}`,
+            url: `/?tab=bets&betId=${settledBet.id}&type=won`,
+            betId: settledBet.id,
+            eid: settledBet.eid,
             type: 'won',
             renotify: true,
           },
@@ -424,7 +446,7 @@ export function evaluatePendingBet(params: {
   }
 
   return {
-    settledBet: workingBet,
+    settledBet,
     settledHasVoid: hasVoid,
     notifications,
     stateChanged,
@@ -462,31 +484,69 @@ export function getVapidConfig(env: WorkerEnv): { publicKey: string; privateKey:
   return { publicKey, privateKey, subject };
 }
 
-export async function dispatchUserNotifications(
-  db: FirestoreRestClient,
-  uid: string,
-  subs: PushSubscriptionDoc[],
-  notifications: Array<{ payload: PushMessagePayload; ttlSeconds: number }>,
-  vapid: { publicKey: string; privateKey: string; subject: string } | null
-): Promise<{ sent: number; failed: number; removed: number }> {
+export function getBackgroundCronReadiness(env: WorkerEnv): {
+  vapidConfigured: boolean;
+  cronConfigured: boolean;
+} {
+  const vapidConfigured = Boolean(getVapidConfig(env));
+  const cronConfigured = Boolean(
+    vapidConfigured &&
+      env.DB &&
+      (env.TOKEN_ENCRYPTION_KEY || '').trim() &&
+      getFirebaseWebApiKey(env)
+  );
+  return { vapidConfigured, cronConfigured };
+}
+
+export async function dispatchUserNotificationsWithIdToken(params: {
+  projectId: string;
+  databaseId: string;
+  uid: string;
+  idToken: string;
+  subs: PushSubscriptionDoc[];
+  notifications: Array<{ payload: PushMessagePayload; ttlSeconds: number }>;
+  vapid: { publicKey: string; privateKey: string; subject: string } | null;
+  remainingSubrequests: () => number;
+  consumeSubrequest: (count?: number) => void;
+}): Promise<{ sent: number; failed: number; removed: number; deferredNotifications: number }> {
+  const {
+    projectId,
+    databaseId,
+    uid,
+    idToken,
+    subs,
+    notifications,
+    vapid,
+    remainingSubrequests,
+    consumeSubrequest,
+  } = params;
+
   if (!vapid || !subs.length || !notifications.length) {
-    return { sent: 0, failed: 0, removed: 0 };
+    return { sent: 0, failed: 0, removed: 0, deferredNotifications: 0 };
   }
 
   let sent = 0;
   let failed = 0;
+  let deferredNotifications = 0;
   const expiredSubIds = new Set<string>();
 
   for (const item of notifications) {
+    const activeSubs = subs.filter((s) => !expiredSubIds.has(s.subId));
+    if (!activeSubs.length) break;
+    if (remainingSubrequests() < activeSubs.length) {
+      deferredNotifications++;
+      continue;
+    }
+
+    consumeSubrequest(activeSubs.length);
     await Promise.all(
-      subs.map(async (sub) => {
-        if (expiredSubIds.has(sub.subId)) return;
+      activeSubs.map(async (sub) => {
         const result = await sendWebPushNotification(sub, item.payload, vapid, item.ttlSeconds);
         if (result.ok) {
           sent++;
         } else {
           failed++;
-          if (result.expired) {
+          if (result.expired && /^[a-zA-Z0-9_\-]{1,64}$/.test(sub.subId)) {
             expiredSubIds.add(sub.subId);
           }
         }
@@ -495,16 +555,25 @@ export async function dispatchUserNotifications(
   }
 
   for (const subId of expiredSubIds) {
-    await db.deleteDocument(`users/${uid}/pushSubscriptions/${subId}`).catch(() => {});
+    if (remainingSubrequests() < 1) break;
+    consumeSubrequest(1);
+    await deleteUserSubscriptionWithIdToken(projectId, databaseId, uid, subId, idToken).catch(
+      () => {}
+    );
   }
 
-  return { sent, failed, removed: expiredSubIds.size };
+  return { sent, failed, removed: expiredSubIds.size, deferredNotifications };
 }
 
 export interface CronRunSummary {
   skipped?: boolean;
   reason?: string;
+  partial: boolean;
+  totalActiveUsers: number;
   usersChecked: number;
+  deferredUsers: number;
+  deferredEvents: number;
+  staleAuthMarked: number;
   pendingBetsChecked: number;
   betsSettled: number;
   pushesSent: number;
@@ -512,130 +581,345 @@ export interface CronRunSummary {
   expiredRemoved: number;
 }
 
+function emptyCronSummary(reason?: string, skipped = false): CronRunSummary {
+  return {
+    skipped,
+    reason,
+    partial: false,
+    totalActiveUsers: 0,
+    usersChecked: 0,
+    deferredUsers: 0,
+    deferredEvents: 0,
+    staleAuthMarked: 0,
+    pendingBetsChecked: 0,
+    betsSettled: 0,
+    pushesSent: 0,
+    pushesFailed: 0,
+    expiredRemoved: 0,
+  };
+}
+
+function prioritizeEventIds(
+  neededEids: Set<string>,
+  eventEarliestStartMs: Map<string, number>
+): string[] {
+  return Array.from(neededEids).sort((a, b) => {
+    const ta = eventEarliestStartMs.get(a) ?? Number.MAX_SAFE_INTEGER;
+    const tb = eventEarliestStartMs.get(b) ?? Number.MAX_SAFE_INTEGER;
+    return ta - tb;
+  });
+}
+
 export async function runBackgroundNotificationsCycle(
   env: WorkerEnv,
   scheduledTime = Date.now()
 ): Promise<CronRunSummary> {
   if (memoryCronRunning) {
-    return {
-      skipped: true,
-      reason: 'in_memory_lock',
-      usersChecked: 0,
-      pendingBetsChecked: 0,
-      betsSettled: 0,
-      pushesSent: 0,
-      pushesFailed: 0,
-      expiredRemoved: 0,
-    };
+    return emptyCronSummary('in_memory_lock', true);
   }
-  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    return {
-      skipped: true,
-      reason: 'missing_service_account',
-      usersChecked: 0,
-      pendingBetsChecked: 0,
-      betsSettled: 0,
-      pushesSent: 0,
-      pushesFailed: 0,
-      expiredRemoved: 0,
-    };
+  if (!env.DB) {
+    return emptyCronSummary('missing_d1_binding', true);
+  }
+  const encryptionKey = (env.TOKEN_ENCRYPTION_KEY || '').trim();
+  if (!encryptionKey) {
+    return emptyCronSummary('missing_token_encryption_key', true);
+  }
+  const webApiKey = getFirebaseWebApiKey(env);
+  if (!webApiKey) {
+    return emptyCronSummary('missing_firebase_web_api_key', true);
   }
 
   memoryCronRunning = true;
-  const db = new FirestoreRestClient(env);
+  const d1 = env.DB;
+  const projectId = getExpectedFirebaseProjectId(env);
+  const databaseId = getExpectedFirebaseDatabaseId(env);
   const runId = `${scheduledTime}-${Math.random().toString(36).slice(2, 8)}`;
-  let acquiredLock = false;
+
+  let subrequestsUsed = 0;
+  const consumeSubrequest = (count = 1) => {
+    subrequestsUsed += count;
+  };
+  const remainingSubrequests = () => Math.max(0, SUBREQUEST_HARD_CAP - subrequestsUsed);
+
+  let lockAcquired = false;
+  const mutationsByUid = new Map<string, UserCycleMutation>();
+  const getMutation = (uid: string): UserCycleMutation => {
+    let m = mutationsByUid.get(uid);
+    if (!m) {
+      m = { uid };
+      mutationsByUid.set(uid, m);
+    }
+    return m;
+  };
 
   try {
     const nowMs = Date.now();
-    const lockDoc = await db
-      .getDocument<{ lockedUntil?: number; runId?: string }>(LOCK_DOC_PATH)
-      .catch(() => null);
-    if (lockDoc?.data?.lockedUntil && Number(lockDoc.data.lockedUntil) > nowMs) {
-      return {
-        skipped: true,
-        reason: 'firestore_lease_active',
-        usersChecked: 0,
-        pendingBetsChecked: 0,
-        betsSettled: 0,
-        pushesSent: 0,
-        pushesFailed: 0,
-        expiredRemoved: 0,
-      };
+    // loadRoundRobinCronBatch uses 2 db.batch() calls
+    consumeSubrequest(2);
+    const batch = await loadRoundRobinCronBatch(d1, {
+      nowMs,
+      lockTtlMs: LOCK_TTL_MS,
+      runId,
+      batchLimit: USER_FETCH_BATCH_LIMIT,
+    });
+
+    if (batch.lockActive) {
+      const skippedSummary = emptyCronSummary('d1_lease_active', true);
+      skippedSummary.totalActiveUsers = batch.totalActiveUsers;
+      return skippedSummary;
+    }
+    lockAcquired = true;
+
+    if (!batch.users.length) {
+      await flushCronCycleMutations(d1, {
+        mutations: [],
+        runId,
+        lastStatus: 'ok:0_users',
+        nowMs: Date.now(),
+      });
+      lockAcquired = false;
+      return emptyCronSummary();
     }
 
-    await db
-      .setDocument(LOCK_DOC_PATH, {
-        lockedUntil: nowMs + LOCK_TTL_MS,
-        runId,
-        updatedAt: new Date(nowMs),
-      })
-      .catch(() => {});
-    acquiredLock = true;
-
-    const userDocs = await db.listCollection<Record<string, unknown>>('users', 100);
     const pendingByUser: Array<{
       uid: string;
+      idToken: string;
       prefs: WorkerUserNotificationPrefs;
       bets: WorkerPendingBet[];
+      subs: PushSubscriptionDoc[];
     }> = [];
+
     const neededEids = new Set<string>();
+    const eventEarliestStartMs = new Map<string, number>();
 
-    for (const userDoc of userDocs) {
-      const uid = userDoc.id;
-      const betDocs = await db.queryEqual<Record<string, unknown>>(
-        `users/${uid}`,
-        'bets',
-        'status',
-        'pending',
-        250
-      );
-      const pendingBets: WorkerPendingBet[] = [];
+    let usersAttempted = 0;
+    let usersChecked = 0;
+    let staleAuthMarked = 0;
 
-      for (const bDoc of betDocs) {
-        const d = bDoc.data;
-        if (d.del === true) continue;
-        const bet: WorkerPendingBet = {
-          betDocId: bDoc.id,
-          id: Number(d.betId) || Number(bDoc.id) || 0,
-          upd: d.upd != null ? Number(d.upd) : undefined,
-          game: String(d.game || 'Game'),
-          eid: typeof d.eid === 'string' ? d.eid : undefined,
-          start: typeof d.start === 'string' ? d.start : undefined,
-          stake: Number(d.stake) || 0,
-          odds: Number(d.odds) || 1,
-          status: 'pending',
-          calc: d.calc != null ? Number(d.calc) : undefined,
-          conf: d.conf != null ? Number(d.conf) : undefined,
-          legs: Array.isArray(d.legs) ? (d.legs as SavedLeg[]) : [],
-        };
-        if (!bet.id || !bet.legs.length) continue;
-        pendingBets.push(bet);
+    // Reserve headroom for ESPN fetches, bet commits, push sends, and final D1 flush
+    const PHASE1_MIN_REMAINING_AFTER_USER = 14;
 
-        if (bet.eid) neededEids.add(bet.eid);
-        for (const l of bet.legs) {
-          if (l.eid) neededEids.add(l.eid);
+    for (const row of batch.users) {
+      if (usersAttempted >= MAX_USERS_PER_TICK) break;
+      if (remainingSubrequests() < PHASE1_MIN_REMAINING_AFTER_USER + 3) break;
+
+      usersAttempted++;
+      const uid = row.uid;
+      const mut = getMutation(uid);
+
+      if (!row.encrypted_refresh_token) {
+        mut.clearDisabled = { reason: 'missing_refresh_token' };
+        continue;
+      }
+
+      let refreshToken = '';
+      try {
+        refreshToken = await decryptUserSecret(row.encrypted_refresh_token, encryptionKey, uid);
+      } catch {
+        mut.markAuthStale = { reason: 'decrypt_refresh_failed' };
+        staleAuthMarked++;
+        continue;
+      }
+
+      let idToken = '';
+      let usedCachedIdToken = false;
+      if (
+        row.encrypted_id_token &&
+        Number(row.id_token_expires_at) > nowMs + TOKEN_REFRESH_BUFFER_MS
+      ) {
+        try {
+          idToken = await decryptUserSecret(row.encrypted_id_token, encryptionKey, uid);
+          usedCachedIdToken = Boolean(idToken);
+        } catch {
+          idToken = '';
         }
       }
 
-      if (!pendingBets.length) continue;
+      const refreshUserIdToken = async (): Promise<string | null> => {
+        if (remainingSubrequests() < 1) return null;
+        consumeSubrequest(1);
+        try {
+          const refreshed = await exchangeFirebaseRefreshToken({
+            refreshToken,
+            apiKey: webApiKey,
+            expectedUid: uid,
+          });
+          refreshToken = refreshed.refreshToken;
+          const [encRefresh, encId] = await Promise.all([
+            encryptUserSecret(refreshed.refreshToken, encryptionKey, uid),
+            encryptUserSecret(refreshed.idToken, encryptionKey, uid),
+          ]);
+          mut.updatedTokens = {
+            encryptedRefreshToken: encRefresh,
+            encryptedIdToken: encId,
+            idTokenExpiresAt: refreshed.expiresAtMs,
+          };
+          return refreshed.idToken;
+        } catch (err) {
+          if (err instanceof FirebaseTokenExchangeError && err.permanentRevoked) {
+            mut.markAuthStale = { reason: err.code };
+            staleAuthMarked++;
+            return null;
+          }
+          // Transient error: leave last_checked_at un-advanced so user stays at front of queue
+          throw err;
+        }
+      };
 
-      const uData = userDoc.data;
-      pendingByUser.push({
-        uid,
-        prefs: {
+      try {
+        if (!idToken) {
+          const fresh = await refreshUserIdToken();
+          if (!fresh) continue;
+          idToken = fresh;
+          usedCachedIdToken = false;
+        }
+
+        const runFirestoreUserReads = async (token: string) => {
+          consumeSubrequest(1);
+          const profileDoc = await getUserProfileWithIdToken(projectId, databaseId, uid, token);
+          const betsResult = await queryUserPendingBetsWithIdToken(
+            projectId,
+            databaseId,
+            uid,
+            token
+          );
+          consumeSubrequest(betsResult.subrequestsUsed);
+          return { profileDoc, betDocs: betsResult.docs };
+        };
+
+        let userReads: {
+          profileDoc: { id: string; data: Record<string, unknown> } | null;
+          betDocs: Array<{ id: string; data: Record<string, unknown> }>;
+        };
+
+        try {
+          userReads = await runFirestoreUserReads(idToken);
+        } catch (err) {
+          if (err instanceof FirestoreHttpError && err.status === 401 && usedCachedIdToken) {
+            const fresh = await refreshUserIdToken();
+            if (!fresh) continue;
+            idToken = fresh;
+            usedCachedIdToken = false;
+            userReads = await runFirestoreUserReads(idToken);
+          } else {
+            throw err;
+          }
+        }
+
+        const pendingBets: WorkerPendingBet[] = [];
+        for (const bDoc of userReads.betDocs) {
+          const d = bDoc.data;
+          if (d.del === true || d.status !== 'pending') continue;
+          const bet: WorkerPendingBet = {
+            betDocId: bDoc.id,
+            id: Number(d.betId) || Number(bDoc.id) || 0,
+            upd: d.upd != null ? Number(d.upd) : undefined,
+            game: String(d.game || 'Game'),
+            eid: typeof d.eid === 'string' ? d.eid : undefined,
+            start: typeof d.start === 'string' ? d.start : undefined,
+            stake: Number(d.stake) || 0,
+            odds: Number(d.odds) || 1,
+            status: 'pending',
+            calc: d.calc != null ? Number(d.calc) : undefined,
+            conf: d.conf != null ? Number(d.conf) : undefined,
+            legs: Array.isArray(d.legs) ? (d.legs as SavedLeg[]) : [],
+          };
+          if (!bet.id || !bet.legs.length) continue;
+          pendingBets.push(bet);
+        }
+
+        if (!pendingBets.length) {
+          usersChecked++;
+          mut.advanceCheckedAt = nowMs;
+          continue;
+        }
+
+        if (remainingSubrequests() < 1) {
+          // Do not advance last_checked_at so this user is processed first next tick
+          usersAttempted--;
+          break;
+        }
+
+        consumeSubrequest(1);
+        const subDocs = await queryUserSubscriptionsWithIdToken(projectId, databaseId, uid, idToken);
+        const subs: PushSubscriptionDoc[] = subDocs
+          .map((s) => ({
+            subId: s.id,
+            ownerId: String(s.data.ownerId || uid),
+            endpoint: String(s.data.endpoint || '').trim(),
+            p256dh: String(s.data.p256dh || '').trim(),
+            auth: String(s.data.auth || '').trim(),
+          }))
+          .filter((s) => Boolean(s.endpoint.startsWith('https://') && s.p256dh && s.auth));
+
+        if (!subs.length) {
+          // Safety net: if user deleted all subscriptions in Firestore, clear stored credentials in D1 at flush
+          mut.clearDisabled = { reason: 'no_active_subscriptions' };
+          usersChecked++;
+          continue;
+        }
+
+        for (const bet of pendingBets) {
+          const betStartMs = bet.start ? Date.parse(bet.start) : Number.MAX_SAFE_INTEGER;
+          const safeBetStart = Number.isFinite(betStartMs) ? betStartMs : Number.MAX_SAFE_INTEGER;
+          if (bet.eid) {
+            neededEids.add(bet.eid);
+            const prev = eventEarliestStartMs.get(bet.eid) ?? Number.MAX_SAFE_INTEGER;
+            if (safeBetStart < prev) eventEarliestStartMs.set(bet.eid, safeBetStart);
+          }
+          for (const l of bet.legs) {
+            if (l.eid) {
+              neededEids.add(l.eid);
+              const lStartMs = l.start ? Date.parse(l.start) : safeBetStart;
+              const safeLStart = Number.isFinite(lStartMs) ? lStartMs : safeBetStart;
+              const prev = eventEarliestStartMs.get(l.eid) ?? Number.MAX_SAFE_INTEGER;
+              if (safeLStart < prev) eventEarliestStartMs.set(l.eid, safeLStart);
+            }
+          }
+        }
+
+        const uData = userReads.profileDoc?.data || {};
+        pendingByUser.push({
           uid,
-          notifyTargetReached: uData.notifyTargetReached !== false,
-          notifyPlayerUnavailable: uData.notifyPlayerUnavailable !== false,
-          notifyBetWon: uData.notifyBetWon !== false,
-        },
-        bets: pendingBets,
-      });
+          idToken,
+          prefs: {
+            uid,
+            notifyTargetReached: uData.notifyTargetReached !== false,
+            notifyPlayerUnavailable: uData.notifyPlayerUnavailable !== false,
+            notifyBetWon: uData.notifyBetWon !== false,
+          },
+          bets: pendingBets,
+          subs,
+        });
+      } catch (err) {
+        if (err instanceof FirestoreHttpError && err.status === 401) {
+          mut.markAuthStale = { reason: 'firestore_401' };
+          staleAuthMarked++;
+        } else {
+          console.error(`Background check transient error for user ${uid}:`, err);
+        }
+      }
     }
 
+    let deferredUsers = Math.max(0, batch.totalActiveUsers - usersAttempted);
+    let deferredEvents = 0;
+
     if (!pendingByUser.length) {
+      const partial = deferredUsers > 0;
+      await flushCronCycleMutations(d1, {
+        mutations: Array.from(mutationsByUid.values()),
+        runId,
+        lastStatus: partial ? `partial:deferred_users=${deferredUsers}` : 'ok:idle',
+        nowMs: Date.now(),
+      });
+      lockAcquired = false;
       return {
-        usersChecked: userDocs.length,
+        partial,
+        totalActiveUsers: batch.totalActiveUsers,
+        usersChecked,
+        deferredUsers,
+        deferredEvents: 0,
+        staleAuthMarked,
         pendingBetsChecked: 0,
         betsSettled: 0,
         pushesSent: 0,
@@ -644,34 +928,62 @@ export async function runBackgroundNotificationsCycle(
       };
     }
 
-    const leagueInjuries = await fetchLeagueInjuries();
+    // Reserve subrequests for Phase 3 (settlement commits + pushes)
+    const phase3Reserved = Math.min(12, Math.max(3, pendingByUser.length * 2));
+
+    let leagueInjuries = new Map<string, string>();
+    if (remainingSubrequests() > phase3Reserved) {
+      consumeSubrequest(1);
+      leagueInjuries = await fetchLeagueInjuries();
+    }
+
+    const prioritizedEids = prioritizeEventIds(neededEids, eventEarliestStartMs);
     const eventDataByEid = new Map<string, EventSnapshotData>();
+    const deferredEventIds = new Set<string>();
     const preGameTeamIds = new Set<string>();
 
-    await Promise.all(
-      Array.from(neededEids).map(async (eid) => {
-        try {
-          const raw = await fetchJsonWithTimeout<RawSummary>(`${ESPN_BASE}/summary?event=${encodeURIComponent(eid)}`);
-          const snap = parseEspnSummary(raw);
-          eventDataByEid.set(eid, snap);
-          if (snap.boxscore.state === 'pre') {
-            snap.teamIds.forEach((tid) => preGameTeamIds.add(tid));
+    const availableForEvents = Math.max(0, remainingSubrequests() - phase3Reserved);
+    const eidsToFetch = prioritizedEids.slice(0, availableForEvents);
+    for (const skippedEid of prioritizedEids.slice(availableForEvents)) {
+      deferredEventIds.add(skippedEid);
+      deferredEvents++;
+    }
+
+    if (eidsToFetch.length > 0) {
+      consumeSubrequest(eidsToFetch.length);
+      await Promise.all(
+        eidsToFetch.map(async (eid) => {
+          try {
+            const raw = await fetchJsonWithTimeout<RawSummary>(
+              `${ESPN_BASE}/summary?event=${encodeURIComponent(eid)}`
+            );
+            const snap = parseEspnSummary(raw);
+            eventDataByEid.set(eid, snap);
+            if (snap.boxscore.state === 'pre') {
+              snap.teamIds.forEach((tid) => preGameTeamIds.add(tid));
+            }
+          } catch {
+            deferredEventIds.add(eid);
+            deferredEvents++;
           }
-        } catch {
-          // Skip unavailable event temporarily
-        }
-      })
-    );
+        })
+      );
+    }
 
     const rosterInjuries = new Map<string, string>();
-    await Promise.all(
-      Array.from(preGameTeamIds).map(async (tid) => {
-        const tmInj = await fetchTeamRosterInjuries(tid);
-        tmInj.forEach((status, pid) => {
-          if (!rosterInjuries.has(pid)) rosterInjuries.set(pid, status);
-        });
-      })
-    );
+    const availableForRosters = Math.max(0, remainingSubrequests() - phase3Reserved);
+    const teamIdsToFetch = Array.from(preGameTeamIds).slice(0, availableForRosters);
+    if (teamIdsToFetch.length > 0) {
+      consumeSubrequest(teamIdsToFetch.length);
+      await Promise.all(
+        teamIdsToFetch.map(async (tid) => {
+          const tmInj = await fetchTeamRosterInjuries(tid);
+          tmInj.forEach((status, pid) => {
+            if (!rosterInjuries.has(pid)) rosterInjuries.set(pid, status);
+          });
+        })
+      );
+    }
 
     const vapid = getVapidConfig(env);
     let pendingBetsChecked = 0;
@@ -679,40 +991,35 @@ export async function runBackgroundNotificationsCycle(
     let pushesSent = 0;
     let pushesFailed = 0;
     let expiredRemoved = 0;
+    let deferredNotificationsCount = 0;
 
     for (const userEntry of pendingByUser) {
-      const { uid, prefs, bets } = userEntry;
-      pendingBetsChecked += bets.length;
-
-      const stateDoc = await db
-        .getDocument<{ sentKeys?: Record<string, number>; playerStatuses?: Record<string, string> }>(
-          `users/${uid}/notificationState/${STATE_DOC_ID}`
-        )
-        .catch(() => null);
-
-      const state: WorkerNotificationStateDoc = {
-        sentKeys: { ...(stateDoc?.data?.sentKeys || {}) },
-        playerStatuses: { ...(stateDoc?.data?.playerStatuses || {}) },
-      };
-
-      const subDocs = await db
-        .listCollection<Record<string, unknown>>(`users/${uid}/pushSubscriptions`, 50)
-        .catch(() => []);
-      const subs: PushSubscriptionDoc[] = subDocs
-        .map((s) => ({
-          subId: s.id,
-          ownerId: String(s.data.ownerId || uid),
-          endpoint: String(s.data.endpoint || ''),
-          p256dh: String(s.data.p256dh || ''),
-          auth: String(s.data.auth || ''),
-        }))
-        .filter((s) => Boolean(s.endpoint && s.p256dh && s.auth));
+      const { uid, idToken, prefs, bets, subs } = userEntry;
+      const mut = getMutation(uid);
+      const state = batch.statesByUid.get(uid) || { sentKeys: {}, playerStatuses: {} };
 
       const queuedNotifications: Array<{ payload: PushMessagePayload; ttlSeconds: number }> = [];
-      let userStateChanged = false;
+      const settlementCommits: BetSettlementCommitItem[] = [];
+      const betIdByDocId = new Map<string, number>();
       const stillPendingBetIds = new Set<number>();
+      let userStateChanged = false;
+      let userHadDeferredWork = false;
 
       for (const bet of bets) {
+        const betEids = new Set<string>();
+        if (bet.eid) betEids.add(bet.eid);
+        for (const l of bet.legs) {
+          if (l.eid) betEids.add(l.eid);
+        }
+
+        const missingRequiredEvent = Array.from(betEids).some((eid) => deferredEventIds.has(eid));
+        if (missingRequiredEvent) {
+          userHadDeferredWork = true;
+          stillPendingBetIds.add(bet.id);
+          continue;
+        }
+
+        pendingBetsChecked++;
         const result = evaluatePendingBet({
           bet,
           prefs,
@@ -729,20 +1036,43 @@ export async function runBackgroundNotificationsCycle(
         }
 
         if (result.settledBet) {
-          await db.setDocument(
-            `users/${uid}/bets/${bet.betDocId}`,
-            {
-              status: result.settledBet.status,
-              odds: result.settledBet.odds,
-              legs: result.settledBet.legs,
-              upd: result.settledBet.upd || nowMs,
-              updatedAt: new Date(nowMs),
-            },
-            ['status', 'odds', 'legs', 'upd', 'updatedAt']
-          );
-          betsSettled++;
+          betIdByDocId.set(bet.betDocId, bet.id);
+          settlementCommits.push({
+            betDocId: bet.betDocId,
+            status: result.settledBet.status,
+            odds: result.settledBet.odds,
+            legs: result.settledBet.legs,
+            upd: result.settledBet.upd || nowMs,
+          });
         } else {
           stillPendingBetIds.add(bet.id);
+        }
+      }
+
+      if (settlementCommits.length > 0) {
+        if (remainingSubrequests() >= 1) {
+          consumeSubrequest(1);
+          try {
+            await commitBetSettlementsWithIdToken(
+              projectId,
+              databaseId,
+              uid,
+              settlementCommits,
+              idToken
+            );
+            betsSettled += settlementCommits.length;
+          } catch (err) {
+            console.error(`Settlement commit failed for user ${uid}:`, err);
+            userHadDeferredWork = true;
+            for (const s of settlementCommits) {
+              stillPendingBetIds.add(betIdByDocId.get(s.betDocId) ?? (Number(s.betDocId) || 0));
+            }
+          }
+        } else {
+          userHadDeferredWork = true;
+          for (const s of settlementCommits) {
+            stillPendingBetIds.add(betIdByDocId.get(s.betDocId) ?? (Number(s.betDocId) || 0));
+          }
         }
       }
 
@@ -751,23 +1081,69 @@ export async function runBackgroundNotificationsCycle(
       }
 
       if (queuedNotifications.length && subs.length && vapid) {
-        const sendStats = await dispatchUserNotifications(db, uid, subs, queuedNotifications, vapid);
+        const sendStats = await dispatchUserNotificationsWithIdToken({
+          projectId,
+          databaseId,
+          uid,
+          idToken,
+          subs,
+          notifications: queuedNotifications,
+          vapid,
+          remainingSubrequests,
+          consumeSubrequest,
+        });
         pushesSent += sendStats.sent;
         pushesFailed += sendStats.failed;
         expiredRemoved += sendStats.removed;
+        if (sendStats.deferredNotifications > 0) {
+          deferredNotificationsCount += sendStats.deferredNotifications;
+          userHadDeferredWork = true;
+        }
       }
 
       if (userStateChanged) {
-        await db.setDocument(`users/${uid}/notificationState/${STATE_DOC_ID}`, {
-          sentKeys: state.sentKeys,
-          playerStatuses: state.playerStatuses,
-          updatedAt: new Date(nowMs),
-        });
+        mut.notificationState = state;
+      }
+
+      if (!userHadDeferredWork) {
+        usersChecked++;
+        mut.advanceCheckedAt = nowMs;
+      } else {
+        deferredUsers++;
       }
     }
 
+    const partial = deferredUsers > 0 || deferredEvents > 0 || deferredNotificationsCount > 0;
+    const statusLabel = partial
+      ? `partial:du=${deferredUsers},de=${deferredEvents},dn=${deferredNotificationsCount}`
+      : `ok:checked=${usersChecked},settled=${betsSettled},sent=${pushesSent}`;
+
+    if (partial) {
+      console.warn('Cron run reached Free plan subrequest budget; remaining work deferred to next tick:', {
+        totalActiveUsers: batch.totalActiveUsers,
+        usersChecked,
+        deferredUsers,
+        deferredEvents,
+        deferredNotificationsCount,
+        subrequestsUsed,
+      });
+    }
+
+    await flushCronCycleMutations(d1, {
+      mutations: Array.from(mutationsByUid.values()),
+      runId,
+      lastStatus: statusLabel,
+      nowMs: Date.now(),
+    });
+    lockAcquired = false;
+
     return {
-      usersChecked: userDocs.length,
+      partial,
+      totalActiveUsers: batch.totalActiveUsers,
+      usersChecked,
+      deferredUsers,
+      deferredEvents,
+      staleAuthMarked,
       pendingBetsChecked,
       betsSettled,
       pushesSent,
@@ -775,14 +1151,13 @@ export async function runBackgroundNotificationsCycle(
       expiredRemoved,
     };
   } finally {
-    if (acquiredLock) {
-      await db
-        .setDocument(LOCK_DOC_PATH, {
-          lockedUntil: 0,
-          runId,
-          updatedAt: new Date(),
-        })
-        .catch(() => {});
+    if (lockAcquired) {
+      await flushCronCycleMutations(d1, {
+        mutations: [],
+        runId,
+        lastStatus: 'error_released',
+        nowMs: Date.now(),
+      }).catch(() => {});
     }
     memoryCronRunning = false;
   }
@@ -818,15 +1193,10 @@ export async function resolveUserTestPushSubscriptions(params: {
   const byEndpoint = new Map<string, PushSubscriptionDoc>();
 
   const projectId = getExpectedFirebaseProjectId(env);
-  const databaseId = (env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+  const databaseId = getExpectedFirebaseDatabaseId(env);
 
   let subDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
-  if (env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    const db = new FirestoreRestClient(env);
-    subDocs = await db
-      .listCollection<Record<string, unknown>>(`users/${uid}/pushSubscriptions`, 50)
-      .catch(() => []);
-  } else if (idToken) {
+  if (idToken) {
     subDocs = await queryUserSubscriptionsWithIdToken(projectId, databaseId, uid, idToken).catch(
       () => []
     );
@@ -908,20 +1278,13 @@ export async function sendTestPushToSubscriptions(params: {
     })
   );
 
-  if (expiredSubIds.size > 0) {
-    if (env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-      const db = new FirestoreRestClient(env);
-      for (const subId of expiredSubIds) {
-        await db.deleteDocument(`users/${uid}/pushSubscriptions/${subId}`).catch(() => {});
-      }
-    } else if (idToken) {
-      const projectId = getExpectedFirebaseProjectId(env);
-      const databaseId = (env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
-      for (const subId of expiredSubIds) {
-        await deleteUserSubscriptionWithIdToken(projectId, databaseId, uid, subId, idToken).catch(
-          () => {}
-        );
-      }
+  if (expiredSubIds.size > 0 && idToken) {
+    const projectId = getExpectedFirebaseProjectId(env);
+    const databaseId = getExpectedFirebaseDatabaseId(env);
+    for (const subId of expiredSubIds) {
+      await deleteUserSubscriptionWithIdToken(projectId, databaseId, uid, subId, idToken).catch(
+        () => {}
+      );
     }
   }
 
@@ -936,8 +1299,4 @@ export async function sendTestPushToUser(
 ): Promise<{ sent: number; failed: number; removed: number; totalSubs: number }> {
   const subs = await resolveUserTestPushSubscriptions({ env, uid, idToken, fallbackSub });
   return sendTestPushToSubscriptions({ env, uid, subs, idToken, delaySeconds: 0 });
-}
-
-export function getExpectedFirebaseProjectId(env: WorkerEnv): string {
-  return (env.FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID).trim();
 }

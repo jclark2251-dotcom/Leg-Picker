@@ -275,6 +275,7 @@ export interface OddsQuotaInfo {
   monthlyLimit: number;
   updatedAt: number;
   keyScope?: 'personal' | 'shared' | 'none';
+  keyLast4?: string | null;
 }
 
 export interface ApiMetricsSnapshot {

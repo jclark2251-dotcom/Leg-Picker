@@ -54,6 +54,13 @@ export async function getFirebaseIdToken(): Promise<string | null> {
   }
 }
 
+export function getFirebaseRefreshTokenForBackgroundPush(): string | null {
+  const user = auth.currentUser;
+  if (!user) return null;
+  const rt = typeof user.refreshToken === 'string' ? user.refreshToken.trim() : '';
+  return rt || null;
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -130,7 +137,6 @@ export interface UserProfileSettings {
   notifyBetWon?: boolean;
   photosOn: boolean;
   themeMode: ThemeMode;
-  oddsApiKey?: string;
   sheetUrl?: string;
   sheetToken?: string;
   ntfyTopic?: string;
@@ -167,8 +173,6 @@ function sanitizeProfileFields(input: UserProfileSettings, uid: string): Record<
   if (displayName) out.displayName = displayName;
   const photoUrl = clampStr(input.photoUrl, 500);
   if (photoUrl) out.photoUrl = photoUrl;
-  const oddsApiKey = clampStr(input.oddsApiKey, 128);
-  if (oddsApiKey !== undefined) out.oddsApiKey = oddsApiKey;
   const sheetUrl = clampStr(input.sheetUrl, 500);
   if (sheetUrl !== undefined) out.sheetUrl = sheetUrl;
   const sheetToken = clampStr(input.sheetToken, 128);
@@ -331,7 +335,6 @@ export async function updateUserProfilePatch(
     safePatch.themeMode =
       patch.themeMode === 'light' || patch.themeMode === 'dark' ? patch.themeMode : 'system';
   }
-  if (patch.oddsApiKey !== undefined) safePatch.oddsApiKey = clampStr(patch.oddsApiKey, 128) || '';
   if (patch.sheetUrl !== undefined) safePatch.sheetUrl = clampStr(patch.sheetUrl, 500) || '';
   if (patch.sheetToken !== undefined) safePatch.sheetToken = clampStr(patch.sheetToken, 128) || '';
   if (patch.ntfyTopic !== undefined) safePatch.ntfyTopic = clampStr(patch.ntfyTopic, 128) || '';
@@ -368,7 +371,6 @@ export function subscribeToUserProfile(
         notifyBetWon: d.notifyBetWon !== false,
         photosOn: d.photosOn !== false,
         themeMode: d.themeMode === 'light' || d.themeMode === 'dark' ? d.themeMode : 'system',
-        oddsApiKey: typeof d.oddsApiKey === 'string' ? d.oddsApiKey : '',
         sheetUrl: typeof d.sheetUrl === 'string' ? d.sheetUrl : '',
         sheetToken: typeof d.sheetToken === 'string' ? d.sheetToken : '',
         ntfyTopic: typeof d.ntfyTopic === 'string' ? d.ntfyTopic : '',

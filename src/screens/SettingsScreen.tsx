@@ -54,6 +54,8 @@ interface SettingsScreenProps {
   onExportShadowLog: () => void;
   onOpenResearch: () => void;
   onUpdateDailyBudget: (limit: number) => void;
+  onSaveOddsKey: (apiKey: string) => Promise<void>;
+  onRemoveOddsKey: () => Promise<void>;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({

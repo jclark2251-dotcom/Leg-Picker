@@ -66,7 +66,7 @@
         },
         "oddsApiKey": {
           "type": "string",
-          "description": "Deprecated client field retained only for backwards compatibility.",
+          "description": "User-supplied personal key for The Odds API, stored privately in the user's profile and accessed via authenticated server proxy routes.",
           "maxLength": 128
         },
         "sheetUrl": {

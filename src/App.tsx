@@ -47,6 +47,8 @@ import {
   applyBookmakerPrices,
   fetchEventOdds,
   fetchOddsServerStatus,
+  removeUserOddsApiKey,
+  saveUserOddsApiKey,
   syncClosingPricesForEvents,
   syncWatchGamesAndShadowLogs,
   updateDailyOddsBudgetServer,
@@ -100,10 +102,12 @@ import {
   disableBackgroundPush,
   enableBackgroundPush,
   fetchVapidConfig,
+  flushPendingPushUnregister,
   getCurrentPushSubscription,
   getPushEnvironmentState,
   sendBackgroundPushTest,
   syncExistingPushSubscription,
+  unregisterBackgroundOnSignOut,
 } from './lib/push';
 import {
   batchUpsertUserBetsToCloud,
@@ -396,19 +400,25 @@ export default function App() {
         void fetchVapidConfig().then((cfg) => {
           if (!cancelled) setPushServerConfigured(cfg.configured);
         });
-        void getCurrentPushSubscription().then((sub) => {
+        void (async () => {
+          const flushed = await flushPendingPushUnregister(uid);
+          if (cancelled) return;
+          if (flushed) {
+            void refreshPushState();
+          }
+          const sub = await getCurrentPushSubscription();
           if (cancelled) return;
           setPushSubscribed(Boolean(sub));
           if (sub) {
             void syncExistingPushSubscription(uid);
           }
-        });
+        })();
         void fetchOddsServerStatus().then((st) => {
           if (cancelled) return;
           setOddsServerConfigured(st.configured);
           if (st.quota) setOddsQuota(st.quota);
           const seenKey = `lp_odds_setup_seen_${uid}`;
-          if (st.quota?.keyScope === 'personal') {
+          if (st.configured || st.quota?.keyScope === 'personal') {
             try {
               localStorage.setItem(seenKey, '1');
             } catch {
@@ -545,15 +555,36 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const uid = authUser?.uid;
+    if (!uid) return;
+    const onOnline = () => {
+      void flushPendingPushUnregister(uid);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [authUser?.uid]);
+
   const handleSignOut = async () => {
     setAuthLoading(true);
     setAuthError('');
     setBiometricError('');
     try {
+      let unregistered = true;
+      if (authUser?.uid) {
+        const res = await unregisterBackgroundOnSignOut(authUser.uid);
+        unregistered = res.unregistered;
+        setPushSubscribed(false);
+        setPushTestScheduledFor(null);
+      }
       await signOutUser();
       setAppLocked(false);
       setAuthOpen(false);
-      setSyncMsg('Signed out.');
+      setSyncMsg(
+        unregistered
+          ? 'Signed out.'
+          : 'Signed out locally. Could not reach the server to deactivate background alerts while offline.'
+      );
     } catch (e) {
       setAuthError((e as Error)?.message || 'Could not sign out');
     } finally {
@@ -654,6 +685,35 @@ export default function App() {
     if (bannerTimer.current) window.clearTimeout(bannerTimer.current);
     bannerTimer.current = window.setTimeout(() => setBannerState(null), 9000);
   }, []);
+
+  const handleSaveOddsKey = useCallback(
+    async (apiKey: string) => {
+      if (authUser) {
+        await ensureUserProfile(authUser, getLocalProfileDefaults());
+      }
+      const result = await saveUserOddsApiKey(apiKey);
+      setOddsServerConfigured(result.configured);
+      if (result.quota) setOddsQuota(result.quota);
+      if (authUser) {
+        try {
+          localStorage.setItem(`lp_odds_setup_seen_${authUser.uid}`, '1');
+        } catch {
+          // ignore storage errors
+        }
+      }
+      void refreshApiMetrics();
+      showToast('Personal Odds API key saved.');
+    },
+    [authUser, getLocalProfileDefaults, refreshApiMetrics, showToast]
+  );
+
+  const handleRemoveOddsKey = useCallback(async () => {
+    const result = await removeUserOddsApiKey();
+    setOddsServerConfigured(result.configured);
+    setOddsQuota(result.quota);
+    void refreshApiMetrics();
+    showToast('Personal Odds API key removed.');
+  }, [refreshApiMetrics, showToast]);
 
   // Games & Today's games
   const [dateStr, setDateStr] = useState<string>(() => auDay(new Date()));
@@ -2448,6 +2508,8 @@ export default function App() {
                   .then(() => refreshApiMetrics())
                   .catch((e) => showToast((e as Error).message || 'Could not update daily credit budget'));
               }}
+              onSaveOddsKey={handleSaveOddsKey}
+              onRemoveOddsKey={handleRemoveOddsKey}
             />
           );
         })()}

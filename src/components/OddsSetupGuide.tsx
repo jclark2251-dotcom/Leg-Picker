@@ -43,15 +43,19 @@ export const OddsSetupGuide: React.FC<OddsSetupGuideProps> = ({
         <li>
           {keyScope === 'personal' ? (
             <span>
-              Your personal key is active on the server. Keep your key private and never paste it into shared chats.
+              Your personal key is active on the server. Keep your key private and never paste it into browser code or shared chats.
             </span>
           ) : (
             <span>
-              Share the key securely with the app owner so they can link it to your sign-in email in server secrets (
-              <code className="font-mono-num text-[11px]">ODDS_API_KEYS</code>). Until then,{' '}
+              API keys are kept strictly server-side (never entered in the browser). Add{' '}
+              <code className="font-mono-num text-[11px]">ODDS_API_KEY</code> (shared) or{' '}
+              <code className="font-mono-num text-[11px]">ODDS_API_KEYS</code> (per-email mapping) in{' '}
+              <strong>Google AI Studio Secrets</strong> for preview or{' '}
+              <strong>Cloudflare Worker Secrets</strong> (<code className="font-mono-num text-[11px]">wrangler secret put</code>)
+              for deployment—or{' '}
               {keyScope === 'shared'
-                ? 'you use the shared server key or type Sportsbet odds by hand.'
-                : 'you can still type Sportsbet odds by hand on any leg.'}
+                ? 'use the shared server key / type Sportsbet odds by hand.'
+                : 'type Sportsbet odds by hand on any leg.'}
             </span>
           )}
         </li>

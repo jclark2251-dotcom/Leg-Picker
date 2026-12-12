@@ -1,8 +1,18 @@
 import {
   deletePushSubscriptionFromCloud,
   getFirebaseIdToken,
+  getFirebaseRefreshTokenForBackgroundPush,
   savePushSubscriptionToCloud,
 } from './firebase';
+
+const PENDING_UNREGISTER_KEY = 'lp_pending_push_unregister';
+
+interface PendingUnregisterRecord {
+  uid: string;
+  subId: string;
+  reason: 'disabled' | 'signout';
+  ts: number;
+}
 
 export interface PushEnvironmentState {
   supported: boolean;
@@ -127,11 +137,147 @@ async function persistBrowserSubscription(uid: string, sub: PushSubscription): P
   return subId;
 }
 
+function readPendingUnregister(): PendingUnregisterRecord | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PENDING_UNREGISTER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingUnregisterRecord>;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid) return null;
+    return {
+      uid: parsed.uid,
+      subId: typeof parsed.subId === 'string' ? parsed.subId : '',
+      reason: parsed.reason === 'signout' ? 'signout' : 'disabled',
+      ts: Number(parsed.ts) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingUnregister(record: PendingUnregisterRecord | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!record) {
+      window.localStorage.removeItem(PENDING_UNREGISTER_KEY);
+    } else {
+      window.localStorage.setItem(PENDING_UNREGISTER_KEY, JSON.stringify(record));
+    }
+  } catch {
+    // Ignore storage quota/privacy mode errors
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 5000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postUnregisterWithRetry(
+  idToken: string,
+  payload: { uid: string; subId?: string; reason: 'disabled' | 'signout'; unregisterAll?: boolean }
+): Promise<{ ok: boolean; status: number }> {
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/push/unregister',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        },
+        4500
+      );
+      lastStatus = res.status;
+      if (res.ok) {
+        return { ok: true, status: res.status };
+      }
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        return { ok: false, status: res.status };
+      }
+    } catch {
+      lastStatus = 0;
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  }
+  return { ok: false, status: lastStatus };
+}
+
+export async function flushPendingPushUnregister(uid: string): Promise<boolean> {
+  const pending = readPendingUnregister();
+  if (!pending || pending.uid !== uid) return false;
+  const idToken = await getFirebaseIdToken();
+  if (!idToken) return false;
+  const result = await postUnregisterWithRetry(idToken, {
+    uid,
+    subId: pending.subId,
+    reason: pending.reason,
+    unregisterAll: pending.reason === 'signout',
+  });
+  if (result.ok) {
+    writePendingUnregister(null);
+    return true;
+  }
+  return false;
+}
+
+async function registerBackgroundAuth(uid: string): Promise<void> {
+  const idToken = await getFirebaseIdToken();
+  const refreshToken = getFirebaseRefreshTokenForBackgroundPush();
+  if (!idToken || !refreshToken) {
+    throw new Error('Active sign-in session is required to enable background notifications.');
+  }
+  const res = await fetchWithTimeout(
+    '/api/push/register',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ uid, refreshToken }),
+    },
+    8000
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Could not register background notifications (${res.status}).`);
+  }
+  const pending = readPendingUnregister();
+  if (pending && pending.uid === uid) {
+    writePendingUnregister(null);
+  }
+}
+
 export async function syncExistingPushSubscription(uid: string): Promise<boolean> {
   try {
+    const pending = readPendingUnregister();
+    if (pending && pending.uid === uid) {
+      await flushPendingPushUnregister(uid);
+      return false;
+    }
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+      return false;
+    }
     const sub = await getCurrentPushSubscription();
     if (!sub) return false;
     await persistBrowserSubscription(uid, sub);
+    await registerBackgroundAuth(uid);
     return true;
   } catch {
     return false;
@@ -167,6 +313,7 @@ export async function enableBackgroundPush(uid: string): Promise<{ subId: string
 
   const expectedKey = urlBase64ToUint8Array(publicKey);
   let sub = await reg.pushManager.getSubscription();
+  const createdNewSub = !sub;
 
   // If existing subscription used an older applicationServerKey, replace it cleanly
   if (sub?.options?.applicationServerKey) {
@@ -185,15 +332,90 @@ export async function enableBackgroundPush(uid: string): Promise<{ subId: string
   }
 
   const subId = await persistBrowserSubscription(uid, sub);
+  try {
+    await registerBackgroundAuth(uid);
+  } catch (err) {
+    // Roll back partial opt-in so UI and Firestore never pretend background push is registered
+    await deletePushSubscriptionFromCloud(uid, subId).catch(() => {});
+    if (createdNewSub) {
+      await sub.unsubscribe().catch(() => {});
+    }
+    throw err;
+  }
   return { subId };
 }
 
 export async function disableBackgroundPush(uid: string): Promise<void> {
+  const idToken = await getFirebaseIdToken();
   const sub = await getCurrentPushSubscription();
-  if (!sub) return;
-  const subId = await computeSubId(sub.endpoint);
-  await sub.unsubscribe().catch(() => {});
-  await deletePushSubscriptionFromCloud(uid, subId);
+  const subId = sub ? await computeSubId(sub.endpoint) : '';
+
+  if (sub) {
+    await sub.unsubscribe().catch(() => {});
+  }
+  if (subId) {
+    await deletePushSubscriptionFromCloud(uid, subId).catch(() => {});
+  }
+
+  if (!idToken) {
+    writePendingUnregister({ uid, subId, reason: 'disabled', ts: Date.now() });
+    throw new Error('Signed-in session missing; background cleanup will finish when you sign back in.');
+  }
+
+  const res = await postUnregisterWithRetry(idToken, {
+    uid,
+    subId,
+    reason: 'disabled',
+  });
+  if (!res.ok) {
+    writePendingUnregister({ uid, subId, reason: 'disabled', ts: Date.now() });
+    throw new Error(
+      'This device was unsubscribed, but the server could not be reached. Background cleanup will retry automatically when back online.'
+    );
+  }
+
+  const pending = readPendingUnregister();
+  if (pending && pending.uid === uid) {
+    writePendingUnregister(null);
+  }
+}
+
+export async function unregisterBackgroundOnSignOut(
+  uid: string
+): Promise<{ unregistered: boolean }> {
+  const idToken = await getFirebaseIdToken();
+  const sub = await getCurrentPushSubscription();
+  const subId = sub ? await computeSubId(sub.endpoint) : '';
+
+  if (sub) {
+    await sub.unsubscribe().catch(() => {});
+  }
+  if (subId) {
+    await deletePushSubscriptionFromCloud(uid, subId).catch(() => {});
+  }
+
+  if (!idToken) {
+    writePendingUnregister({ uid, subId, reason: 'signout', ts: Date.now() });
+    return { unregistered: false };
+  }
+
+  const res = await postUnregisterWithRetry(idToken, {
+    uid,
+    subId,
+    reason: 'signout',
+    unregisterAll: true,
+  });
+
+  if (!res.ok) {
+    writePendingUnregister({ uid, subId, reason: 'signout', ts: Date.now() });
+    return { unregistered: false };
+  }
+
+  const pending = readPendingUnregister();
+  if (pending && pending.uid === uid) {
+    writePendingUnregister(null);
+  }
+  return { unregistered: true };
 }
 
 export interface BackgroundPushTestResult {

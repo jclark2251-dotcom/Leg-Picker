@@ -24,16 +24,44 @@ export interface WorkerDurableObjectNamespace {
   get(id: unknown): WorkerDurableObjectStub;
 }
 
+export interface WorkerD1Result<T = Record<string, unknown>> {
+  results?: T[];
+  success: boolean;
+  meta?: {
+    changes?: number;
+    rows_read?: number;
+    rows_written?: number;
+  };
+}
+
+export interface WorkerD1PreparedStatement {
+  bind(...values: unknown[]): WorkerD1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  run<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>>;
+  all<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>>;
+}
+
+export interface WorkerD1Database {
+  prepare(query: string): WorkerD1PreparedStatement;
+  batch<T = Record<string, unknown>>(
+    statements: WorkerD1PreparedStatement[]
+  ): Promise<Array<WorkerD1Result<T>>>;
+}
+
 export interface WorkerEnv {
   ASSETS: WorkerAssetsBinding;
+  DB?: WorkerD1Database;
   PUSH_TEST_SCHEDULER?: WorkerDurableObjectNamespace;
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_DATABASE_ID?: string;
-  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  FIREBASE_WEB_API_KEY?: string;
+  TOKEN_ENCRYPTION_KEY?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
   CRON_SECRET?: string;
+  ODDS_API_KEY?: string;
+  ODDS_API_KEYS?: string;
 }
 
 export interface WorkerExecutionContext {

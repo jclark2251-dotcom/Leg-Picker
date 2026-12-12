@@ -25,6 +25,13 @@
       "new_sqlite_classes": ["PushTestScheduler"]
     }
   ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "leg-picker-push",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
   "vars": {
     "FIREBASE_PROJECT_ID": "yodeling-spark-p8kj5",
     "FIREBASE_DATABASE_ID": "ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b",

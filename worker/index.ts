@@ -1,7 +1,23 @@
 import { DurableObject } from 'cloudflare:workers';
-import { verifyFirebaseIdToken } from './firestore';
+import { constantTimeEqual, encryptUserSecret } from './crypto';
+import { clearWorkerUserRegistration, upsertWorkerUserRegistration } from './d1';
 import {
+  getExpectedFirebaseDatabaseId,
   getExpectedFirebaseProjectId,
+  queryUserSubscriptionsWithIdToken,
+  verifyFirebaseIdToken,
+} from './firestore';
+import {
+  clearUserOddsKeyWorker,
+  fetchLiveOddsWorker,
+  getQuotaForKeyWorker,
+  OddsWorkerError,
+  resolveUserOddsKeyWorker,
+  TEAM_NAME_RE,
+  verifyAndSaveUserOddsKeyWorker,
+} from './odds';
+import {
+  getBackgroundCronReadiness,
   getVapidConfig,
   resolveUserTestPushSubscriptions,
   runBackgroundNotificationsCycle,
@@ -93,6 +109,20 @@ function parseDelaySeconds(raw: unknown): number {
   return Math.max(0, Math.min(MAX_TEST_DELAY_SECONDS, Math.round(n)));
 }
 
+async function readJsonBodySafe<T>(request: Request): Promise<Partial<T>> {
+  try {
+    const text = await request.text();
+    if (!text) return {};
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Partial<T>;
+    }
+  } catch {
+    // Ignore malformed body
+  }
+  return {};
+}
+
 export default {
   async fetch(
     request: Request,
@@ -103,9 +133,129 @@ export default {
 
     if (url.pathname === '/api/push/public-key' && request.method === 'GET') {
       const publicKey = (env.VAPID_PUBLIC_KEY || '').trim();
-      const configured = Boolean(getVapidConfig(env));
-      const cronConfigured = Boolean(configured && env.FIREBASE_SERVICE_ACCOUNT_JSON);
-      return jsonResponse({ publicKey, configured, cronConfigured });
+      const { vapidConfigured, cronConfigured } = getBackgroundCronReadiness(env);
+      return jsonResponse({
+        publicKey,
+        configured: vapidConfigured,
+        cronConfigured,
+      });
+    }
+
+    if (url.pathname === '/api/push/register' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        const body = await readJsonBodySafe<{ uid?: unknown; refreshToken?: unknown }>(request);
+
+        if (body.uid !== undefined && String(body.uid) !== decoded.uid) {
+          return jsonResponse({ error: 'Authenticated UID mismatch' }, 403);
+        }
+
+        const refreshToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+        if (!refreshToken || refreshToken.length > 4096) {
+          return jsonResponse({ error: 'Valid Firebase refresh token is required' }, 400);
+        }
+
+        if (!env.DB) {
+          return jsonResponse({ error: 'Cloudflare D1 binding (DB) is not configured' }, 500);
+        }
+        const encryptionKey = (env.TOKEN_ENCRYPTION_KEY || '').trim();
+        if (!encryptionKey) {
+          return jsonResponse({ error: 'TOKEN_ENCRYPTION_KEY secret is not configured' }, 500);
+        }
+
+        const [encryptedRefreshToken, encryptedIdToken] = await Promise.all([
+          encryptUserSecret(refreshToken, encryptionKey, decoded.uid),
+          encryptUserSecret(idToken, encryptionKey, decoded.uid),
+        ]);
+
+        await upsertWorkerUserRegistration(env.DB, {
+          uid: decoded.uid,
+          encryptedRefreshToken,
+          encryptedIdToken,
+          idTokenExpiresAt: decoded.expMs,
+          nowMs: Date.now(),
+        });
+
+        return jsonResponse({ ok: true, registered: true });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Push registration failed';
+        const status = /token|issuer|audience|expired|signature|malformed/i.test(message)
+          ? 401
+          : 500;
+        return jsonResponse({ error: status === 401 ? 'Invalid or expired auth token' : message }, status);
+      }
+    }
+
+    if (url.pathname === '/api/push/unregister' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const databaseId = getExpectedFirebaseDatabaseId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        const body = await readJsonBodySafe<{
+          uid?: unknown;
+          subId?: unknown;
+          reason?: unknown;
+          unregisterAll?: unknown;
+        }>(request);
+
+        if (body.uid !== undefined && String(body.uid) !== decoded.uid) {
+          return jsonResponse({ error: 'Authenticated UID mismatch' }, 403);
+        }
+
+        if (!env.DB) {
+          return jsonResponse({ error: 'Cloudflare D1 binding (DB) is not configured' }, 500);
+        }
+
+        const reason =
+          typeof body.reason === 'string' && body.reason.trim()
+            ? body.reason.trim().slice(0, 32)
+            : 'disabled';
+        const subId = typeof body.subId === 'string' ? body.subId.trim() : '';
+        const forceUnregister = body.unregisterAll === true || reason === 'signout';
+
+        if (!forceUnregister) {
+          try {
+            const subDocs = await queryUserSubscriptionsWithIdToken(
+              projectId,
+              databaseId,
+              decoded.uid,
+              idToken
+            );
+            const remaining = subDocs.filter((s) => {
+              if (subId && s.id === subId) return false;
+              const ep = String(s.data.endpoint || '').trim();
+              return ep.startsWith('https://');
+            });
+            if (remaining.length > 0) {
+              return jsonResponse({
+                ok: true,
+                unregistered: false,
+                remainingDevices: remaining.length,
+              });
+            }
+          } catch {
+            // Fail-safe: if subscription lookup fails during unregister, clear D1 credentials anyway
+          }
+        }
+
+        await clearWorkerUserRegistration(env.DB, decoded.uid, reason, Date.now());
+        return jsonResponse({ ok: true, unregistered: true, remainingDevices: 0 });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Push unregistration failed';
+        const status = /token|issuer|audience|expired|signature|malformed/i.test(message)
+          ? 401
+          : 500;
+        return jsonResponse({ error: status === 401 ? 'Invalid or expired auth token' : message }, status);
+      }
     }
 
     if (url.pathname === '/api/push/test' && request.method === 'POST') {
@@ -123,15 +273,10 @@ export default {
           );
         }
 
-        let body: { delaySeconds?: unknown; subscription?: TestSubscriptionInput } = {};
-        try {
-          const text = await request.text();
-          if (text) {
-            body = JSON.parse(text) as { delaySeconds?: unknown; subscription?: TestSubscriptionInput };
-          }
-        } catch {
-          body = {};
-        }
+        const body = await readJsonBodySafe<{
+          delaySeconds?: unknown;
+          subscription?: TestSubscriptionInput;
+        }>(request);
 
         const delaySeconds = parseDelaySeconds(body.delaySeconds);
         const subs = await resolveUserTestPushSubscriptions({
@@ -213,7 +358,7 @@ export default {
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Push test failed';
-        const status = /token|issuer|audience|expired|signature/i.test(message) ? 401 : 500;
+        const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
         return jsonResponse({ error: message }, status);
       }
     }
@@ -224,11 +369,166 @@ export default {
         return jsonResponse({ error: 'Manual cron trigger is not enabled' }, 403);
       }
       const provided = extractBearerToken(request);
-      if (!provided || provided !== cronSecret) {
+      if (!provided || !constantTimeEqual(provided, cronSecret)) {
         return jsonResponse({ error: 'Unauthorized' }, 401);
       }
       const summary = await runBackgroundNotificationsCycle(env, Date.now());
       return jsonResponse({ ok: true, summary });
+    }
+
+    if (url.pathname === '/api/live/odds/status' && request.method === 'GET') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        const resolved = await resolveUserOddsKeyWorker(env, {
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+        });
+        const quota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4);
+        return jsonResponse({
+          configured: Boolean(resolved.apiKey),
+          quota,
+        });
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+    }
+
+    if (url.pathname === '/api/live/odds/key' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: { uid: string; email?: string; expMs: number };
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+
+      const body = await readJsonBodySafe<{ apiKey?: unknown }>(request);
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+      try {
+        const result = await verifyAndSaveUserOddsKeyWorker(env, {
+          uid: decoded.uid,
+          idToken,
+          apiKey,
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        if (err instanceof OddsWorkerError) {
+          return jsonResponse({ error: err.message, quota: err.quota }, err.status);
+        }
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Failed to save Odds API key' },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === '/api/live/odds/key' && request.method === 'DELETE') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: { uid: string; email?: string; expMs: number };
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+
+      try {
+        const result = await clearUserOddsKeyWorker(env, {
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Failed to remove Odds API key' },
+          500
+        );
+      }
+    }
+
+    if (url.pathname === '/api/live/odds' && request.method === 'GET') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: { uid: string; email?: string; expMs: number };
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+
+      const home = (url.searchParams.get('home') || '').trim();
+      const away = (url.searchParams.get('away') || '').trim();
+      if (!TEAM_NAME_RE.test(home) || !TEAM_NAME_RE.test(away)) {
+        return jsonResponse({ error: 'Invalid home/away team parameters' }, 400);
+      }
+
+      try {
+        const result = await fetchLiveOddsWorker(env, {
+          home,
+          away,
+          marketsParam: url.searchParams.get('markets'),
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+        });
+        return jsonResponse(result);
+      } catch (err) {
+        if (err instanceof OddsWorkerError) {
+          return jsonResponse({ error: err.message, quota: err.quota }, err.status);
+        }
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'Failed to fetch odds' },
+          502
+        );
+      }
+    }
+
+    if (url.pathname === '/api/metrics/api-calls' && request.method === 'GET') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        const resolved = await resolveUserOddsKeyWorker(env, {
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+        });
+        const oddsQuota = await getQuotaForKeyWorker(
+          resolved.keyId,
+          resolved.keyScope,
+          resolved.keyLast4
+        );
+        const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney' }).format(
+          new Date()
+        );
+        return jsonResponse({
+          today,
+          days: {},
+          oddsQuota,
+        });
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
     }
 
     if (url.pathname.startsWith('/api/')) {
