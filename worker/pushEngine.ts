@@ -1,7 +1,13 @@
 import { fmtAuDateTime } from '../src/lib/dates';
 import { buildLegMissReview } from '../src/lib/missReview';
 import type { BoxPlayerStat, BoxScoreResult, SavedBet, SavedLeg } from '../src/types';
-import { DEFAULT_FIREBASE_PROJECT_ID, FirestoreRestClient } from './firestore';
+import {
+  DEFAULT_FIREBASE_DATABASE_ID,
+  DEFAULT_FIREBASE_PROJECT_ID,
+  deleteUserSubscriptionWithIdToken,
+  FirestoreRestClient,
+  queryUserSubscriptionsWithIdToken,
+} from './firestore';
 import type {
   PushMessagePayload,
   PushSubscriptionDoc,
@@ -782,51 +788,154 @@ export async function runBackgroundNotificationsCycle(
   }
 }
 
-export async function sendTestPushToUser(
-  env: WorkerEnv,
+export interface TestSubscriptionInput {
+  subId?: string;
+  endpoint?: string;
+  p256dh?: string;
+  auth?: string;
+}
+
+function normalizeTestSubscription(
+  raw: TestSubscriptionInput | null | undefined,
   uid: string
-): Promise<{ sent: number; failed: number; removed: number; totalSubs: number }> {
-  const vapid = getVapidConfig(env);
-  if (!vapid) {
-    throw new Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets');
-  }
-  if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must be configured in Cloudflare Secrets');
+): PushSubscriptionDoc | null {
+  if (!raw) return null;
+  const endpoint = String(raw.endpoint || '').trim();
+  const p256dh = String(raw.p256dh || '').trim();
+  const auth = String(raw.auth || '').trim();
+  if (!endpoint.startsWith('https://') || !p256dh || !auth) return null;
+  const subId = String(raw.subId || '').trim() || 'device_current';
+  return { subId, ownerId: uid, endpoint, p256dh, auth };
+}
+
+export async function resolveUserTestPushSubscriptions(params: {
+  env: WorkerEnv;
+  uid: string;
+  idToken?: string;
+  fallbackSub?: TestSubscriptionInput | null;
+}): Promise<PushSubscriptionDoc[]> {
+  const { env, uid, idToken, fallbackSub } = params;
+  const byEndpoint = new Map<string, PushSubscriptionDoc>();
+
+  const projectId = getExpectedFirebaseProjectId(env);
+  const databaseId = (env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+
+  let subDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  if (env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    const db = new FirestoreRestClient(env);
+    subDocs = await db
+      .listCollection<Record<string, unknown>>(`users/${uid}/pushSubscriptions`, 50)
+      .catch(() => []);
+  } else if (idToken) {
+    subDocs = await queryUserSubscriptionsWithIdToken(projectId, databaseId, uid, idToken).catch(
+      () => []
+    );
   }
 
-  const db = new FirestoreRestClient(env);
-  const subDocs = await db.listCollection<Record<string, unknown>>(`users/${uid}/pushSubscriptions`, 50);
-  const subs: PushSubscriptionDoc[] = subDocs
-    .map((s) => ({
+  for (const s of subDocs) {
+    const sub: PushSubscriptionDoc = {
       subId: s.id,
       ownerId: String(s.data.ownerId || uid),
-      endpoint: String(s.data.endpoint || ''),
-      p256dh: String(s.data.p256dh || ''),
-      auth: String(s.data.auth || ''),
-    }))
-    .filter((s) => Boolean(s.endpoint && s.p256dh && s.auth));
+      endpoint: String(s.data.endpoint || '').trim(),
+      p256dh: String(s.data.p256dh || '').trim(),
+      auth: String(s.data.auth || '').trim(),
+    };
+    if (sub.endpoint.startsWith('https://') && sub.p256dh && sub.auth) {
+      byEndpoint.set(sub.endpoint, sub);
+    }
+  }
 
+  const normalizedFallback = normalizeTestSubscription(fallbackSub, uid);
+  if (normalizedFallback && !byEndpoint.has(normalizedFallback.endpoint)) {
+    byEndpoint.set(normalizedFallback.endpoint, normalizedFallback);
+  }
+
+  return Array.from(byEndpoint.values());
+}
+
+export function buildTestPushPayload(uid: string, delaySeconds = 0): PushMessagePayload {
   const nowStr = fmtAuDateTime(new Date().toISOString());
-  const payload: PushMessagePayload = {
+  const timingNote =
+    delaySeconds >= 60
+      ? `Background notifications are active (delivered 1m after test at ${nowStr}).`
+      : delaySeconds > 0
+        ? `Background notifications are active (delivered ${delaySeconds}s after test at ${nowStr}).`
+        : `Background notifications are active (${nowStr}).`;
+  return {
     title: 'Leg Picker push test 🔔',
-    body: `Background notifications are active (${nowStr}).`,
+    body: timingNote,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
-    tag: `test-${uid}`,
+    tag: `test-${uid}-${Date.now()}`,
     url: '/?tab=bets',
     type: 'test',
     renotify: true,
   };
+}
 
-  const stats = await dispatchUserNotifications(
-    db,
-    uid,
-    subs,
-    [{ payload, ttlSeconds: 300 }],
-    vapid
+export async function sendTestPushToSubscriptions(params: {
+  env: WorkerEnv;
+  uid: string;
+  subs: PushSubscriptionDoc[];
+  idToken?: string;
+  delaySeconds?: number;
+}): Promise<{ sent: number; failed: number; removed: number; totalSubs: number }> {
+  const { env, uid, subs, idToken, delaySeconds = 0 } = params;
+  const vapid = getVapidConfig(env);
+  if (!vapid) {
+    throw new Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets');
+  }
+  if (!subs.length) {
+    return { sent: 0, failed: 0, removed: 0, totalSubs: 0 };
+  }
+
+  const payload = buildTestPushPayload(uid, delaySeconds);
+  let sent = 0;
+  let failed = 0;
+  const expiredSubIds = new Set<string>();
+
+  await Promise.all(
+    subs.map(async (sub) => {
+      const result = await sendWebPushNotification(sub, payload, vapid, 300);
+      if (result.ok) {
+        sent++;
+      } else {
+        failed++;
+        if (result.expired && /^[a-zA-Z0-9_\-]{1,64}$/.test(sub.subId)) {
+          expiredSubIds.add(sub.subId);
+        }
+      }
+    })
   );
 
-  return { ...stats, totalSubs: subs.length };
+  if (expiredSubIds.size > 0) {
+    if (env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const db = new FirestoreRestClient(env);
+      for (const subId of expiredSubIds) {
+        await db.deleteDocument(`users/${uid}/pushSubscriptions/${subId}`).catch(() => {});
+      }
+    } else if (idToken) {
+      const projectId = getExpectedFirebaseProjectId(env);
+      const databaseId = (env.FIREBASE_DATABASE_ID || DEFAULT_FIREBASE_DATABASE_ID).trim();
+      for (const subId of expiredSubIds) {
+        await deleteUserSubscriptionWithIdToken(projectId, databaseId, uid, subId, idToken).catch(
+          () => {}
+        );
+      }
+    }
+  }
+
+  return { sent, failed, removed: expiredSubIds.size, totalSubs: subs.length };
+}
+
+export async function sendTestPushToUser(
+  env: WorkerEnv,
+  uid: string,
+  idToken?: string,
+  fallbackSub?: TestSubscriptionInput | null
+): Promise<{ sent: number; failed: number; removed: number; totalSubs: number }> {
+  const subs = await resolveUserTestPushSubscriptions({ env, uid, idToken, fallbackSub });
+  return sendTestPushToSubscriptions({ env, uid, subs, idToken, delaySeconds: 0 });
 }
 
 export function getExpectedFirebaseProjectId(env: WorkerEnv): string {

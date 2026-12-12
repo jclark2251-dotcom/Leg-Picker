@@ -4,8 +4,29 @@ export interface WorkerAssetsBinding {
   fetch(request: Request | string, init?: RequestInit): Promise<Response>;
 }
 
+export interface WorkerDurableObjectStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T = unknown>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  setAlarm(scheduledTime: number | Date): Promise<void>;
+}
+
+export interface WorkerDurableObjectState {
+  storage: WorkerDurableObjectStorage;
+}
+
+export interface WorkerDurableObjectStub {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface WorkerDurableObjectNamespace {
+  idFromName(name: string): unknown;
+  get(id: unknown): WorkerDurableObjectStub;
+}
+
 export interface WorkerEnv {
   ASSETS: WorkerAssetsBinding;
+  PUSH_TEST_SCHEDULER?: WorkerDurableObjectNamespace;
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_DATABASE_ID?: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;

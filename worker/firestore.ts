@@ -339,6 +339,70 @@ export class FirestoreRestClient {
   }
 }
 
+export async function queryUserSubscriptionsWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  idToken: string
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+  const res = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'pushSubscriptions' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerId' },
+            op: 'EQUAL',
+            value: { stringValue: uid },
+          },
+        },
+        limit: 50,
+      },
+    }),
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(`Firestore subscription query failed (${res.status}): ${msg}`);
+  }
+  const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
+  const out: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (const row of rows) {
+    if (row.document) {
+      out.push(fromFirestoreDoc<Record<string, unknown>>(row.document));
+    }
+  }
+  return out;
+}
+
+export async function deleteUserSubscriptionWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  subId: string,
+  idToken: string
+): Promise<void> {
+  if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(subId)) return;
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+  const res = await fetch(
+    `${baseUrl}/users/${encodeURIComponent(uid)}/pushSubscriptions/${encodeURIComponent(subId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }
+  );
+  if (!res.ok && res.status !== 404) {
+    const msg = await res.text().catch(() => '');
+    throw new Error(`Firestore subscription delete failed (${res.status}): ${msg}`);
+  }
+}
+
 interface GoogleJwk extends JsonWebKey {
   kid: string;
 }

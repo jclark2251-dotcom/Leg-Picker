@@ -23,6 +23,7 @@ interface SettingsScreenProps {
   pushBusy: boolean;
   pushStatusLabel: string;
   pushServerConfigured: boolean;
+  pushTestRemainingSec?: number;
   ntfySaved: boolean;
   notifStatus: string;
   photosOn: boolean;
@@ -73,6 +74,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   pushBusy,
   pushStatusLabel,
   pushServerConfigured,
+  pushTestRemainingSec = 0,
   ntfySaved,
   notifStatus,
   photosOn,
@@ -468,8 +470,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
           {pushSubscribed && pushServerConfigured && (
             <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
-              <span className="text-[15px] text-slate-900 dark:text-white pr-4">Send background test push</span>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
+              <div className="min-w-0 pr-4">
+                <div className="text-[15px] text-slate-900 dark:text-white">
+                  {pushTestRemainingSec > 0
+                    ? `Background test scheduled (${pushTestRemainingSec}s)`
+                    : 'Send background test push (1m delay)'}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  {pushTestRemainingSec > 0
+                    ? 'You can lock your phone or exit the app now — push will arrive shortly'
+                    : 'Waits 1 minute so you can turn off your screen or close the app'}
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
             </button>
           )}
         </div>

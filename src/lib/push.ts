@@ -196,18 +196,62 @@ export async function disableBackgroundPush(uid: string): Promise<void> {
   await deletePushSubscriptionFromCloud(uid, subId);
 }
 
-export async function sendBackgroundPushTest(): Promise<{ sent: number; failed: number; totalSubs: number }> {
+export interface BackgroundPushTestResult {
+  scheduled: boolean;
+  delaySeconds: number;
+  scheduledFor?: number;
+  sent: number;
+  failed: number;
+  totalSubs: number;
+}
+
+export async function sendBackgroundPushTest(
+  delaySeconds = 60
+): Promise<BackgroundPushTestResult> {
   const token = await getFirebaseIdToken();
   if (!token) {
     throw new Error('Sign in required to send a background push test.');
   }
+
+  let currentSubPayload: {
+    subId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  } | undefined;
+  try {
+    const sub = await getCurrentPushSubscription();
+    if (sub) {
+      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
+      const auth = arrayBufferToBase64Url(sub.getKey('auth'));
+      if (sub.endpoint && p256dh && auth) {
+        currentSubPayload = {
+          subId: await computeSubId(sub.endpoint),
+          endpoint: sub.endpoint,
+          p256dh,
+          auth,
+        };
+      }
+    }
+  } catch {
+    // Firestore subscription lookup will still be used server-side
+  }
+
   const res = await fetch('/api/push/test', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
     },
+    body: JSON.stringify({
+      delaySeconds,
+      subscription: currentSubPayload,
+    }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
+    scheduled?: boolean;
+    delaySeconds?: number;
+    scheduledFor?: number;
     sent?: number;
     failed?: number;
     totalSubs?: number;
@@ -217,6 +261,9 @@ export async function sendBackgroundPushTest(): Promise<{ sent: number; failed: 
     throw new Error(payload.error || `Push test failed (${res.status})`);
   }
   return {
+    scheduled: Boolean(payload.scheduled),
+    delaySeconds: Number(payload.delaySeconds) || 0,
+    scheduledFor: payload.scheduledFor != null ? Number(payload.scheduledFor) : undefined,
     sent: Number(payload.sent) || 0,
     failed: Number(payload.failed) || 0,
     totalSubs: Number(payload.totalSubs) || 0,

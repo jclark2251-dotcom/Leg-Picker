@@ -227,6 +227,8 @@ export default function App() {
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
   const [pushBusy, setPushBusy] = useState<boolean>(false);
   const [pushServerConfigured, setPushServerConfigured] = useState<boolean>(false);
+  const [pushTestScheduledFor, setPushTestScheduledFor] = useState<number | null>(null);
+  const [pushTestRemainingSec, setPushTestRemainingSec] = useState<number>(0);
   const [highlightedBetId, setHighlightedBetId] = useState<number | null>(null);
   const [ntfySaved, setNtfySaved] = useState<boolean>(() => Boolean(getNtfyTopic()));
   const [photosOnState, setPhotosOnState] = useState<boolean>(() => isPhotosOn());
@@ -245,6 +247,23 @@ export default function App() {
   if (cloudError) {
     throw cloudError;
   }
+
+  useEffect(() => {
+    if (!pushTestScheduledFor) {
+      setPushTestRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((pushTestScheduledFor - Date.now()) / 1000));
+      setPushTestRemainingSec(rem);
+      if (rem <= 0) {
+        setPushTestScheduledFor(null);
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [pushTestScheduledFor]);
 
   const refreshApiMetrics = useCallback(async () => {
     const snap = await fetchApiMetricsSummary();
@@ -2284,6 +2303,7 @@ export default function App() {
               pushBusy={pushBusy}
               pushStatusLabel={pushStatusLabel}
               pushServerConfigured={pushServerConfigured}
+              pushTestRemainingSec={pushTestRemainingSec}
               ntfySaved={ntfySaved}
               notifStatus={notifPerm}
               photosOn={photosOnState}
@@ -2355,12 +2375,24 @@ export default function App() {
               onTestBackgroundPush={async () => {
                 setPushBusy(true);
                 try {
-                  const res = await sendBackgroundPushTest();
-                  setSyncMsg(
-                    res.sent > 0
-                      ? `Background test push sent (${res.sent} device${res.sent > 1 ? 's' : ''}).`
-                      : 'No active push subscription found on the server yet.'
-                  );
+                  const res = await sendBackgroundPushTest(60);
+                  if (res.totalSubs === 0) {
+                    setPushTestScheduledFor(null);
+                    setSyncMsg('No active push subscription found on the server yet.');
+                  } else if (res.scheduled) {
+                    const targetMs = res.scheduledFor || Date.now() + (res.delaySeconds || 60) * 1000;
+                    setPushTestScheduledFor(targetMs);
+                    setSyncMsg(
+                      `Test push scheduled for 1 minute from now (${res.totalSubs} device${res.totalSubs > 1 ? 's' : ''}). You can lock your phone or exit the app now.`
+                    );
+                  } else {
+                    setPushTestScheduledFor(null);
+                    setSyncMsg(
+                      res.sent > 0
+                        ? `Background test push sent (${res.sent} device${res.sent > 1 ? 's' : ''}).`
+                        : 'Could not deliver background test push.'
+                    );
+                  }
                 } catch (e) {
                   showToast((e as Error).message || 'Could not send background test push');
                 } finally {

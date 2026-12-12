@@ -11,6 +11,20 @@
   "triggers": {
     "crons": ["*/2 * * * *"]
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PUSH_TEST_SCHEDULER",
+        "class_name": "PushTestScheduler"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PushTestScheduler"]
+    }
+  ],
   "vars": {
     "FIREBASE_PROJECT_ID": "yodeling-spark-p8kj5",
     "FIREBASE_DATABASE_ID": "ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b",

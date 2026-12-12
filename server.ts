@@ -28,6 +28,12 @@ import {
   type SeasonPlayerRecord,
 } from './src/lib/backtest';
 import { buildLegMissReview } from './src/lib/missReview';
+import {
+  resolveUserTestPushSubscriptions,
+  sendTestPushToSubscriptions,
+  type TestSubscriptionInput,
+} from './worker/pushEngine';
+import type { WorkerEnv } from './worker/types';
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
@@ -49,19 +55,22 @@ const DEFAULT_DAILY_ODDS_BUDGET = Math.max(0, Math.min(200, Number(process.env.O
 
 interface FirebaseConfigFile {
   projectId?: string;
+  firestoreDatabaseId?: string;
 }
 
-function readFirebaseProjectId(): string | undefined {
+function readFirebaseConfigFile(): FirebaseConfigFile {
   try {
     const raw = fs.readFileSync(path.join(ROOT_DIR, 'firebase-applet-config.json'), 'utf8');
-    const parsed = JSON.parse(raw) as FirebaseConfigFile;
-    return parsed.projectId;
+    return JSON.parse(raw) as FirebaseConfigFile;
   } catch {
-    return undefined;
+    return {};
   }
 }
 
-const FIREBASE_PROJECT_ID = readFirebaseProjectId();
+const FIREBASE_CONFIG = readFirebaseConfigFile();
+const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId;
+const FIREBASE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId;
+const pendingTestPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
 if (!getApps().length && FIREBASE_PROJECT_ID) {
   initializeApp({ projectId: FIREBASE_PROJECT_ID });
 }
@@ -1727,12 +1736,119 @@ async function startServer(): Promise<void> {
 
   app.get('/api/push/public-key', (_req: Request, res: Response) => {
     const publicKey = String(process.env.VAPID_PUBLIC_KEY || process.env.VITE_VAPID_PUBLIC_KEY || '').trim();
-    const configured = Boolean(
-      publicKey &&
-      process.env.VAPID_PRIVATE_KEY &&
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON
-    );
-    res.json({ publicKey, configured });
+    const configured = Boolean(publicKey && process.env.VAPID_PRIVATE_KEY);
+    const cronConfigured = Boolean(configured && process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+    res.json({ publicKey, configured, cronConfigured });
+  });
+
+  app.post('/api/push/test', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const publicKey = String(process.env.VAPID_PUBLIC_KEY || process.env.VITE_VAPID_PUBLIC_KEY || '').trim();
+    const privateKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+    if (!publicKey || !privateKey) {
+      res.status(500).json({ error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      delaySeconds?: unknown;
+      subscription?: TestSubscriptionInput;
+    };
+    const rawDelay = rawBody.delaySeconds;
+    const delaySeconds =
+      rawDelay === undefined || rawDelay === null || rawDelay === ''
+        ? 60
+        : Number.isFinite(Number(rawDelay))
+          ? Math.max(0, Math.min(300, Math.round(Number(rawDelay))))
+          : 60;
+
+    const workerEnv: WorkerEnv = {
+      ASSETS: {
+        fetch: async () => new Response('Not found', { status: 404 }),
+      },
+      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+      FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID || FIREBASE_DATABASE_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      VAPID_PUBLIC_KEY: publicKey,
+      VAPID_PRIVATE_KEY: privateKey,
+      VAPID_SUBJECT: process.env.VAPID_SUBJECT || 'mailto:alerts@legpicker.app',
+    };
+
+    try {
+      const subs = await resolveUserTestPushSubscriptions({
+        env: workerEnv,
+        uid,
+        idToken,
+        fallbackSub: rawBody.subscription,
+      });
+
+      if (!subs.length) {
+        res.json({
+          ok: true,
+          scheduled: false,
+          delaySeconds: 0,
+          totalSubs: 0,
+          sent: 0,
+          failed: 0,
+          removed: 0,
+        });
+        return;
+      }
+
+      if (delaySeconds > 0) {
+        const existingTimer = pendingTestPushTimers.get(uid);
+        if (existingTimer) clearTimeout(existingTimer);
+        const scheduledFor = Date.now() + delaySeconds * 1000;
+        const timer = setTimeout(() => {
+          pendingTestPushTimers.delete(uid);
+          void sendTestPushToSubscriptions({
+            env: workerEnv,
+            uid,
+            subs,
+            idToken,
+            delaySeconds,
+          }).catch((err) => {
+            console.error('Delayed server test push failed:', err);
+          });
+        }, delaySeconds * 1000);
+        pendingTestPushTimers.set(uid, timer);
+        res.json({
+          ok: true,
+          scheduled: true,
+          delaySeconds,
+          scheduledFor,
+          totalSubs: subs.length,
+          sent: 0,
+          failed: 0,
+        });
+        return;
+      }
+
+      const result = await sendTestPushToSubscriptions({
+        env: workerEnv,
+        uid,
+        subs,
+        idToken,
+        delaySeconds: 0,
+      });
+      res.json({
+        ok: true,
+        scheduled: false,
+        delaySeconds: 0,
+        ...result,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Push test failed',
+      });
+    }
   });
 
   app.get('/api/metrics/api-calls', requireAuth, (req: AuthedRequest, res: Response) => {
