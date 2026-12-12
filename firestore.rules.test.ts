@@ -136,4 +136,26 @@ export const DIRTY_DOZEN_PAYLOADS = [
     },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '14. Non-HTTPS endpoint injection on pushSubscriptions',
+    op: 'create',
+    path: '/users/userA/pushSubscriptions/sub_1234',
+    auth: { uid: 'userA', email_verified: true },
+    payload: {
+      ownerId: 'userA',
+      subId: 'sub_1234',
+      endpoint: 'http://insecure.example.com/push',
+      p256dh: 'BOr7fakeKeyPaddingForUnitTestPayloadValidation123456',
+      auth: 'fakeAuthSecret123456',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '15. Client write to server-managed notificationState',
+    op: 'create',
+    path: '/users/userA/notificationState/worker',
+    auth: { uid: 'userA', email_verified: true },
+    payload: { sentKeys: {}, playerStatuses: {} },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

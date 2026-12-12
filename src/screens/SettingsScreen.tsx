@@ -16,6 +16,13 @@ interface SettingsScreenProps {
   learnOn: boolean;
   confSizeOn: boolean;
   alertsOn: boolean;
+  notifyTargetReached: boolean;
+  notifyPlayerUnavailable: boolean;
+  notifyBetWon: boolean;
+  pushSubscribed: boolean;
+  pushBusy: boolean;
+  pushStatusLabel: string;
+  pushServerConfigured: boolean;
   ntfySaved: boolean;
   notifStatus: string;
   photosOn: boolean;
@@ -30,6 +37,11 @@ interface SettingsScreenProps {
   onToggleLearn: () => void;
   onToggleConfSize: () => void;
   onToggleAlerts: () => void;
+  onToggleBackgroundPush: () => void;
+  onToggleNotifyTargetReached: () => void;
+  onToggleNotifyPlayerUnavailable: () => void;
+  onToggleNotifyBetWon: () => void;
+  onTestBackgroundPush: () => void;
   onOpenNtfy: () => void;
   onAskNotify: () => void;
   onTestNotify: () => void;
@@ -54,6 +66,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   learnOn,
   confSizeOn,
   alertsOn,
+  notifyTargetReached,
+  notifyPlayerUnavailable,
+  notifyBetWon,
+  pushSubscribed,
+  pushBusy,
+  pushStatusLabel,
+  pushServerConfigured,
   ntfySaved,
   notifStatus,
   photosOn,
@@ -68,6 +87,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onToggleLearn,
   onToggleConfSize,
   onToggleAlerts,
+  onToggleBackgroundPush,
+  onToggleNotifyTargetReached,
+  onToggleNotifyPlayerUnavailable,
+  onToggleNotifyBetWon,
+  onTestBackgroundPush,
   onOpenNtfy,
   onAskNotify,
   onTestNotify,
@@ -377,9 +401,81 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </button>
         </div>
+      </section>
+
+      <section>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+          Background Push Alerts (App Closed)
+        </h2>
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+          <button onClick={onToggleBackgroundPush} disabled={pushBusy} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] font-semibold text-slate-900 dark:text-white">
+                Background push on this device
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {pushSubscribed
+                  ? 'Tap to unsubscribe this phone or browser'
+                  : 'Receive alerts even when Leg Picker is closed'}
+              </div>
+            </div>
+            <span
+              className={`text-sm font-semibold shrink-0 ${
+                pushSubscribed
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {pushBusy ? 'Working…' : pushStatusLabel}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyTargetReached} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Player target reached</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify when a player reaches their PTS, REB, AST or 3PM target
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyTargetReached ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyPlayerUnavailable} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Player unavailable</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify if a player in a saved bet becomes Out or injured
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyPlayerUnavailable ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyBetWon} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Bet automatically won</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify when an existing bet automatically settles as won
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyBetWon ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          {pushSubscribed && pushServerConfigured && (
+            <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
+              <span className="text-[15px] text-slate-900 dark:text-white pr-4">Send background test push</span>
+              <ChevronRight className="w-4 h-4 text-slate-400" />
+            </button>
+          )}
+        </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 px-1 mt-2">
-          Built-in phone notifications work when added to your Home Screen (while open). For background alerts when the
-          app is closed without installing ntfy, set ALERT_EMAIL in your Google Apps Script.
+          Your three alert toggles sync across devices via Firebase. On iPhone/iPad, add Leg Picker to your Home Screen
+          first (Safari Share → Add to Home Screen) so background Web Push stays active when closed.
         </p>
       </section>
 

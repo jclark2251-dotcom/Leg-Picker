@@ -97,6 +97,15 @@ import {
 import { sendNtfyTest, syncWithSheet } from './lib/sync';
 import { clearAppBadge, resumeAudioContext, sendBrowserNotification, triggerAlert } from './lib/alerts';
 import {
+  disableBackgroundPush,
+  enableBackgroundPush,
+  fetchVapidConfig,
+  getCurrentPushSubscription,
+  getPushEnvironmentState,
+  sendBackgroundPushTest,
+  syncExistingPushSubscription,
+} from './lib/push';
+import {
   batchUpsertUserBetsToCloud,
   ensureUserProfile,
   saveUserBetToCloud,
@@ -212,6 +221,13 @@ export default function App() {
   const [learnOnState, setLearnOnState] = useState<boolean>(() => isLearnOn());
   const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
   const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
+  const [notifyTargetReachedState, setNotifyTargetReachedState] = useState<boolean>(true);
+  const [notifyPlayerUnavailableState, setNotifyPlayerUnavailableState] = useState<boolean>(true);
+  const [notifyBetWonState, setNotifyBetWonState] = useState<boolean>(true);
+  const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
+  const [pushBusy, setPushBusy] = useState<boolean>(false);
+  const [pushServerConfigured, setPushServerConfigured] = useState<boolean>(false);
+  const [highlightedBetId, setHighlightedBetId] = useState<number | null>(null);
   const [ntfySaved, setNtfySaved] = useState<boolean>(() => Boolean(getNtfyTopic()));
   const [photosOnState, setPhotosOnState] = useState<boolean>(() => isPhotosOn());
   const [bankrollState, setBankrollState] = useState<number>(() => getStartingBankroll());
@@ -244,6 +260,9 @@ export default function App() {
       learnOn: isLearnOn(),
       confSizeOn: isConfSizeOn(),
       alertsOn: isAlertsOn(),
+      notifyTargetReached: true,
+      notifyPlayerUnavailable: true,
+      notifyBetWon: true,
       photosOn: isPhotosOn(),
       themeMode: getThemeMode(),
       sheetUrl: cfg.u,
@@ -341,6 +360,9 @@ export default function App() {
             setConfSizeState(prof.confSizeOn);
             setAlertsOn(prof.alertsOn);
             setAlertsOnState(prof.alertsOn);
+            setNotifyTargetReachedState(prof.notifyTargetReached !== false);
+            setNotifyPlayerUnavailableState(prof.notifyPlayerUnavailable !== false);
+            setNotifyBetWonState(prof.notifyBetWon !== false);
             setPhotosOn(prof.photosOn);
             setPhotosOnState(prof.photosOn);
             setThemeMode(prof.themeMode);
@@ -352,6 +374,16 @@ export default function App() {
           },
           (err) => setCloudError(err)
         );
+        void fetchVapidConfig().then((cfg) => {
+          if (!cancelled) setPushServerConfigured(cfg.configured);
+        });
+        void getCurrentPushSubscription().then((sub) => {
+          if (cancelled) return;
+          setPushSubscribed(Boolean(sub));
+          if (sub) {
+            void syncExistingPushSubscription(uid);
+          }
+        });
         void fetchOddsServerStatus().then((st) => {
           if (cancelled) return;
           setOddsServerConfigured(st.configured);
@@ -812,6 +844,70 @@ export default function App() {
     if (next >= 1 && next <= 3) setPickStage(next);
     window.scrollTo({ top: 0 });
   }, []);
+
+  const refreshPushState = useCallback(async () => {
+    const [cfg, sub] = await Promise.all([fetchVapidConfig(), getCurrentPushSubscription()]);
+    setPushServerConfigured(cfg.configured);
+    setPushSubscribed(Boolean(sub));
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setNotifPerm(
+        Notification.permission === 'granted'
+          ? 'Allowed'
+          : Notification.permission === 'denied'
+            ? 'Blocked'
+            : 'Tap to allow'
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    const applyDeepLink = (searchStr: string) => {
+      const params = new URLSearchParams(searchStr);
+      const tab = params.get('tab');
+      const betIdParam = Number(params.get('betId'));
+      if (tab === 'bets' || Number.isFinite(betIdParam) && betIdParam > 0) {
+        setBetsView('bets');
+        setStage(4);
+        if (Number.isFinite(betIdParam) && betIdParam > 0) {
+          setHighlightedBetId(betIdParam);
+        }
+        try {
+          window.history.replaceState({}, '', window.location.pathname);
+        } catch {
+          // ignore history errors
+        }
+      }
+    };
+
+    applyDeepLink(window.location.search);
+
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; betId?: number | string; url?: string } | undefined;
+      if (!data || data.type !== 'NOTIFICATION_CLICK') return;
+      clearAppBadge();
+      setBetsView('bets');
+      setStage(4);
+      const parsedId = Number(data.betId);
+      if (Number.isFinite(parsedId) && parsedId > 0) {
+        setHighlightedBetId(parsedId);
+      } else if (data.url) {
+        try {
+          applyDeepLink(new URL(data.url).search);
+        } catch {
+          // ignore invalid url
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
+
+  useEffect(() => {
+    if (!highlightedBetId) return;
+    const t = window.setTimeout(() => setHighlightedBetId(null), 8000);
+    return () => window.clearTimeout(t);
+  }, [highlightedBetId]);
 
   const syncNow = useCallback(
     async (silent: boolean) => {
@@ -2135,6 +2231,7 @@ export default function App() {
             settling={settling}
             photosOn={photosOnState}
             isDark={isDark}
+            highlightedBetId={highlightedBetId}
             onSettle={() => void handleSettle()}
             onMarkStatus={(id, status) =>
               updateBet(id, (x) => {
@@ -2154,98 +2251,174 @@ export default function App() {
 
         {stage === 4 && betsView === 'stats' && <StatsScreen bets={activeBets} isDark={isDark} />}
 
-        {stage === 5 && (
-          <SettingsScreen
-            user={authUser}
-            biometricAvailable={biometricAvailable}
-            biometricLabel={biometricLabel}
-            biometricEnabled={Boolean(biometricConfig?.enabled)}
-            biometricBusy={biometricBusy}
-            oddsServerConfigured={oddsServerConfigured}
-            apiMetrics={apiMetrics}
-            learnOn={learnOnState}
-            confSizeOn={confSizeState}
-            alertsOn={alertsOnState}
-            ntfySaved={ntfySaved}
-            notifStatus={notifPerm}
-            photosOn={photosOnState}
-            themeMode={themeMode}
-            bankroll={bankrollState}
-            stakePct={stakePctState}
-            onOpenAuth={() => setAuthOpen(true)}
-            onToggleBiometric={handleToggleBiometric}
-            onLockNow={handleLockNow}
-            onOpenHelp={() => navigate(6)}
-            onRefreshApiMetrics={() => void refreshApiMetrics()}
-            onToggleLearn={() => {
-              const next = !learnOnState;
-              setLearnOn(next);
-              setLearnOnState(next);
-              persistProfilePatch({ learnOn: next });
-            }}
-            onToggleConfSize={() => {
-              const next = !confSizeState;
-              setConfSizeOn(next);
-              setConfSizeState(next);
-              persistProfilePatch({ confSizeOn: next });
-            }}
-            onToggleAlerts={() => {
-              const next = !alertsOnState;
-              setAlertsOn(next);
-              setAlertsOnState(next);
-              persistProfilePatch({ alertsOn: next });
-            }}
-            onOpenNtfy={() => setModal({ type: 'ntfy', initial: getNtfyTopic() })}
-            onAskNotify={async () => {
-              if (!('Notification' in window)) {
-                setSyncMsg('Phone notifications are not supported here. Add the app to your Home Screen first.');
-                return;
-              }
-              try {
-                const res = await Notification.requestPermission();
-                setNotifPerm(res === 'granted' ? 'Allowed' : res === 'denied' ? 'Blocked' : 'Tap to allow');
-                setSyncMsg(
-                  res === 'granted' ? 'Phone notifications allowed.' : 'Phone notifications were not allowed.'
+        {stage === 5 && (() => {
+          const pushEnv = getPushEnvironmentState();
+          const pushStatusLabel = pushSubscribed
+            ? 'Subscribed ✓'
+            : pushEnv.isIOS && !pushEnv.isStandalone
+              ? 'Add to Home Screen'
+              : !pushEnv.supported
+                ? 'Not supported'
+                : pushEnv.permission === 'denied'
+                  ? 'Blocked'
+                  : !pushServerConfigured
+                    ? 'Needs server keys'
+                    : 'Tap to enable';
+
+          return (
+            <SettingsScreen
+              user={authUser}
+              biometricAvailable={biometricAvailable}
+              biometricLabel={biometricLabel}
+              biometricEnabled={Boolean(biometricConfig?.enabled)}
+              biometricBusy={biometricBusy}
+              oddsServerConfigured={oddsServerConfigured}
+              apiMetrics={apiMetrics}
+              learnOn={learnOnState}
+              confSizeOn={confSizeState}
+              alertsOn={alertsOnState}
+              notifyTargetReached={notifyTargetReachedState}
+              notifyPlayerUnavailable={notifyPlayerUnavailableState}
+              notifyBetWon={notifyBetWonState}
+              pushSubscribed={pushSubscribed}
+              pushBusy={pushBusy}
+              pushStatusLabel={pushStatusLabel}
+              pushServerConfigured={pushServerConfigured}
+              ntfySaved={ntfySaved}
+              notifStatus={notifPerm}
+              photosOn={photosOnState}
+              themeMode={themeMode}
+              bankroll={bankrollState}
+              stakePct={stakePctState}
+              onOpenAuth={() => setAuthOpen(true)}
+              onToggleBiometric={handleToggleBiometric}
+              onLockNow={handleLockNow}
+              onOpenHelp={() => navigate(6)}
+              onRefreshApiMetrics={() => void refreshApiMetrics()}
+              onToggleLearn={() => {
+                const next = !learnOnState;
+                setLearnOn(next);
+                setLearnOnState(next);
+                persistProfilePatch({ learnOn: next });
+              }}
+              onToggleConfSize={() => {
+                const next = !confSizeState;
+                setConfSizeOn(next);
+                setConfSizeState(next);
+                persistProfilePatch({ confSizeOn: next });
+              }}
+              onToggleAlerts={() => {
+                const next = !alertsOnState;
+                setAlertsOn(next);
+                setAlertsOnState(next);
+                persistProfilePatch({ alertsOn: next });
+              }}
+              onToggleBackgroundPush={async () => {
+                if (!authUser) {
+                  setAuthOpen(true);
+                  return;
+                }
+                setPushBusy(true);
+                try {
+                  if (pushSubscribed) {
+                    await disableBackgroundPush(authUser.uid);
+                    setPushSubscribed(false);
+                    setSyncMsg('Background push turned off for this device.');
+                  } else {
+                    await enableBackgroundPush(authUser.uid);
+                    setPushSubscribed(true);
+                    setNotifPerm('Allowed');
+                    setSyncMsg('Background push enabled on this device.');
+                  }
+                } catch (e) {
+                  showToast((e as Error).message || 'Could not update background push');
+                } finally {
+                  setPushBusy(false);
+                  void refreshPushState();
+                }
+              }}
+              onToggleNotifyTargetReached={() => {
+                const next = !notifyTargetReachedState;
+                setNotifyTargetReachedState(next);
+                persistProfilePatch({ notifyTargetReached: next });
+              }}
+              onToggleNotifyPlayerUnavailable={() => {
+                const next = !notifyPlayerUnavailableState;
+                setNotifyPlayerUnavailableState(next);
+                persistProfilePatch({ notifyPlayerUnavailable: next });
+              }}
+              onToggleNotifyBetWon={() => {
+                const next = !notifyBetWonState;
+                setNotifyBetWonState(next);
+                persistProfilePatch({ notifyBetWon: next });
+              }}
+              onTestBackgroundPush={async () => {
+                setPushBusy(true);
+                try {
+                  const res = await sendBackgroundPushTest();
+                  setSyncMsg(
+                    res.sent > 0
+                      ? `Background test push sent (${res.sent} device${res.sent > 1 ? 's' : ''}).`
+                      : 'No active push subscription found on the server yet.'
+                  );
+                } catch (e) {
+                  showToast((e as Error).message || 'Could not send background test push');
+                } finally {
+                  setPushBusy(false);
+                }
+              }}
+              onOpenNtfy={() => setModal({ type: 'ntfy', initial: getNtfyTopic() })}
+              onAskNotify={async () => {
+                if (!('Notification' in window)) {
+                  setSyncMsg('Phone notifications are not supported here. Add the app to your Home Screen first.');
+                  return;
+                }
+                try {
+                  const res = await Notification.requestPermission();
+                  setNotifPerm(res === 'granted' ? 'Allowed' : res === 'denied' ? 'Blocked' : 'Tap to allow');
+                  setSyncMsg(
+                    res === 'granted' ? 'Phone notifications allowed.' : 'Phone notifications were not allowed.'
+                  );
+                } catch (e) {
+                  showToast(`Could not ask: ${(e as Error).message}`);
+                }
+              }}
+              onTestNotify={async () => {
+                const sent = await sendBrowserNotification(
+                  'Leg Picker test',
+                  'Built-in phone notifications are working.'
                 );
-              } catch (e) {
-                showToast(`Could not ask: ${(e as Error).message}`);
-              }
-            }}
-            onTestNotify={async () => {
-              const sent = await sendBrowserNotification(
-                'Leg Picker test',
-                'Built-in phone notifications are working.'
-              );
-              setSyncMsg(
-                sent
-                  ? 'Test notification sent.'
-                  : 'Could not show a browser notification here. Try opening from your Home Screen app.'
-              );
-            }}
-            onTogglePhotos={() => {
-              const next = !photosOnState;
-              setPhotosOn(next);
-              setPhotosOnState(next);
-              persistProfilePatch({ photosOn: next });
-            }}
-            onCycleTheme={() => {
-              const next: ThemeMode = themeMode === 'system' ? 'light' : themeMode === 'light' ? 'dark' : 'system';
-              setThemeMode(next);
-              setThemeModeState(next);
-              persistProfilePatch({ themeMode: next });
-            }}
-            onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
-            onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
-            onExportCsv={() => void handleExportCsv()}
-            onExportShadowLog={() => downloadShadowLogCsv()}
-            onOpenResearch={() => navigate(7)}
-            onUpdateDailyBudget={(limit) => {
-              void updateDailyOddsBudgetServer(limit)
-                .then(() => refreshApiMetrics())
-                .catch((e) => showToast((e as Error).message || 'Could not update daily credit budget'));
-            }}
-          />
-        )}
+                setSyncMsg(
+                  sent
+                    ? 'Test notification sent.'
+                    : 'Could not show a browser notification here. Try opening from your Home Screen app.'
+                );
+              }}
+              onTogglePhotos={() => {
+                const next = !photosOnState;
+                setPhotosOn(next);
+                setPhotosOnState(next);
+                persistProfilePatch({ photosOn: next });
+              }}
+              onCycleTheme={() => {
+                const next: ThemeMode = themeMode === 'system' ? 'light' : themeMode === 'light' ? 'dark' : 'system';
+                setThemeMode(next);
+                setThemeModeState(next);
+                persistProfilePatch({ themeMode: next });
+              }}
+              onOpenBankroll={() => setModal({ type: 'bankroll', initial: bankrollState })}
+              onOpenStakePct={() => setModal({ type: 'stakePct', initial: stakePctState })}
+              onExportCsv={() => void handleExportCsv()}
+              onExportShadowLog={() => downloadShadowLogCsv()}
+              onOpenResearch={() => navigate(7)}
+              onUpdateDailyBudget={(limit) => {
+                void updateDailyOddsBudgetServer(limit)
+                  .then(() => refreshApiMetrics())
+                  .catch((e) => showToast((e as Error).message || 'Could not update daily credit budget'));
+              }}
+            />
+          );
+        })()}
 
         {stage === 6 && <HelpScreen logs={logs} onClearLogs={() => setLogs([])} />}
 

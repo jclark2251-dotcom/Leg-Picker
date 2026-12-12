@@ -1725,6 +1725,16 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.get('/api/push/public-key', (_req: Request, res: Response) => {
+    const publicKey = String(process.env.VAPID_PUBLIC_KEY || process.env.VITE_VAPID_PUBLIC_KEY || '').trim();
+    const configured = Boolean(
+      publicKey &&
+      process.env.VAPID_PRIVATE_KEY &&
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+    );
+    res.json({ publicKey, configured });
+  });
+
   app.get('/api/metrics/api-calls', requireAuth, (req: AuthedRequest, res: Response) => {
     const today = auDay();
     ensureDayMetric(today);

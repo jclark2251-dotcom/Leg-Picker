@@ -42,6 +42,18 @@
           "type": "boolean",
           "description": "Whether live hit/miss alerts are enabled."
         },
+        "notifyTargetReached": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when a bet leg player reaches their stat target."
+        },
+        "notifyPlayerUnavailable": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when a bet leg player becomes Out or injured."
+        },
+        "notifyBetWon": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when a bet is automatically settled as won."
+        },
         "photosOn": {
           "type": "boolean",
           "description": "Whether NBA player headshots are displayed."
@@ -337,6 +349,95 @@
         "m",
         "updatedAt"
       ]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Web Push browser/PWA subscription credentials stored privately per user device.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the subscription owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subId": {
+          "type": "string",
+          "description": "Deterministic SHA-256 hash ID of the push endpoint.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "endpoint": {
+          "type": "string",
+          "description": "HTTPS Web Push delivery endpoint URL.",
+          "minLength": 10,
+          "maxLength": 1000,
+          "pattern": "^https://"
+        },
+        "p256dh": {
+          "type": "string",
+          "description": "Base64url-encoded P-256 client public key for Web Push encryption.",
+          "minLength": 20,
+          "maxLength": 200
+        },
+        "auth": {
+          "type": "string",
+          "description": "Base64url-encoded 16-byte Web Push authentication secret.",
+          "minLength": 10,
+          "maxLength": 100
+        },
+        "platform": {
+          "type": "string",
+          "description": "Device platform label (ios, android, desktop, web).",
+          "maxLength": 20
+        },
+        "userAgent": {
+          "type": "string",
+          "description": "Truncated browser user agent string for device identification.",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "subId",
+        "endpoint",
+        "p256dh",
+        "auth",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkerNotificationState": {
+      "title": "WorkerNotificationState",
+      "description": "Server-managed deduplication and previous player availability snapshot per user.",
+      "type": "object",
+      "properties": {
+        "sentKeys": {
+          "type": "object",
+          "description": "Map of deduplication key to sent epoch timestamp (ms)."
+        },
+        "playerStatuses": {
+          "type": "object",
+          "description": "Map of {betId}|{pid} to last seen availability bucket."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last worker evaluation timestamp."
+        }
+      }
     }
   },
   "firestore": {
@@ -351,6 +452,18 @@
         "$ref": "#/entities/UserBet"
       },
       "description": "Private subcollection of saved multi wagers accessible only to the owning user."
+    },
+    "/users/{userId}/pushSubscriptions/{subId}": {
+      "schema": {
+        "$ref": "#/entities/PushSubscription"
+      },
+      "description": "Private subcollection of Web Push device subscriptions belonging only to the owning user."
+    },
+    "/users/{userId}/notificationState/{stateId}": {
+      "schema": {
+        "$ref": "#/entities/WorkerNotificationState"
+      },
+      "description": "Server-managed notification deduplication state per user (client write denied)."
     },
     "/teamDay/{docId}": {
       "schema": {

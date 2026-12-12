@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -124,6 +125,9 @@ export interface UserProfileSettings {
   learnOn: boolean;
   confSizeOn: boolean;
   alertsOn: boolean;
+  notifyTargetReached?: boolean;
+  notifyPlayerUnavailable?: boolean;
+  notifyBetWon?: boolean;
   photosOn: boolean;
   themeMode: ThemeMode;
   oddsApiKey?: string;
@@ -152,6 +156,9 @@ function sanitizeProfileFields(input: UserProfileSettings, uid: string): Record<
     learnOn: Boolean(input.learnOn),
     confSizeOn: Boolean(input.confSizeOn),
     alertsOn: Boolean(input.alertsOn),
+    notifyTargetReached: input.notifyTargetReached !== false,
+    notifyPlayerUnavailable: input.notifyPlayerUnavailable !== false,
+    notifyBetWon: input.notifyBetWon !== false,
     photosOn: Boolean(input.photosOn),
     themeMode: input.themeMode === 'light' || input.themeMode === 'dark' ? input.themeMode : 'system',
   };
@@ -312,6 +319,13 @@ export async function updateUserProfilePatch(
   if (patch.learnOn !== undefined) safePatch.learnOn = Boolean(patch.learnOn);
   if (patch.confSizeOn !== undefined) safePatch.confSizeOn = Boolean(patch.confSizeOn);
   if (patch.alertsOn !== undefined) safePatch.alertsOn = Boolean(patch.alertsOn);
+  if (patch.notifyTargetReached !== undefined) {
+    safePatch.notifyTargetReached = Boolean(patch.notifyTargetReached);
+  }
+  if (patch.notifyPlayerUnavailable !== undefined) {
+    safePatch.notifyPlayerUnavailable = Boolean(patch.notifyPlayerUnavailable);
+  }
+  if (patch.notifyBetWon !== undefined) safePatch.notifyBetWon = Boolean(patch.notifyBetWon);
   if (patch.photosOn !== undefined) safePatch.photosOn = Boolean(patch.photosOn);
   if (patch.themeMode !== undefined) {
     safePatch.themeMode =
@@ -349,6 +363,9 @@ export function subscribeToUserProfile(
         learnOn: d.learnOn !== false,
         confSizeOn: d.confSizeOn !== false,
         alertsOn: d.alertsOn !== false,
+        notifyTargetReached: d.notifyTargetReached !== false,
+        notifyPlayerUnavailable: d.notifyPlayerUnavailable !== false,
+        notifyBetWon: d.notifyBetWon !== false,
         photosOn: d.photosOn !== false,
         themeMode: d.themeMode === 'light' || d.themeMode === 'dark' ? d.themeMode : 'system',
         oddsApiKey: typeof d.oddsApiKey === 'string' ? d.oddsApiKey : '',
@@ -678,4 +695,70 @@ export async function saveFirestoreBoxscore(data: CachedBoxscoreDoc): Promise<vo
     // Non-fatal shared cache write
   }
 }
+
+export interface PushSubscriptionInput {
+  subId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  platform: string;
+  userAgent: string;
+}
+
+export async function savePushSubscriptionToCloud(
+  uid: string,
+  input: PushSubscriptionInput
+): Promise<void> {
+  const subId = String(input.subId || '').slice(0, 64);
+  if (!/^[a-zA-Z0-9_\-]+$/.test(subId)) {
+    throw new Error('Invalid push subscription ID');
+  }
+  const path = `users/${uid}/pushSubscriptions/${subId}`;
+  const ref = doc(db, 'users', uid, 'pushSubscriptions', subId);
+  const endpoint = String(input.endpoint || '').trim().slice(0, 1000);
+  const p256dh = String(input.p256dh || '').trim().slice(0, 200);
+  const authKey = String(input.auth || '').trim().slice(0, 100);
+  const platform = String(input.platform || 'web').trim().slice(0, 20) || 'web';
+  const userAgent = String(input.userAgent || '').trim().slice(0, 200) || 'web';
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        endpoint,
+        p256dh,
+        auth: authKey,
+        platform,
+        userAgent,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        subId,
+        endpoint,
+        p256dh,
+        auth: authKey,
+        platform,
+        userAgent,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePushSubscriptionFromCloud(uid: string, subId: string): Promise<void> {
+  if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(subId)) return;
+  const path = `users/${uid}/pushSubscriptions/${subId}`;
+  const ref = doc(db, 'users', uid, 'pushSubscriptions', subId);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 

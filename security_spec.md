@@ -9,17 +9,23 @@
    - `/teamDay/{docId}`, `/schedules/{teamId}`, and `/boxscores/{eventId}` require authentication (`request.auth != null`), disallow collection-wide `list` scraping (`allow list: if false`), enforce exact key matching (`hasAll` + `hasOnly`), bounded collection sizes (`roster <= 30`, `gamelogs <= 30`, `events <= 150`, `m <= 60`), and `updatedAt == request.time`.
    - `/boxscores/{eventId}` only permits permanent finished boxscores (`done == true`), bounds optional `margin` (`0 <= margin <= 200`), and is strictly immutable (`allow update: if false; allow delete: if false;`).
    - Client delete is disabled across all shared cache collections (`allow delete: if false`).
+6. **Web Push Subscriptions & Server Notification State**:
+   - `/users/{userId}/pushSubscriptions/{subId}` enforces strict owner-only access (`isOwner(userId)` + `ownerId == request.auth.uid`), validates HTTPS endpoint URLs (`^https://.+`, <= 1000 chars) and bounded `p256dh`/`auth` keys, enforces immutable `ownerId`/`subId`/`createdAt`, and rejects unexpected fields.
+   - `/users/{userId}/notificationState/{stateId}` allows owner `get` only and denies all client writes (`allow create, update, delete: if false`) so deduplication state is written solely by the server worker.
+   - `/systemState/{docId}` denies all client reads and writes (`allow read, write: if false`).
 
 ## 2. Adversarial Payloads Covered
 1. Unauthenticated read of `/users/userA` or `/teamDay/2026-12-11_13`.
-2. Cross-user read of `/users/userA/bets/1001` signed in as `userB`.
+2. Cross-user read of `/users/userA/bets/1001` or `/users/userA/pushSubscriptions/sub_abc` signed in as `userB`.
 3. Collection-wide `list` scrape on `/teamDay`, `/schedules`, or `/boxscores`.
 4. Identity spoofing on create: `userB` creating `/users/userB/bets/1001` with `ownerId: "userA"`.
-5. Shadow/ghost field injection on `/users/userA` or `/teamDay/{docId}` (`{ ..., isAdmin: true }`).
+5. Shadow/ghost field injection on `/users/userA`, `/users/userA/pushSubscriptions/{subId}`, or `/teamDay/{docId}` (`{ ..., isAdmin: true }`).
 6. Non-finished boxscore pollution: writing `/boxscores/401704921` with `done: false`.
 7. Mutating an archived finished boxscore `/boxscores/401704921` via update or delete.
 8. Oversized ID poisoning (`docId` > 128 chars or invalid chars like `bad$id`).
-9. Oversized payload DoW (`roster.size() > 30`, `events.size() > 150`, `game.size() > 80`).
+9. Oversized payload DoW (`roster.size() > 30`, `events.size() > 150`, `game.size() > 80`, `endpoint.size() > 1000`).
 10. Unbounded array poisoning (`legs` empty or > 12 items).
 11. Timestamp tampering (`updatedAt` != `request.time`).
 12. Immutable field overwrite (`teamId`/`day` on `/teamDay` update or `ownerId`/`betId` on bet update).
+13. Non-HTTPS push endpoint injection (`http://evil.local/push`) on `/users/userA/pushSubscriptions/{subId}`.
+14. Client write attempt to `/users/userA/notificationState/worker` or `/systemState/cronWorkerLock`.

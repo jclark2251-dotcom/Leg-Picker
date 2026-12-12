@@ -47,6 +47,9 @@ service cloud.firestore {
         'learnOn',
         'confSizeOn',
         'alertsOn',
+        'notifyTargetReached',
+        'notifyPlayerUnavailable',
+        'notifyBetWon',
         'photosOn',
         'themeMode',
         'oddsApiKey',
@@ -68,6 +71,9 @@ service cloud.firestore {
       && data.learnOn is bool
       && data.confSizeOn is bool
       && data.alertsOn is bool
+      && (!('notifyTargetReached' in data) || data.notifyTargetReached is bool)
+      && (!('notifyPlayerUnavailable' in data) || data.notifyPlayerUnavailable is bool)
+      && (!('notifyBetWon' in data) || data.notifyBetWon is bool)
       && data.photosOn is bool
       && data.themeMode is string
       && data.themeMode.size() <= 10
@@ -78,6 +84,49 @@ service cloud.firestore {
       && (!('sheetUrl' in data) || (data.sheetUrl is string && data.sheetUrl.size() <= 500))
       && (!('sheetToken' in data) || (data.sheetToken is string && data.sheetToken.size() <= 128))
       && (!('ntfyTopic' in data) || (data.ntfyTopic is string && data.ntfyTopic.size() <= 128))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPushSubscription(data, subId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'subId',
+        'endpoint',
+        'p256dh',
+        'auth',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'subId',
+        'endpoint',
+        'p256dh',
+        'auth',
+        'platform',
+        'userAgent',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && isValidId(data.ownerId)
+      && data.subId is string
+      && data.subId == subId
+      && isValidId(data.subId)
+      && data.subId.size() <= 64
+      && data.endpoint is string
+      && data.endpoint.size() >= 10
+      && data.endpoint.size() <= 1000
+      && data.endpoint.matches('^https://.+')
+      && data.p256dh is string
+      && data.p256dh.size() >= 20
+      && data.p256dh.size() <= 200
+      && data.auth is string
+      && data.auth.size() >= 10
+      && data.auth.size() <= 100
+      && (!('platform' in data) || (data.platform is string && data.platform.size() <= 20))
+      && (!('userAgent' in data) || (data.userAgent is string && data.userAgent.size() <= 200))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -263,6 +312,9 @@ service cloud.firestore {
           'learnOn',
           'confSizeOn',
           'alertsOn',
+          'notifyTargetReached',
+          'notifyPlayerUnavailable',
+          'notifyBetWon',
           'photosOn',
           'themeMode',
           'oddsApiKey',
@@ -313,6 +365,48 @@ service cloud.firestore {
           && isValidId(betId)
           && isOwner(userId)
           && existing().ownerId == request.auth.uid;
+      }
+
+      match /pushSubscriptions/{subId} {
+        allow get: if isValidId(userId)
+          && isValidId(subId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(subId)
+          && isValidPushSubscription(incoming(), subId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(subId)
+          && isValidPushSubscription(incoming(), subId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().subId == existing().subId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'endpoint',
+            'p256dh',
+            'auth',
+            'platform',
+            'userAgent',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(subId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /notificationState/{stateId} {
+        allow get: if isValidId(userId) && isValidId(stateId) && isOwner(userId);
+        allow list: if false;
+        allow create, update, delete: if false;
       }
     }
 
@@ -369,6 +463,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if false;
       allow delete: if false;
+    }
+
+    match /systemState/{docId} {
+      allow read, write: if false;
     }
   }
 }

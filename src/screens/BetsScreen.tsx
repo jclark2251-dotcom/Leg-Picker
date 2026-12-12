@@ -18,6 +18,7 @@ interface BetsScreenProps {
   settling: boolean;
   photosOn: boolean;
   isDark: boolean;
+  highlightedBetId?: number | null;
   onSettle: () => void;
   onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending' | 'void') => void;
   onToggleLegVoid?: (betId: number, legPid: string) => void;
@@ -33,6 +34,7 @@ interface BetCardProps {
   liveBoxes: Record<string, BoxScoreResult>;
   photosOn: boolean;
   isDark: boolean;
+  highlighted?: boolean;
   prefersReduced: boolean;
   onMarkStatus: (id: number, status: 'won' | 'lost' | 'pending' | 'void') => void;
   onToggleLegVoid?: (betId: number, legPid: string) => void;
@@ -79,6 +81,7 @@ const BetCard: React.FC<BetCardProps> = ({
   liveBoxes,
   photosOn,
   isDark,
+  highlighted = false,
   prefersReduced,
   onMarkStatus,
   onToggleLegVoid,
@@ -87,7 +90,14 @@ const BetCard: React.FC<BetCardProps> = ({
   onShareBet,
 }) => {
   const prevStatusRef = useRef(bet.status);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
+
+  useEffect(() => {
+    if (highlighted && cardRef.current) {
+      cardRef.current.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'center' });
+    }
+  }, [highlighted, prefersReduced]);
 
   useEffect(() => {
     if (prevStatusRef.current !== bet.status) {
@@ -228,6 +238,7 @@ const BetCard: React.FC<BetCardProps> = ({
 
   return (
     <motion.div
+      ref={cardRef}
       layout={prefersReduced ? false : 'position'}
       initial={prefersReduced ? false : { opacity: 0, y: 12, scale: 0.985 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -242,7 +253,9 @@ const BetCard: React.FC<BetCardProps> = ({
               layout: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
             }
       }
-      className={`relative rounded-2xl bg-white dark:bg-[#141922] border ${borderTone} p-4 transition-colors duration-300`}
+      className={`relative rounded-2xl bg-white dark:bg-[#141922] border ${borderTone} ${
+        highlighted ? 'ring-2 ring-[#ff5a1f] ring-offset-2 ring-offset-[#f4f5f8] dark:ring-offset-[#0b0e14]' : ''
+      } p-4 transition-colors duration-300`}
     >
       {pulseKey > 0 && !prefersReduced && (
         <motion.div
@@ -382,6 +395,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
   settling,
   photosOn,
   isDark,
+  highlightedBetId,
   onSettle,
   onMarkStatus,
   onToggleLegVoid,
@@ -394,6 +408,16 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [datePreset, setDatePreset] = useState<DatePreset>('all');
   const [customDate, setCustomDate] = useState('');
+
+  useEffect(() => {
+    if (!highlightedBetId) return;
+    if (bets.some((b) => b.id === highlightedBetId)) {
+      setSearch('');
+      setStatusFilter('all');
+      setDatePreset('all');
+      setCustomDate('');
+    }
+  }, [bets, highlightedBetId]);
 
   const { won, lost, voidCount, settledCount, staked, pl, roi, pend } = useMemo(() => {
     const w = bets.filter((x) => x.status === 'won');
@@ -642,6 +666,7 @@ export const BetsScreen: React.FC<BetsScreenProps> = ({
                 liveBoxes={liveBoxes}
                 photosOn={photosOn}
                 isDark={isDark}
+                highlighted={Boolean(highlightedBetId && x.id === highlightedBetId)}
                 prefersReduced={prefersReduced}
                 onMarkStatus={onMarkStatus}
                 onToggleLegVoid={onToggleLegVoid}
