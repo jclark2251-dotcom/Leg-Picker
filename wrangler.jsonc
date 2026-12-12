@@ -29,7 +29,7 @@
     {
       "binding": "DB",
       "database_name": "leg-picker-push",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+      "database_id": "99dc6e92-c0f8-457c-8422-e392b93c21d4"
     }
   ],
   "vars": {
