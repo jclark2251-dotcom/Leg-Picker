@@ -135,43 +135,125 @@ interface PushNotificationPayload {
   renotify?: boolean;
 }
 
+import { recordPushDiagnostic } from './lib/pushDiagnostics';
+
 swSelf.addEventListener('push', (event) => {
-  let payload: PushNotificationPayload = {};
-  if (event.data) {
-    try {
-      const parsed = event.data.json();
-      if (parsed && typeof parsed === 'object') {
-        payload = parsed as PushNotificationPayload;
+  event.waitUntil(
+    (async () => {
+      const receivedAt = Date.now();
+      let payload: PushNotificationPayload = {};
+      let parseSuccess = false;
+      let dataType: 'json' | 'text' | 'empty' = 'empty';
+
+      if (event.data) {
+        dataType = 'text';
+        try {
+          const parsed = event.data.json();
+          if (parsed && typeof parsed === 'object') {
+            payload = parsed as PushNotificationPayload;
+            parseSuccess = true;
+            dataType = 'json';
+          }
+        } catch {
+          try {
+            payload = { body: event.data.text() };
+            dataType = 'text';
+          } catch {
+            payload = {};
+          }
+        }
       }
-    } catch {
+
+      const title = payload.title || 'Leg Picker';
+      const body = payload.body || 'Tap to view your saved bets in Leg Picker.';
+      const url = payload.url || '/?tab=bets';
+
+      const iconUrl = new URL(payload.icon || '/pwa-192x192.png', swSelf.location.origin).href;
+      const badgeUrl = new URL(payload.badge || '/pwa-192x192.png', swSelf.location.origin).href;
+
+      const options: NotificationOptions & { renotify?: boolean } = {
+        body,
+        icon: iconUrl,
+        badge: badgeUrl,
+        tag: payload.tag || `${payload.type || 'lp'}-${payload.betId || 'general'}-${payload.pid || ''}`,
+        data: {
+          url,
+          betId: payload.betId,
+          pid: payload.pid,
+          eid: payload.eid,
+          type: payload.type,
+        },
+      };
+
+      if (typeof payload.renotify === 'boolean') {
+        options.renotify = payload.renotify;
+      }
+
+      let showSuccess = false;
+      let showError = '';
+      let fallbackAttempted = false;
+      let fallbackSuccess = false;
+      let fallbackError = '';
+
       try {
-        payload = { body: event.data.text() };
-      } catch {
-        payload = {};
+        await swSelf.registration.showNotification(title, options);
+        showSuccess = true;
+      } catch (err) {
+        showSuccess = false;
+        showError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        console.error('showNotification primary call failed:', showError);
+
+        // Fallback: try minimal notification options (strip icon/badge/tag/renotify)
+        fallbackAttempted = true;
+        try {
+          await swSelf.registration.showNotification(title, {
+            body,
+            data: { url },
+          });
+          fallbackSuccess = true;
+        } catch (fbErr) {
+          fallbackSuccess = false;
+          fallbackError = fbErr instanceof Error ? `${fbErr.name}: ${fbErr.message}` : String(fbErr);
+          console.error('showNotification minimal fallback failed:', fallbackError);
+        }
       }
-    }
-  }
 
-  const title = payload.title || 'Leg Picker';
-  const body = payload.body || 'Tap to view your saved bets in Leg Picker.';
-  const url = payload.url || '/?tab=bets';
+      // Record diagnostic into IndexedDB
+      await recordPushDiagnostic({
+        timestamp: receivedAt,
+        dateStr: new Date(receivedAt).toISOString(),
+        source: 'sw_push_event',
+        hasData: Boolean(event.data),
+        dataType,
+        parseSuccess,
+        title,
+        bodyPreview: body.slice(0, 100),
+        tag: options.tag,
+        showNotificationCalled: true,
+        showNotificationSuccess: showSuccess,
+        showNotificationError: showError || undefined,
+        fallbackAttempted,
+        fallbackSuccess,
+        fallbackError: fallbackError || undefined,
+      });
 
-  const options: NotificationOptions & { renotify?: boolean } = {
-    body,
-    icon: payload.icon || '/pwa-192x192.png',
-    badge: payload.badge || '/pwa-192x192.png',
-    tag: payload.tag || `${payload.type || 'lp'}-${payload.betId || 'general'}-${payload.pid || ''}`,
-    renotify: Boolean(payload.renotify),
-    data: {
-      url,
-      betId: payload.betId,
-      pid: payload.pid,
-      eid: payload.eid,
-      type: payload.type,
-    },
-  };
-
-  event.waitUntil(swSelf.registration.showNotification(title, options));
+      // Notify any currently open window clients
+      try {
+        const clients = await swSelf.clients.matchAll({ type: 'window' });
+        for (const client of clients) {
+          client.postMessage({
+            type: 'SW_PUSH_EVENT_DIAGNOSTIC',
+            timestamp: receivedAt,
+            title,
+            showSuccess: showSuccess || fallbackSuccess,
+            error: showError || fallbackError || undefined,
+          });
+        }
+      } catch {
+        // Ignore client message errors
+      }
+    })()
+  );
 });
 
 swSelf.addEventListener('notificationclick', (event) => {

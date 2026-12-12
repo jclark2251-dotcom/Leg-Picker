@@ -2,7 +2,14 @@ import React from 'react';
 import { ChevronRight, Cloud, Lock, LogIn, RefreshCw, ScanFace } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { ApiMetricsSnapshot, ThemeMode } from '../types';
-import type { PushTestResultDisplay } from '../lib/push';
+import {
+  clearPushDiagnostics,
+  getPushDiagnostics,
+  inspectClientPushDiagnostics,
+  type ClientPushDiagnosticsInfo,
+  type PushDiagnosticEvent,
+  type PushTestResultDisplay,
+} from '../lib/push';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { OddsSetupGuide } from '../components/OddsSetupGuide';
 
@@ -118,6 +125,27 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onUpdateDailyBudget,
 }) => {
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [clientDiag, setClientDiag] = React.useState<ClientPushDiagnosticsInfo | null>(null);
+  const [swDiagEvents, setSwDiagEvents] = React.useState<PushDiagnosticEvent[]>([]);
+  const [loadingDiag, setLoadingDiag] = React.useState(false);
+
+  const refreshDiagnostics = React.useCallback(async () => {
+    setLoadingDiag(true);
+    try {
+      const [c, events] = await Promise.all([
+        inspectClientPushDiagnostics(),
+        getPushDiagnostics(15),
+      ]);
+      setClientDiag(c);
+      setSwDiagEvents(events);
+    } finally {
+      setLoadingDiag(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void refreshDiagnostics();
+  }, [refreshDiagnostics, pushTestResult]);
   const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -565,7 +593,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                               }`}
                             >
                               <div className="flex items-center justify-between font-mono">
-                                <span>Sub: {att.subId.slice(0, 12)}...</span>
+                                <span className="font-semibold">
+                                  Sub: {att.subId.slice(0, 12)}...
+                                  {clientDiag?.subId === att.subId && (
+                                    <span className="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200 font-sans font-medium">
+                                      This device
+                                    </span>
+                                  )}
+                                </span>
                                 <span className="font-bold">HTTP {att.status} ({att.ok ? 'SUCCESS' : 'FAILED'})</span>
                               </div>
                               {att.error && (
@@ -585,6 +620,126 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   ) : null}
                 </div>
               )}
+
+              {/* Device & Service Worker Inspection Panel */}
+              <div className="p-4 bg-white dark:bg-[#141922] border-t border-slate-200 dark:border-slate-800 space-y-3.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold text-slate-900 dark:text-white text-[13px]">
+                    iPhone PWA & Service Worker Status
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => void refreshDiagnostics()}
+                      disabled={loadingDiag}
+                      className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                    >
+                      {loadingDiag ? 'Checking...' : 'Refresh'}
+                    </button>
+                    {swDiagEvents.length > 0 && (
+                      <button
+                        onClick={async () => {
+                          await clearPushDiagnostics();
+                          void refreshDiagnostics();
+                        }}
+                        className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 hover:text-red-600 rounded-lg transition"
+                      >
+                        Clear SW Log
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Device Environment Checks */}
+                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500 dark:text-slate-400 font-medium">Home Screen Mode (iOS)</div>
+                    <div className={`font-semibold mt-0.5 ${clientDiag?.isStandalone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                      {clientDiag?.isStandalone ? 'Standalone PWA (Home Screen) ✓' : 'Browser Tab (Not installed)'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500 dark:text-slate-400 font-medium">Notification Permission</div>
+                    <div className={`font-semibold mt-0.5 ${clientDiag?.notificationPermission === 'granted' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                      {clientDiag?.notificationPermission === 'granted' ? 'Granted ✓' : clientDiag?.notificationPermission || 'Unknown'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500 dark:text-slate-400 font-medium">Service Worker</div>
+                    <div className={`font-semibold mt-0.5 ${clientDiag?.activeServiceWorker ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+                      {clientDiag?.activeServiceWorker ? `Active (scope: ${clientDiag.serviceWorkerScope || '/'})` : 'Inactive'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500 dark:text-slate-400 font-medium">This Device Sub ID</div>
+                    <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate" title={clientDiag?.subId}>
+                      {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
+                    </div>
+                  </div>
+                </div>
+
+                {clientDiag?.isIOS && !clientDiag.isStandalone && (
+                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40 rounded-xl text-amber-800 dark:text-amber-300 text-[11px] leading-relaxed">
+                    ⚠️ <strong>iOS Requirement:</strong> On iPhone/iPad, Web Push notifications only operate when Leg Picker is launched from your Home Screen (Share → Add to Home Screen). Notifications cannot be displayed while in a Safari browser tab.
+                  </div>
+                )}
+
+                {/* Service Worker Push Event Log from IndexedDB */}
+                <div className="space-y-1.5 pt-1">
+                  <div className="font-medium text-slate-600 dark:text-slate-400 text-[11px] flex items-center justify-between">
+                    <span>Service Worker Push Events (IndexedDB log):</span>
+                    <span>{swDiagEvents.length} recorded</span>
+                  </div>
+
+                  {swDiagEvents.length === 0 ? (
+                    <div className="p-3 bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">
+                      No push events have been received by this Service Worker yet.
+                      <div className="mt-1 text-[10px] opacity-80">
+                        When Apple APNs delivers a push to this phone, the Service Worker immediately logs the arrival, payload, and showNotification() result here.
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-48 overflow-y-auto">
+                      {swDiagEvents.map((evt, idx) => (
+                        <div
+                          key={evt.id ?? idx}
+                          className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                            evt.showNotificationSuccess || evt.fallbackSuccess
+                              ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                              : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between font-mono">
+                            <span>{new Date(evt.timestamp).toLocaleTimeString()}</span>
+                            <span className="font-bold">
+                              {evt.showNotificationSuccess
+                                ? 'showNotification: OK'
+                                : evt.fallbackSuccess
+                                  ? 'Fallback OK'
+                                  : 'showNotification: FAILED'}
+                            </span>
+                          </div>
+                          <div className="font-medium text-[11px]">
+                            {evt.title || 'Notification'} {evt.bodyPreview ? `— ${evt.bodyPreview}` : ''}
+                          </div>
+                          {evt.showNotificationError && (
+                            <div className="text-[10px] text-red-600 dark:text-red-400 font-mono break-words">
+                              Error: {evt.showNotificationError}
+                            </div>
+                          )}
+                          {evt.fallbackAttempted && (
+                            <div className="text-[10px] opacity-85">
+                              Fallback attempted: {evt.fallbackSuccess ? 'Succeeded' : `Failed (${evt.fallbackError || 'unknown'})`}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             </>
           )}
         </div>

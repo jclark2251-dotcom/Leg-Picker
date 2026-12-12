@@ -58,7 +58,13 @@ function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function computeSubId(endpoint: string): Promise<string> {
+export {
+  clearPushDiagnostics,
+  getPushDiagnostics,
+  type PushDiagnosticEvent,
+} from './pushDiagnostics';
+
+export async function computeSubId(endpoint: string): Promise<string> {
   const data = new TextEncoder().encode(endpoint);
   const hashBuffer = await crypto.subtle.digest('SHA-256', data);
   const bytes = new Uint8Array(hashBuffer);
@@ -117,6 +123,69 @@ export async function getCurrentPushSubscription(): Promise<PushSubscription | n
   } catch {
     return null;
   }
+}
+
+export interface ClientPushDiagnosticsInfo {
+  isIOS: boolean;
+  isStandalone: boolean;
+  notificationPermission: NotificationPermission | 'unsupported';
+  serviceWorkerSupported: boolean;
+  pushManagerSupported: boolean;
+  activeServiceWorker: boolean;
+  serviceWorkerScope?: string;
+  hasSubscription: boolean;
+  subId?: string;
+  endpointHost?: string;
+  maskedEndpoint?: string;
+  hasP256dh?: boolean;
+  hasAuth?: boolean;
+}
+
+export async function inspectClientPushDiagnostics(): Promise<ClientPushDiagnosticsInfo> {
+  const env = getPushEnvironmentState();
+  const reg = await getReadyRegistration();
+  let sub: PushSubscription | null = null;
+  try {
+    sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
+  } catch {
+    sub = null;
+  }
+
+  let subId = '';
+  let endpointHost = '';
+  let maskedEndpoint = '';
+  let hasP256dh = false;
+  let hasAuth = false;
+
+  if (sub) {
+    subId = await computeSubId(sub.endpoint);
+    try {
+      const u = new URL(sub.endpoint);
+      endpointHost = u.hostname;
+      const endPart = sub.endpoint.slice(-10);
+      maskedEndpoint = `https://${u.hostname}/...${endPart}`;
+    } catch {
+      maskedEndpoint = 'https://...';
+    }
+    hasP256dh = Boolean(sub.getKey('p256dh'));
+    hasAuth = Boolean(sub.getKey('auth'));
+  }
+
+  return {
+    isIOS: env.isIOS,
+    isStandalone: env.isStandalone,
+    notificationPermission: env.permission,
+    serviceWorkerSupported: typeof navigator !== 'undefined' && 'serviceWorker' in navigator,
+    pushManagerSupported: typeof window !== 'undefined' && 'PushManager' in window,
+    activeServiceWorker: Boolean(reg?.active),
+    serviceWorkerScope: reg?.scope,
+    hasSubscription: Boolean(sub),
+    subId: subId || undefined,
+    endpointHost: endpointHost || undefined,
+    maskedEndpoint: maskedEndpoint || undefined,
+    hasP256dh,
+    hasAuth,
+  };
 }
 
 async function persistBrowserSubscription(uid: string, sub: PushSubscription): Promise<string> {
