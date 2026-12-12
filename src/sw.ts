@@ -21,14 +21,18 @@ interface SwNotificationData {
   type?: string;
 }
 
-interface SwPushEvent extends ExtendableEvent {
+interface SwExtendableEvent extends Event {
+  waitUntil(f: Promise<unknown>): void;
+}
+
+interface SwPushEvent extends SwExtendableEvent {
   data?: {
     json(): unknown;
     text(): string;
   } | null;
 }
 
-interface SwNotificationClickEvent extends ExtendableEvent {
+interface SwNotificationClickEvent extends SwExtendableEvent {
   action: string;
   notification: Notification & {
     data?: SwNotificationData;
@@ -36,12 +40,11 @@ interface SwNotificationClickEvent extends ExtendableEvent {
   };
 }
 
-interface SwExtendableMessageEvent extends ExtendableEvent {
+interface SwExtendableMessageEvent extends SwExtendableEvent {
   data?: { type?: string };
 }
 
 interface SwGlobalScope {
-  __WB_MANIFEST: Array<PrecacheEntry | string>;
   location: Location;
   skipWaiting(): Promise<void>;
   clients: {
@@ -52,6 +55,12 @@ interface SwGlobalScope {
   addEventListener(type: 'message', listener: (event: SwExtendableMessageEvent) => void): void;
   addEventListener(type: 'push', listener: (event: SwPushEvent) => void): void;
   addEventListener(type: 'notificationclick', listener: (event: SwNotificationClickEvent) => void): void;
+}
+
+declare global {
+  interface Window {
+    __WB_MANIFEST: Array<PrecacheEntry | string>;
+  }
 }
 
 const swSelf = self as unknown as SwGlobalScope;
@@ -67,7 +76,7 @@ swSelf.addEventListener('message', (event) => {
 });
 
 cleanupOutdatedCaches();
-precacheAndRoute(swSelf.__WB_MANIFEST);
+precacheAndRoute(self.__WB_MANIFEST);
 
 // SPA navigation fallback, preserving /api/ exclusion
 try {
