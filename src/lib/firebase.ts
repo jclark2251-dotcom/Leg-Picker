@@ -16,6 +16,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
   limit,
   onSnapshot,
@@ -724,9 +725,16 @@ export async function savePushSubscriptionToCloud(
   const userAgent = String(input.userAgent || '').trim().slice(0, 200) || 'web';
 
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
+    const q = query(
+      collection(db, 'users', uid, 'pushSubscriptions'),
+      where('ownerId', '==', uid),
+      where('subId', '==', subId),
+      limit(1)
+    );
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const existingRef = snap.docs[0].ref;
+      await updateDoc(existingRef, {
         endpoint,
         p256dh,
         auth: authKey,
