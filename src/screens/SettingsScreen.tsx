@@ -500,12 +500,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <div className="text-[15px] text-slate-900 dark:text-white">
                     {pushTestRemainingSec > 0
                       ? `Background test scheduled (${pushTestRemainingSec}s)`
-                      : 'Send background test push (1m delay)'}
+                      : 'Send background test push (10s delay)'}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     {pushTestRemainingSec > 0
                       ? 'You can lock your phone or exit the app now — push will arrive shortly'
-                      : 'Waits 1 minute so you can turn off your screen or close the app'}
+                      : 'Waits 10 seconds so you can turn off your screen or close the app'}
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />

@@ -463,7 +463,7 @@ export async function fetchBackgroundPushTestStatus(): Promise<{ lastResult?: un
 }
 
 export async function sendBackgroundPushTest(
-  delaySeconds = 60
+  delaySeconds = 10
 ): Promise<BackgroundPushTestResult> {
   const token = await getFirebaseIdToken();
   if (!token) {

@@ -1871,10 +1871,10 @@ async function startServer(): Promise<void> {
     const rawDelay = rawBody.delaySeconds;
     const delaySeconds =
       rawDelay === undefined || rawDelay === null || rawDelay === ''
-        ? 60
+        ? 10
         : Number.isFinite(Number(rawDelay))
           ? Math.max(0, Math.min(300, Math.round(Number(rawDelay))))
-          : 60;
+          : 10;
 
     const workerEnv: WorkerEnv = {
       ASSETS: {

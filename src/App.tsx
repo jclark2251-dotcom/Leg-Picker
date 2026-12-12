@@ -2477,15 +2477,15 @@ export default function App() {
               onTestBackgroundPush={async () => {
                 setPushBusy(true);
                 try {
-                  const res = await sendBackgroundPushTest(60);
+                  const res = await sendBackgroundPushTest(10);
                   if (res.totalSubs === 0) {
                     setPushTestScheduledFor(null);
                     setSyncMsg('No active push subscription found on the server yet.');
                   } else if (res.scheduled) {
-                    const targetMs = res.scheduledFor || Date.now() + (res.delaySeconds || 60) * 1000;
+                    const targetMs = res.scheduledFor || Date.now() + (res.delaySeconds || 10) * 1000;
                     setPushTestScheduledFor(targetMs);
                     setSyncMsg(
-                      `Test push scheduled for 1 minute from now (${res.totalSubs} device${res.totalSubs > 1 ? 's' : ''}). You can lock your phone or exit the app now.`
+                      `Test push scheduled for 10 seconds from now (${res.totalSubs} device${res.totalSubs > 1 ? 's' : ''}). You can lock your phone or exit the app now.`
                     );
                   } else {
                     setPushTestScheduledFor(null);

@@ -32,7 +32,7 @@ import type {
   WorkerScheduledController,
 } from './types';
 
-const DEFAULT_TEST_DELAY_SECONDS = 60;
+const DEFAULT_TEST_DELAY_SECONDS = 10;
 const MAX_TEST_DELAY_SECONDS = 300;
 const PENDING_TEST_KEY = 'pendingTest';
 
