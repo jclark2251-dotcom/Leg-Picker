@@ -43,6 +43,7 @@ interface SettingsScreenProps {
   onToggleNotifyPlayerUnavailable: () => void;
   onToggleNotifyBetWon: () => void;
   onTestBackgroundPush: () => void;
+  onTestImmediatePush: () => void;
   onOpenNtfy: () => void;
   onAskNotify: () => void;
   onTestNotify: () => void;
@@ -96,6 +97,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onToggleNotifyPlayerUnavailable,
   onToggleNotifyBetWon,
   onTestBackgroundPush,
+  onTestImmediatePush,
   onOpenNtfy,
   onAskNotify,
   onTestNotify,
@@ -471,21 +473,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </button>
 
           {pushSubscribed && pushServerConfigured && (
-            <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
-              <div className="min-w-0 pr-4">
-                <div className="text-[15px] text-slate-900 dark:text-white">
-                  {pushTestRemainingSec > 0
-                    ? `Background test scheduled (${pushTestRemainingSec}s)`
-                    : 'Send background test push (1m delay)'}
+            <>
+              <button onClick={onTestImmediatePush} disabled={pushBusy} className={rowBtn}>
+                <div className="min-w-0 pr-4">
+                  <div className="text-[15px] text-slate-900 dark:text-white">
+                    Send immediate test push (0s)
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Tests delivery right now and returns real HTTP status & error results
+                  </div>
                 </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {pushTestRemainingSec > 0
-                    ? 'You can lock your phone or exit the app now — push will arrive shortly'
-                    : 'Waits 1 minute so you can turn off your screen or close the app'}
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </button>
+
+              <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
+                <div className="min-w-0 pr-4">
+                  <div className="text-[15px] text-slate-900 dark:text-white">
+                    {pushTestRemainingSec > 0
+                      ? `Background test scheduled (${pushTestRemainingSec}s)`
+                      : 'Send background test push (1m delay)'}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {pushTestRemainingSec > 0
+                      ? 'You can lock your phone or exit the app now — push will arrive shortly'
+                      : 'Waits 1 minute so you can turn off your screen or close the app'}
+                  </div>
                 </div>
-              </div>
-              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-            </button>
+                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+              </button>
+            </>
           )}
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 px-1 mt-2">

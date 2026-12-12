@@ -2432,6 +2432,26 @@ export default function App() {
                 setNotifyBetWonState(next);
                 persistProfilePatch({ notifyBetWon: next });
               }}
+              onTestImmediatePush={async () => {
+                setPushBusy(true);
+                try {
+                  const res = await sendBackgroundPushTest(0);
+                  if (res.totalSubs === 0) {
+                    setSyncMsg('No active push subscription found on the server yet.');
+                  } else {
+                    const attemptsDesc = (res.attempts || [])
+                      .map((a) => `[Sub ${a.subId}: HTTP ${a.status} ${a.ok ? 'OK' : `FAIL (${a.error || 'error'})`}]`)
+                      .join(' ');
+                    setSyncMsg(
+                      `Immediate test push: ${res.sent} sent, ${res.failed} failed (${res.totalSubs} subs found). ${attemptsDesc}`
+                    );
+                  }
+                } catch (e) {
+                  showToast((e as Error).message || 'Could not send immediate test push');
+                } finally {
+                  setPushBusy(false);
+                }
+              }}
               onTestBackgroundPush={async () => {
                 setPushBusy(true);
                 try {

@@ -66,6 +66,10 @@ export class PushTestScheduler extends DurableObject<WorkerEnv> {
         failed: 0,
       });
     }
+    if (url.pathname === '/status' && request.method === 'GET') {
+      const lastResult = await this.ctx.storage.get('lastResult');
+      return jsonResponse({ ok: true, lastResult: lastResult || null });
+    }
     return jsonResponse({ error: 'Not found' }, 404);
   }
 
@@ -74,15 +78,26 @@ export class PushTestScheduler extends DurableObject<WorkerEnv> {
     await this.ctx.storage.delete(PENDING_TEST_KEY);
     if (!job || !job.subs?.length) return;
     try {
-      await sendTestPushToSubscriptions({
+      const result = await sendTestPushToSubscriptions({
         env: this.env,
         uid: job.uid,
         subs: job.subs,
         idToken: job.idToken,
         delaySeconds: job.delaySeconds,
       });
+      await this.ctx.storage.put('lastResult', {
+        timestamp: Date.now(),
+        delaySeconds: job.delaySeconds,
+        ...result,
+      });
     } catch (err) {
-      console.error('Scheduled push test alarm failed:', err);
+      const errMessage = err instanceof Error ? err.message : String(err);
+      console.error('Scheduled push test alarm failed:', errMessage);
+      await this.ctx.storage.put('lastResult', {
+        timestamp: Date.now(),
+        delaySeconds: job.delaySeconds,
+        error: errMessage,
+      });
     }
   }
 }
@@ -360,6 +375,27 @@ export default {
         const message = err instanceof Error ? err.message : 'Push test failed';
         const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
         return jsonResponse({ error: message }, status);
+      }
+    }
+
+    if (url.pathname === '/api/push/test/status' && request.method === 'GET') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (env.PUSH_TEST_SCHEDULER) {
+          const doId = env.PUSH_TEST_SCHEDULER.idFromName(decoded.uid);
+          const stub = env.PUSH_TEST_SCHEDULER.get(doId);
+          const res = await stub.fetch('https://push-test-scheduler/status');
+          const data = await res.json().catch(() => ({}));
+          return jsonResponse(data);
+        }
+        return jsonResponse({ ok: true, lastResult: null });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to fetch test status' }, 500);
       }
     }
 

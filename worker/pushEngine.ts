@@ -1243,30 +1243,54 @@ export function buildTestPushPayload(uid: string, delaySeconds = 0): PushMessage
   };
 }
 
+export interface PushTestAttemptDetail {
+  subId: string;
+  status: number;
+  ok: boolean;
+  expired: boolean;
+  error?: string;
+}
+
+export interface TestPushExecutionResult {
+  sent: number;
+  failed: number;
+  removed: number;
+  totalSubs: number;
+  attempts: PushTestAttemptDetail[];
+}
+
 export async function sendTestPushToSubscriptions(params: {
   env: WorkerEnv;
   uid: string;
   subs: PushSubscriptionDoc[];
   idToken?: string;
   delaySeconds?: number;
-}): Promise<{ sent: number; failed: number; removed: number; totalSubs: number }> {
+}): Promise<TestPushExecutionResult> {
   const { env, uid, subs, idToken, delaySeconds = 0 } = params;
   const vapid = getVapidConfig(env);
   if (!vapid) {
     throw new Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets');
   }
   if (!subs.length) {
-    return { sent: 0, failed: 0, removed: 0, totalSubs: 0 };
+    return { sent: 0, failed: 0, removed: 0, totalSubs: 0, attempts: [] };
   }
 
   const payload = buildTestPushPayload(uid, delaySeconds);
   let sent = 0;
   let failed = 0;
   const expiredSubIds = new Set<string>();
+  const attempts: PushTestAttemptDetail[] = [];
 
   await Promise.all(
     subs.map(async (sub) => {
       const result = await sendWebPushNotification(sub, payload, vapid, 300);
+      attempts.push({
+        subId: sub.subId,
+        status: result.status,
+        ok: result.ok,
+        expired: result.expired,
+        error: result.error,
+      });
       if (result.ok) {
         sent++;
       } else {
@@ -1288,7 +1312,7 @@ export async function sendTestPushToSubscriptions(params: {
     }
   }
 
-  return { sent, failed, removed: expiredSubIds.size, totalSubs: subs.length };
+  return { sent, failed, removed: expiredSubIds.size, totalSubs: subs.length, attempts };
 }
 
 export async function sendTestPushToUser(

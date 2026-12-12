@@ -418,6 +418,14 @@ export async function unregisterBackgroundOnSignOut(
   return { unregistered: true };
 }
 
+export interface PushDeliveryAttempt {
+  subId: string;
+  status: number;
+  ok: boolean;
+  expired: boolean;
+  error?: string;
+}
+
 export interface BackgroundPushTestResult {
   scheduled: boolean;
   delaySeconds: number;
@@ -425,6 +433,24 @@ export interface BackgroundPushTestResult {
   sent: number;
   failed: number;
   totalSubs: number;
+  attempts?: PushDeliveryAttempt[];
+  error?: string;
+}
+
+export async function fetchBackgroundPushTestStatus(): Promise<{ lastResult?: unknown } | null> {
+  const token = await getFirebaseIdToken();
+  if (!token) return null;
+  try {
+    const res = await fetch('/api/push/test/status', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      return (await res.json()) as { lastResult?: unknown };
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
 }
 
 export async function sendBackgroundPushTest(
@@ -477,6 +503,7 @@ export async function sendBackgroundPushTest(
     sent?: number;
     failed?: number;
     totalSubs?: number;
+    attempts?: PushDeliveryAttempt[];
     error?: string;
   };
   if (!res.ok) {
@@ -489,5 +516,6 @@ export async function sendBackgroundPushTest(
     sent: Number(payload.sent) || 0,
     failed: Number(payload.failed) || 0,
     totalSubs: Number(payload.totalSubs) || 0,
+    attempts: Array.isArray(payload.attempts) ? payload.attempts : undefined,
   };
 }
