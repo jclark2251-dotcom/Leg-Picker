@@ -437,6 +437,15 @@ export interface BackgroundPushTestResult {
   error?: string;
 }
 
+export interface PushTestResultDisplay {
+  timestamp: number;
+  totalSubs: number;
+  sent: number;
+  failed: number;
+  attempts: PushDeliveryAttempt[];
+  error?: string;
+}
+
 export async function fetchBackgroundPushTestStatus(): Promise<{ lastResult?: unknown } | null> {
   const token = await getFirebaseIdToken();
   if (!token) return null;

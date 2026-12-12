@@ -2,6 +2,7 @@ import React from 'react';
 import { ChevronRight, Cloud, Lock, LogIn, RefreshCw, ScanFace } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { ApiMetricsSnapshot, ThemeMode } from '../types';
+import type { PushTestResultDisplay } from '../lib/push';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { OddsSetupGuide } from '../components/OddsSetupGuide';
 
@@ -24,6 +25,9 @@ interface SettingsScreenProps {
   pushStatusLabel: string;
   pushServerConfigured: boolean;
   pushTestRemainingSec?: number;
+  pushTestBusy?: boolean;
+  pushTestResult?: PushTestResultDisplay | null;
+  onDismissPushTestResult?: () => void;
   ntfySaved: boolean;
   notifStatus: string;
   photosOn: boolean;
@@ -78,6 +82,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   pushStatusLabel,
   pushServerConfigured,
   pushTestRemainingSec = 0,
+  pushTestBusy = false,
+  pushTestResult = null,
+  onDismissPushTestResult = () => {},
   ntfySaved,
   notifStatus,
   photosOn,
@@ -474,16 +481,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
           {pushSubscribed && pushServerConfigured && (
             <>
-              <button onClick={onTestImmediatePush} disabled={pushBusy} className={rowBtn}>
+              <button onClick={onTestImmediatePush} disabled={pushTestBusy || pushBusy} className={rowBtn}>
                 <div className="min-w-0 pr-4">
                   <div className="text-[15px] text-slate-900 dark:text-white">
-                    Send immediate test push (0s)
+                    {pushTestBusy ? 'Sending immediate push test...' : 'Send immediate test push (0s)'}
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     Tests delivery right now and returns real HTTP status & error results
                   </div>
                 </div>
-                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                <span className="text-xs font-semibold text-sky-600 dark:text-sky-400 shrink-0">
+                  {pushTestBusy ? 'Testing…' : 'Test now'}
+                </span>
               </button>
 
               <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
@@ -501,6 +510,81 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
               </button>
+
+              {(pushTestBusy || pushTestResult) && (
+                <div className="p-4 bg-slate-50 dark:bg-[#0f141d] border-t border-slate-200 dark:border-slate-800 space-y-3 text-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      {pushTestBusy ? 'Running Test Push...' : `Test Push Results (${new Date(pushTestResult!.timestamp).toLocaleTimeString()})`}
+                    </span>
+                    {!pushTestBusy && pushTestResult && (
+                      <button
+                        onClick={onDismissPushTestResult}
+                        className="text-xs px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+
+                  {pushTestBusy ? (
+                    <div className="py-3 text-center text-xs text-slate-500 dark:text-slate-400">
+                      Sending push payload via VAPID and querying push service endpoints...
+                    </div>
+                  ) : pushTestResult?.error ? (
+                    <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-red-700 dark:text-red-300 text-xs">
+                      <strong>Error:</strong> {pushTestResult.error}
+                    </div>
+                  ) : pushTestResult ? (
+                    <>
+                      <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                          <div className="text-slate-500 dark:text-slate-400">Found</div>
+                          <div className="text-base font-bold text-slate-900 dark:text-white">{pushTestResult.totalSubs}</div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                          <div className="text-emerald-600 dark:text-emerald-400">Sent</div>
+                          <div className="text-base font-bold text-emerald-600 dark:text-emerald-400">{pushTestResult.sent}</div>
+                        </div>
+                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                          <div className="text-red-600 dark:text-red-400">Failed</div>
+                          <div className="text-base font-bold text-red-600 dark:text-red-400">{pushTestResult.failed}</div>
+                        </div>
+                      </div>
+
+                      {pushTestResult.attempts && pushTestResult.attempts.length > 0 ? (
+                        <div className="space-y-2">
+                          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Device Attempts:</div>
+                          {pushTestResult.attempts.map((att, i) => (
+                            <div
+                              key={i}
+                              className={`p-2.5 rounded-xl border text-xs flex flex-col gap-1 ${
+                                att.ok
+                                  ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                                  : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between font-mono">
+                                <span>Sub: {att.subId.slice(0, 12)}...</span>
+                                <span className="font-bold">HTTP {att.status} ({att.ok ? 'SUCCESS' : 'FAILED'})</span>
+                              </div>
+                              {att.error && (
+                                <div className="text-[11px] opacity-90 break-words font-sans">
+                                  {att.error}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-xs text-slate-500 dark:text-slate-400 italic">
+                          No subscription delivery attempts recorded.
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              )}
             </>
           )}
         </div>

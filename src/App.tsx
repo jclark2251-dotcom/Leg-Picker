@@ -108,6 +108,7 @@ import {
   sendBackgroundPushTest,
   syncExistingPushSubscription,
   unregisterBackgroundOnSignOut,
+  type PushTestResultDisplay,
 } from './lib/push';
 import {
   batchUpsertUserBetsToCloud,
@@ -662,6 +663,8 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string>('');
   const [bannerState, setBannerState] = useState<{ title: string; body: string; kind: 'ok' | 'bad' } | null>(null);
   const [syncMsg, setSyncMsg] = useState<string>('');
+  const [pushTestResult, setPushTestResult] = useState<PushTestResultDisplay | null>(null);
+  const [pushTestBusy, setPushTestBusy] = useState<boolean>(false);
   const [logs, setLogs] = useState<string[]>([]);
   const toastTimer = useRef<number | null>(null);
   const bannerTimer = useRef<number | null>(null);
@@ -2364,6 +2367,8 @@ export default function App() {
               pushStatusLabel={pushStatusLabel}
               pushServerConfigured={pushServerConfigured}
               pushTestRemainingSec={pushTestRemainingSec}
+              pushTestBusy={pushTestBusy}
+              pushTestResult={pushTestResult}
               ntfySaved={ntfySaved}
               notifStatus={notifPerm}
               photosOn={photosOnState}
@@ -2433,25 +2438,42 @@ export default function App() {
                 persistProfilePatch({ notifyBetWon: next });
               }}
               onTestImmediatePush={async () => {
-                setPushBusy(true);
+                setPushTestBusy(true);
+                setPushTestResult(null);
                 try {
                   const res = await sendBackgroundPushTest(0);
+                  const resultDisplay: PushTestResultDisplay = {
+                    timestamp: Date.now(),
+                    totalSubs: res.totalSubs,
+                    sent: res.sent,
+                    failed: res.failed,
+                    attempts: res.attempts || [],
+                    error: res.error,
+                  };
+                  setPushTestResult(resultDisplay);
                   if (res.totalSubs === 0) {
                     setSyncMsg('No active push subscription found on the server yet.');
                   } else {
-                    const attemptsDesc = (res.attempts || [])
-                      .map((a) => `[Sub ${a.subId}: HTTP ${a.status} ${a.ok ? 'OK' : `FAIL (${a.error || 'error'})`}]`)
-                      .join(' ');
                     setSyncMsg(
-                      `Immediate test push: ${res.sent} sent, ${res.failed} failed (${res.totalSubs} subs found). ${attemptsDesc}`
+                      `Immediate test push: ${res.sent} sent, ${res.failed} failed (${res.totalSubs} subs found).`
                     );
                   }
                 } catch (e) {
-                  showToast((e as Error).message || 'Could not send immediate test push');
+                  const errMessage = (e as Error).message || 'Could not send immediate test push';
+                  setPushTestResult({
+                    timestamp: Date.now(),
+                    totalSubs: 0,
+                    sent: 0,
+                    failed: 1,
+                    attempts: [],
+                    error: errMessage,
+                  });
+                  showToast(errMessage);
                 } finally {
-                  setPushBusy(false);
+                  setPushTestBusy(false);
                 }
               }}
+              onDismissPushTestResult={() => setPushTestResult(null)}
               onTestBackgroundPush={async () => {
                 setPushBusy(true);
                 try {
