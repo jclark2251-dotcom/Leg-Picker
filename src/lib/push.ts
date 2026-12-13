@@ -6,6 +6,7 @@ import {
   savePushSubscriptionToCloud,
   type StoredPushSubscriptionDoc,
 } from './firebase';
+import { SW_DIAG_VERSION } from './pushDiagnostics';
 
 const PENDING_UNREGISTER_KEY = 'lp_pending_push_unregister';
 
@@ -65,6 +66,7 @@ export {
   getFallbackSwDiagnostics,
   getPushDiagnostics,
   readPushDiagnostics,
+  SW_DIAG_VERSION,
   type FallbackSwDiagnosticEntry,
   type PushDiagnosticEvent,
   type PushDiagnosticReadResult,
@@ -140,6 +142,13 @@ export interface StoredCloudSubSummary {
   isCurrentDevice: boolean;
 }
 
+export interface SwWorkerSlotInfo {
+  present: boolean;
+  scriptURL?: string;
+  scriptPath?: string;
+  state?: string;
+}
+
 export interface ClientPushDiagnosticsInfo {
   isIOS: boolean;
   isStandalone: boolean;
@@ -151,6 +160,11 @@ export interface ClientPushDiagnosticsInfo {
   serviceWorkerScope?: string;
   serviceWorkerScriptPath?: string;
   swRegistrationCount: number;
+  controllerWorker: SwWorkerSlotInfo;
+  activeWorker: SwWorkerSlotInfo;
+  waitingWorker: SwWorkerSlotInfo;
+  installingWorker: SwWorkerSlotInfo;
+  controllerMatchesActive: boolean;
   hasSubscription: boolean;
   subId?: string;
   endpointHost?: string;
@@ -180,6 +194,22 @@ function safeHostname(rawUrl: string): string {
   }
 }
 
+function describeWorkerSlot(worker: ServiceWorker | null | undefined): SwWorkerSlotInfo {
+  if (!worker) return { present: false };
+  let scriptPath: string | undefined;
+  try {
+    scriptPath = new URL(worker.scriptURL).pathname;
+  } catch {
+    scriptPath = undefined;
+  }
+  return {
+    present: true,
+    scriptURL: worker.scriptURL,
+    scriptPath,
+    state: worker.state,
+  };
+}
+
 export async function inspectClientPushDiagnostics(uid?: string): Promise<ClientPushDiagnosticsInfo> {
   const env = getPushEnvironmentState();
   const reg = await getReadyRegistration();
@@ -193,14 +223,22 @@ export async function inspectClientPushDiagnostics(uid?: string): Promise<Client
     swRegistrationCount = reg ? 1 : 0;
   }
 
-  let serviceWorkerScriptPath: string | undefined;
-  if (reg?.active?.scriptURL) {
-    try {
-      serviceWorkerScriptPath = new URL(reg.active.scriptURL).pathname;
-    } catch {
-      serviceWorkerScriptPath = undefined;
-    }
-  }
+  const controllerWorker = describeWorkerSlot(
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+      ? navigator.serviceWorker.controller
+      : null
+  );
+  const activeWorker = describeWorkerSlot(reg?.active);
+  const waitingWorker = describeWorkerSlot(reg?.waiting);
+  const installingWorker = describeWorkerSlot(reg?.installing);
+  const controllerMatchesActive = Boolean(
+    controllerWorker.present &&
+      activeWorker.present &&
+      controllerWorker.scriptURL === activeWorker.scriptURL &&
+      controllerWorker.state === activeWorker.state
+  );
+
+  const serviceWorkerScriptPath = activeWorker.scriptPath;
 
   let sub: PushSubscription | null = null;
   try {
@@ -309,6 +347,11 @@ export async function inspectClientPushDiagnostics(uid?: string): Promise<Client
     serviceWorkerScope: reg?.scope,
     serviceWorkerScriptPath,
     swRegistrationCount,
+    controllerWorker,
+    activeWorker,
+    waitingWorker,
+    installingWorker,
+    controllerMatchesActive,
     hasSubscription: Boolean(sub),
     subId: subId || undefined,
     endpointHost: endpointHost || undefined,
@@ -746,31 +789,136 @@ export interface SwDiagnosticLogTestResult {
   id?: number;
   error?: string;
   timestamp: number;
+  controller: SwWorkerSlotInfo;
+  activeWorker: SwWorkerSlotInfo;
+  waitingWorker: SwWorkerSlotInfo;
+  installingWorker: SwWorkerSlotInfo;
+  registrationScope?: string;
+  targetUsed: 'registration.active' | 'none';
+  workerReceivedMessage: boolean;
+  idbWritten: boolean;
+  responseReturned: boolean;
+  swVersion?: string;
+  expectedSwVersion: string;
+  roundTripMs?: number;
+}
+
+export async function forceServiceWorkerUpdate(): Promise<{
+  ok: boolean;
+  message: string;
+}> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return { ok: false, message: 'Service Worker API is not supported.' };
+  }
+  const reg = await getReadyRegistration();
+  if (!reg) {
+    return { ok: false, message: 'No Service Worker registration found for this origin.' };
+  }
+  try {
+    await reg.update();
+    if (reg.waiting) {
+      reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      await new Promise((r) => setTimeout(r, 800));
+      return {
+        ok: true,
+        message: 'Found a waiting Service Worker and sent SKIP_WAITING. Re-run Test SW Logger or reload once.',
+      };
+    }
+    if (reg.installing) {
+      const installing = reg.installing;
+      const finalState = await new Promise<string>((resolve) => {
+        const timer = window.setTimeout(() => resolve(installing.state), 2500);
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'activated' || installing.state === 'installed' || installing.state === 'redundant') {
+            window.clearTimeout(timer);
+            resolve(installing.state);
+          }
+        });
+      });
+      if (finalState === 'installed') {
+        try {
+          installing.postMessage({ type: 'SKIP_WAITING' });
+        } catch {
+          // Ignore if already activating
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      return {
+        ok: true,
+        message: `New Service Worker downloaded (state: ${finalState}). Re-run Test SW Logger now.`,
+      };
+    }
+    return {
+      ok: true,
+      message: 'Checked /sw.js for updates; registration.active is already the latest worker served to this PWA.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Service Worker update check failed.',
+    };
+  }
 }
 
 export async function testSwDiagnosticLogging(): Promise<SwDiagnosticLogTestResult> {
+  const startedAt = Date.now();
+  const emptySlot: SwWorkerSlotInfo = { present: false };
+
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
     return {
       ok: false,
       error: 'Service Worker API is not supported in this context.',
-      timestamp: Date.now(),
+      timestamp: startedAt,
+      controller: emptySlot,
+      activeWorker: emptySlot,
+      waitingWorker: emptySlot,
+      installingWorker: emptySlot,
+      targetUsed: 'none',
+      workerReceivedMessage: false,
+      idbWritten: false,
+      responseReturned: false,
+      expectedSwVersion: SW_DIAG_VERSION,
     };
   }
 
-  const reg = await getReadyRegistration();
-  const activeWorker = reg?.active;
-  if (!activeWorker) {
+  let reg = await getReadyRegistration();
+  if (!reg) {
+    const allRegs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+    reg = allRegs[0] ?? null;
+  }
+
+  const controllerSlot = describeWorkerSlot(navigator.serviceWorker.controller);
+  const activeSlot = describeWorkerSlot(reg?.active);
+  const waitingSlot = describeWorkerSlot(reg?.waiting);
+  const installingSlot = describeWorkerSlot(reg?.installing);
+  const activeWorker = reg?.active || null;
+
+  if (!reg || !activeWorker) {
     return {
       ok: false,
-      error: 'No active Service Worker is controlling this page yet. Reload once and try again.',
-      timestamp: Date.now(),
+      error: !reg
+        ? 'No ServiceWorkerRegistration exists for this page.'
+        : `registration.active is null (controller: ${controllerSlot.present ? controllerSlot.state : 'null'}, waiting: ${waitingSlot.present ? waitingSlot.state : 'none'}, installing: ${installingSlot.present ? installingSlot.state : 'none'}).`,
+      timestamp: startedAt,
+      controller: controllerSlot,
+      activeWorker: activeSlot,
+      waitingWorker: waitingSlot,
+      installingWorker: installingSlot,
+      registrationScope: reg?.scope,
+      targetUsed: 'none',
+      workerReceivedMessage: false,
+      idbWritten: false,
+      responseReturned: false,
+      expectedSwVersion: SW_DIAG_VERSION,
     };
   }
 
-  const requestId = `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const requestId = `diag_${startedAt}_${Math.random().toString(36).slice(2, 8)}`;
 
   return await new Promise<SwDiagnosticLogTestResult>((resolve) => {
     let settled = false;
+    let workerReceivedMessage = false;
+    let swVersion: string | undefined;
     const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
 
     const cleanup = () => {
@@ -802,13 +950,41 @@ export async function testSwDiagnosticLogging(): Promise<SwDiagnosticLogTestResu
         id?: number;
         error?: string;
         timestamp?: number;
+        swVersion?: string;
+        workerReceived?: boolean;
+        idbWritten?: boolean;
       };
-      if (data.type !== 'DIAG_LOG_TEST_RESULT' || data.requestId !== requestId) return;
+      if (data.requestId !== requestId) return;
+
+      if (data.type === 'DIAG_LOG_TEST_ACK') {
+        workerReceivedMessage = true;
+        if (typeof data.swVersion === 'string') swVersion = data.swVersion;
+        return;
+      }
+
+      if (data.type !== 'DIAG_LOG_TEST_RESULT') return;
+
+      workerReceivedMessage = true;
+      if (typeof data.swVersion === 'string') swVersion = data.swVersion;
+      const idbWritten = Boolean(data.idbWritten ?? data.ok);
+
       finish({
         ok: Boolean(data.ok),
         id: typeof data.id === 'number' ? data.id : undefined,
         error: typeof data.error === 'string' ? data.error : undefined,
         timestamp: Number(data.timestamp) || Date.now(),
+        controller: controllerSlot,
+        activeWorker: activeSlot,
+        waitingWorker: waitingSlot,
+        installingWorker: installingSlot,
+        registrationScope: reg.scope,
+        targetUsed: 'registration.active',
+        workerReceivedMessage: true,
+        idbWritten,
+        responseReturned: true,
+        swVersion,
+        expectedSwVersion: SW_DIAG_VERSION,
+        roundTripMs: Date.now() - startedAt,
       });
     };
 
@@ -817,16 +993,42 @@ export async function testSwDiagnosticLogging(): Promise<SwDiagnosticLogTestResu
 
     if (channel) {
       channel.port1.onmessage = (event) => handlePayload(event.data);
+      if (typeof channel.port1.start === 'function') {
+        channel.port1.start();
+      }
     }
 
     const timer = window.setTimeout(() => {
+      const controllerNote = controllerSlot.present
+        ? `controller=${controllerSlot.scriptPath || controllerSlot.scriptURL} (${controllerSlot.state})`
+        : 'controller=null';
+      const activeNote = `active=${activeSlot.scriptPath || activeSlot.scriptURL} (${activeSlot.state})`;
+      const waitingNote = waitingSlot.present
+        ? `, waiting=${waitingSlot.scriptPath || waitingSlot.scriptURL} (${waitingSlot.state})`
+        : '';
+
+      const detailedError = workerReceivedMessage
+        ? `Service Worker (${swVersion || 'unknown version'}) received DIAG_LOG_TEST via registration.active, but IndexedDB write did not return a completion response within 8000ms (${controllerNote}; ${activeNote}${waitingNote}).`
+        : `Sent DIAG_LOG_TEST to registration.active (${activeNote}; ${controllerNote}${waitingNote}), but received neither ACK nor result within 8000ms. This indicates the currently active /sw.js in the iPhone PWA is an older cached build without DIAG_LOG_TEST, or WebKit suspended the worker before delivering the message. Tap "Check SW Update" above to inspect/update /sw.js.`;
+
       finish({
         ok: false,
-        error:
-          'Timed out waiting for the Service Worker to respond (the active SW may need a page reload to update).',
+        error: detailedError,
         timestamp: Date.now(),
+        controller: controllerSlot,
+        activeWorker: activeSlot,
+        waitingWorker: waitingSlot,
+        installingWorker: installingSlot,
+        registrationScope: reg.scope,
+        targetUsed: 'registration.active',
+        workerReceivedMessage,
+        idbWritten: false,
+        responseReturned: false,
+        swVersion,
+        expectedSwVersion: SW_DIAG_VERSION,
+        roundTripMs: Date.now() - startedAt,
       });
-    }, 5000);
+    }, 8000);
 
     try {
       if (channel) {
@@ -837,10 +1039,22 @@ export async function testSwDiagnosticLogging(): Promise<SwDiagnosticLogTestResu
     } catch (err) {
       finish({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to postMessage to Service Worker.',
+        error: `postMessage to registration.active threw: ${err instanceof Error ? err.message : String(err)}`,
         timestamp: Date.now(),
+        controller: controllerSlot,
+        activeWorker: activeSlot,
+        waitingWorker: waitingSlot,
+        installingWorker: installingSlot,
+        registrationScope: reg.scope,
+        targetUsed: 'registration.active',
+        workerReceivedMessage: false,
+        idbWritten: false,
+        responseReturned: false,
+        expectedSwVersion: SW_DIAG_VERSION,
+        roundTripMs: Date.now() - startedAt,
       });
     }
   });
 }
+
 

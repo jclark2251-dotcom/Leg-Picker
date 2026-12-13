@@ -4,9 +4,11 @@ import type { User } from 'firebase/auth';
 import { ApiMetricsSnapshot, ThemeMode } from '../types';
 import {
   clearPushDiagnostics,
+  forceServiceWorkerUpdate,
   getFallbackSwDiagnostics,
   inspectClientPushDiagnostics,
   readPushDiagnostics,
+  SW_DIAG_VERSION,
   testSwDiagnosticLogging,
   type ClientPushDiagnosticsInfo,
   type FallbackSwDiagnosticEntry,
@@ -143,6 +145,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   } | null>(null);
   const [swLogTestBusy, setSwLogTestBusy] = React.useState(false);
   const [swLogTestResult, setSwLogTestResult] = React.useState<SwDiagnosticLogTestResult | null>(null);
+  const [swUpdateBusy, setSwUpdateBusy] = React.useState(false);
+  const [swUpdateResult, setSwUpdateResult] = React.useState<{ ok: boolean; message: string } | null>(null);
   const [loadingDiag, setLoadingDiag] = React.useState(false);
 
   const refreshDiagnostics = React.useCallback(async () => {
@@ -202,6 +206,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       await refreshDiagnostics();
     } finally {
       setSwLogTestBusy(false);
+    }
+  };
+
+  const handleCheckSwUpdate = async () => {
+    setSwUpdateBusy(true);
+    setSwUpdateResult(null);
+    try {
+      const res = await forceServiceWorkerUpdate();
+      setSwUpdateResult(res);
+      await refreshDiagnostics();
+    } finally {
+      setSwUpdateBusy(false);
     }
   };
   const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
@@ -681,11 +697,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
               {/* Device & Service Worker Inspection Panel */}
               <div className="p-4 bg-white dark:bg-[#141922] border-t border-slate-200 dark:border-slate-800 space-y-3.5 text-xs">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-slate-900 dark:text-white text-[13px]">
                     iPhone PWA & Service Worker Status
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => void handleCheckSwUpdate()}
+                      disabled={swUpdateBusy}
+                      className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                    >
+                      {swUpdateBusy ? 'Updating...' : 'Check SW Update'}
+                    </button>
                     <button
                       onClick={() => void refreshDiagnostics()}
                       disabled={loadingDiag}
@@ -707,6 +730,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </div>
                 </div>
 
+                {swUpdateResult && (
+                  <div
+                    className={`p-2 rounded-xl border text-[11px] ${
+                      swUpdateResult.ok
+                        ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
+                        : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                    }`}
+                  >
+                    {swUpdateResult.message}
+                  </div>
+                )}
+
                 {/* Device Environment Checks */}
                 <div className="grid grid-cols-2 gap-2 text-[11px]">
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
@@ -724,20 +759,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </div>
 
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
-                    <div className="text-slate-500 dark:text-slate-400 font-medium">Service Worker</div>
-                    <div className={`font-semibold mt-0.5 break-all ${clientDiag?.activeServiceWorker ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
-                      {clientDiag?.activeServiceWorker
-                        ? `${clientDiag.serviceWorkerState || 'active'} · ${clientDiag.serviceWorkerScriptPath || '/sw.js'} (${clientDiag.swRegistrationCount} reg)`
-                        : 'Inactive'}
-                    </div>
-                    {clientDiag?.serviceWorkerScope && (
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 break-all font-mono">
-                        Scope: {clientDiag.serviceWorkerScope}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
                     <div className="text-slate-500 dark:text-slate-400 font-medium">This Device Sub ID</div>
                     <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate" title={clientDiag?.subId}>
                       {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
@@ -747,6 +768,62 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         Host: {clientDiag.endpointHost}
                       </div>
                     )}
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                    <div className="text-slate-500 dark:text-slate-400 font-medium">Registrations</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                      {clientDiag?.swRegistrationCount ?? 0} total · Target SW {SW_DIAG_VERSION}
+                    </div>
+                    {clientDiag?.serviceWorkerScope && (
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 break-all font-mono">
+                        Scope: {clientDiag.serviceWorkerScope}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="col-span-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-1 text-[10px]">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                      Service Worker Slots (Controller vs Registration)
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-slate-700 dark:text-slate-300">
+                      <div className="break-all">
+                        <span className="font-sans text-slate-500 dark:text-slate-400">controller: </span>
+                        {clientDiag?.controllerWorker.present ? (
+                          <strong className="text-emerald-600 dark:text-emerald-400">
+                            {clientDiag.controllerWorker.scriptPath || clientDiag.controllerWorker.scriptURL} ({clientDiag.controllerWorker.state})
+                          </strong>
+                        ) : (
+                          <strong className="text-amber-600 dark:text-amber-400">null (uncontrolled)</strong>
+                        )}
+                      </div>
+                      <div className="break-all">
+                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.active: </span>
+                        {clientDiag?.activeWorker.present ? (
+                          <strong className="text-emerald-600 dark:text-emerald-400">
+                            {clientDiag.activeWorker.scriptPath || clientDiag.activeWorker.scriptURL} ({clientDiag.activeWorker.state})
+                          </strong>
+                        ) : (
+                          <strong className="text-red-600 dark:text-red-400">null</strong>
+                        )}
+                      </div>
+                      <div className="break-all">
+                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.waiting: </span>
+                        <strong>
+                          {clientDiag?.waitingWorker.present
+                            ? `${clientDiag.waitingWorker.scriptPath || clientDiag.waitingWorker.scriptURL} (${clientDiag.waitingWorker.state})`
+                            : 'none'}
+                        </strong>
+                      </div>
+                      <div className="break-all">
+                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.installing: </span>
+                        <strong>
+                          {clientDiag?.installingWorker.present
+                            ? `${clientDiag.installingWorker.scriptPath || clientDiag.installingWorker.scriptURL} (${clientDiag.installingWorker.state})`
+                            : 'none'}
+                        </strong>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -892,15 +969,69 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
                   {swLogTestResult && (
                     <div
-                      className={`p-2.5 rounded-xl border text-[11px] ${
+                      className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
                         swLogTestResult.ok
                           ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-800 dark:text-emerald-200'
                           : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
                       }`}
                     >
-                      {swLogTestResult.ok
-                        ? `SW message test succeeded: Service Worker wrote record #${swLogTestResult.id ?? '?'} to IndexedDB at ${new Date(swLogTestResult.timestamp).toLocaleTimeString()} (verifies local SW logging only, not push delivery).`
-                        : `SW message test failed: ${swLogTestResult.error || 'Unknown error'}`}
+                      <div className="font-semibold">
+                        {swLogTestResult.ok
+                          ? `SW message test succeeded (#${swLogTestResult.id ?? '?'}) — verifies local SW logging only, not push delivery.`
+                          : 'SW message test failed'}
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]">
+                        <div>
+                          Target: <strong className="font-mono">{swLogTestResult.targetUsed}</strong>
+                        </div>
+                        <div>
+                          Controller:{' '}
+                          <strong className="font-mono">
+                            {swLogTestResult.controller.present
+                              ? `${swLogTestResult.controller.scriptPath || swLogTestResult.controller.scriptURL} (${swLogTestResult.controller.state})`
+                              : 'null'}
+                          </strong>
+                        </div>
+                        <div>
+                          Active SW:{' '}
+                          <strong className="font-mono">
+                            {swLogTestResult.activeWorker.present
+                              ? `${swLogTestResult.activeWorker.scriptPath || swLogTestResult.activeWorker.scriptURL} (${swLogTestResult.activeWorker.state})`
+                              : 'null'}
+                          </strong>
+                        </div>
+                        <div>
+                          Worker Received: <strong>{swLogTestResult.workerReceivedMessage ? 'Yes ✓' : 'No ✗'}</strong>
+                        </div>
+                        <div>
+                          IndexedDB Written:{' '}
+                          <strong>
+                            {swLogTestResult.idbWritten
+                              ? `Yes (#${swLogTestResult.id ?? '?'}) ✓`
+                              : 'No ✗'}
+                          </strong>
+                        </div>
+                        <div>
+                          Response Returned:{' '}
+                          <strong>
+                            {swLogTestResult.responseReturned
+                              ? `Yes (${swLogTestResult.roundTripMs ?? 0}ms) ✓`
+                              : `No (timed out ${swLogTestResult.roundTripMs ?? 8000}ms)`}
+                          </strong>
+                        </div>
+                        <div className="col-span-2">
+                          SW Version:{' '}
+                          <strong className="font-mono">
+                            {swLogTestResult.swVersion || 'none returned (older /sw.js or suspended)'}
+                          </strong>{' '}
+                          (expected <span className="font-mono">{swLogTestResult.expectedSwVersion}</span>)
+                        </div>
+                      </div>
+                      {swLogTestResult.error && (
+                        <div className="text-[10px] break-words border-t border-current/15 pt-1">
+                          <strong>Detail:</strong> {swLogTestResult.error}
+                        </div>
+                      )}
                     </div>
                   )}
 

@@ -4,6 +4,11 @@ import { ExpirationPlugin } from 'workbox-expiration';
 import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute, type PrecacheEntry } from 'workbox-precaching';
 import { NavigationRoute, registerRoute } from 'workbox-routing';
 import { CacheFirst } from 'workbox-strategies';
+import {
+  recordFallbackSwDiagnostic,
+  recordPushDiagnostic,
+  SW_DIAG_VERSION,
+} from './lib/pushDiagnostics';
 
 interface SwWindowClient {
   url: string;
@@ -43,6 +48,7 @@ interface SwNotificationClickEvent extends SwExtendableEvent {
 interface SwExtendableMessageEvent extends SwExtendableEvent {
   data?: { type?: string; requestId?: string };
   ports?: readonly MessagePort[];
+  source?: { postMessage(message: unknown): void } | null;
 }
 
 interface SwGlobalScope {
@@ -53,6 +59,7 @@ interface SwGlobalScope {
     openWindow(url: string): Promise<SwWindowClient | null>;
   };
   registration: ServiceWorkerRegistration;
+  addEventListener(type: 'install', listener: (event: SwExtendableEvent) => void): void;
   addEventListener(type: 'message', listener: (event: SwExtendableMessageEvent) => void): void;
   addEventListener(type: 'push', listener: (event: SwPushEvent) => void): void;
   addEventListener(type: 'notificationclick', listener: (event: SwNotificationClickEvent) => void): void;
@@ -70,7 +77,9 @@ const swSelf = self as unknown as SwGlobalScope;
 void swSelf.skipWaiting();
 clientsClaim();
 
-import { recordFallbackSwDiagnostic, recordPushDiagnostic } from './lib/pushDiagnostics';
+swSelf.addEventListener('install', () => {
+  void swSelf.skipWaiting();
+});
 
 async function broadcastToWindowClients(message: unknown): Promise<void> {
   try {
@@ -86,35 +95,91 @@ async function broadcastToWindowClients(message: unknown): Promise<void> {
   }
 }
 
+function replyToMessageSender(
+  replyPort: MessagePort | null,
+  source: { postMessage(message: unknown): void } | null | undefined,
+  payload: unknown
+): void {
+  if (replyPort) {
+    try {
+      replyPort.postMessage(payload);
+    } catch {
+      // Ignore port errors and fall back to source/broadcast
+    }
+  }
+  if (source && typeof source.postMessage === 'function') {
+    try {
+      source.postMessage(payload);
+    } catch {
+      // Ignore source errors
+    }
+  }
+}
+
 swSelf.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     void swSelf.skipWaiting();
     return;
   }
 
+  if (event.data && event.data.type === 'DIAG_PING') {
+    const requestId = typeof event.data.requestId === 'string' ? event.data.requestId : '';
+    const replyPort = event.ports && event.ports.length > 0 ? event.ports[0] : null;
+    const pingPayload = {
+      type: 'DIAG_PING_RESULT',
+      requestId,
+      swVersion: SW_DIAG_VERSION,
+      timestamp: Date.now(),
+    };
+    replyToMessageSender(replyPort, event.source, pingPayload);
+    event.waitUntil(broadcastToWindowClients(pingPayload));
+    return;
+  }
+
   if (event.data && event.data.type === 'DIAG_LOG_TEST') {
     const requestId = typeof event.data.requestId === 'string' ? event.data.requestId : '';
     const replyPort = event.ports && event.ports.length > 0 ? event.ports[0] : null;
+    const source = event.source;
+    const receivedAt = Date.now();
+
+    // Send immediate ACK before touching IndexedDB so client knows SW received the message
+    const ackPayload = {
+      type: 'DIAG_LOG_TEST_ACK',
+      requestId,
+      swVersion: SW_DIAG_VERSION,
+      receivedAt,
+    };
+    replyToMessageSender(replyPort, source, ackPayload);
+
     event.waitUntil(
       (async () => {
-        const ts = Date.now();
-        const res = await recordPushDiagnostic({
-          timestamp: ts,
-          dateStr: new Date(ts).toISOString(),
-          source: 'sw_message_test',
-          hasData: true,
-          dataType: 'json',
-          parseSuccess: true,
-          title: '[SW Log Test] IndexedDB write verified',
-          bodyPreview: 'Diagnostic write triggered by SW message event (no push sent).',
-          showNotificationCalled: false,
-          showNotificationSuccess: false,
-        });
+        await broadcastToWindowClients(ackPayload);
+
+        let res: { ok: boolean; id?: number; error?: string };
+        try {
+          res = await recordPushDiagnostic({
+            timestamp: receivedAt,
+            dateStr: new Date(receivedAt).toISOString(),
+            source: 'sw_message_test',
+            hasData: true,
+            dataType: 'json',
+            parseSuccess: true,
+            title: `[SW Log Test] IndexedDB write verified (${SW_DIAG_VERSION})`,
+            bodyPreview: 'Diagnostic write triggered by SW message event (no push sent).',
+            showNotificationCalled: false,
+            showNotificationSuccess: false,
+          });
+        } catch (err) {
+          res = {
+            ok: false,
+            error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+          };
+        }
 
         if (!res.ok) {
           await recordFallbackSwDiagnostic({
-            timestamp: ts,
-            dateStr: new Date(ts).toISOString(),
+            timestamp: receivedAt,
+            dateStr: new Date(receivedAt).toISOString(),
             source: 'sw_message_test',
             stage: 'message_test_write',
             title: '[SW Log Test]',
@@ -126,14 +191,15 @@ swSelf.addEventListener('message', (event) => {
         const replyPayload = {
           type: 'DIAG_LOG_TEST_RESULT',
           requestId,
+          workerReceived: true,
+          swVersion: SW_DIAG_VERSION,
+          idbWritten: res.ok,
           ok: res.ok,
           id: res.id,
           error: res.error,
-          timestamp: ts,
+          timestamp: Date.now(),
         };
-        if (replyPort) {
-          replyPort.postMessage(replyPayload);
-        }
+        replyToMessageSender(replyPort, source, replyPayload);
         await broadcastToWindowClients(replyPayload);
       })()
     );

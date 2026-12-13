@@ -40,9 +40,12 @@ export interface FallbackSwDiagnosticEntry {
   idbError?: string;
 }
 
+export const SW_DIAG_VERSION = '2026-12-13-v3';
+
 const DB_NAME = 'lp_push_diag_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'events';
+const IDB_OP_TIMEOUT_MS = 4000;
 const FALLBACK_CACHE_NAME = 'lp_push_diag_fallback_v1';
 const FALLBACK_CACHE_KEY = '/__lp_push_diag_fallback.json';
 
@@ -59,11 +62,40 @@ function openDiagDb(): Promise<IDBDatabase> {
       reject(new Error('IndexedDB not supported in this context'));
       return;
     }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`IndexedDB open timed out after ${IDB_OP_TIMEOUT_MS}ms`));
+      }
+    }, IDB_OP_TIMEOUT_MS);
+
+    const finishResolve = (db: IDBDatabase) => {
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(db);
+    };
+
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
     let request: IDBOpenDBRequest;
     try {
       request = indexedDB.open(DB_NAME, DB_VERSION);
     } catch (err) {
-      reject(err);
+      finishReject(err);
       return;
     }
     request.onupgradeneeded = () => {
@@ -73,7 +105,7 @@ function openDiagDb(): Promise<IDBDatabase> {
       }
     };
     request.onblocked = () => {
-      reject(new Error('IndexedDB open blocked by another active connection'));
+      finishReject(new Error('IndexedDB open blocked by another active connection'));
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -84,10 +116,10 @@ function openDiagDb(): Promise<IDBDatabase> {
           // Ignore close errors
         }
       };
-      resolve(db);
+      finishResolve(db);
     };
     request.onerror = () => {
-      reject(request.error || new Error('Failed to open IndexedDB'));
+      finishReject(request.error || new Error('Failed to open IndexedDB'));
     };
   });
 }
@@ -100,7 +132,28 @@ export async function recordPushDiagnostic(
     db = await openDiagDb();
     const database = db;
     const insertedId = await new Promise<number | undefined>((resolve, reject) => {
+      let settled = false;
       let assignedId: number | undefined;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`IndexedDB write transaction timed out after ${IDB_OP_TIMEOUT_MS}ms`));
+        }
+      }, IDB_OP_TIMEOUT_MS);
+
+      const okResolve = (val: number | undefined) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const failReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
       const tx = database.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const req = store.add(event);
@@ -110,10 +163,10 @@ export async function recordPushDiagnostic(
           assignedId = rawKey;
         }
       };
-      req.onerror = () => reject(req.error || new Error('IndexedDB store.add failed'));
-      tx.oncomplete = () => resolve(assignedId);
-      tx.onerror = () => reject(tx.error || new Error('IndexedDB write transaction failed'));
-      tx.onabort = () => reject(tx.error || new Error('IndexedDB write transaction aborted'));
+      req.onerror = () => failReject(req.error || new Error('IndexedDB store.add failed'));
+      tx.oncomplete = () => okResolve(assignedId);
+      tx.onerror = () => failReject(tx.error || new Error('IndexedDB write transaction failed'));
+      tx.onabort = () => failReject(tx.error || new Error('IndexedDB write transaction aborted'));
     });
 
     // Best-effort prune beyond 30 entries; never fail the primary write result if pruning fails

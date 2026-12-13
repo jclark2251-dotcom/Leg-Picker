@@ -6,6 +6,13 @@ import './index.css';
 
 registerSW({
   immediate: true,
+  onRegisteredSW(_swUrl, registration) {
+    if (registration && typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        void registration.update().catch(() => {});
+      }, 2500);
+    }
+  },
   onRegisterError() {
     // Ignore SW registration errors in restricted preview/iframe contexts
   },
