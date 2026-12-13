@@ -509,6 +509,16 @@ export async function batchUpsertUserBetsToCloud(
 
 function toMillisSafe(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
+  if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+    try {
+      return (val as { toDate: () => Date }).toDate().getTime();
+    } catch {
+      // Fall through
+    }
+  }
+  if (val && typeof val === 'object' && 'seconds' in val && typeof (val as { seconds: number }).seconds === 'number') {
+    return (val as { seconds: number }).seconds * 1000;
+  }
   if (typeof val === 'number' && Number.isFinite(val)) return val;
   return 0;
 }
@@ -770,5 +780,46 @@ export async function deletePushSubscriptionFromCloud(uid: string, subId: string
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+export interface StoredPushSubscriptionDoc {
+  subId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  platform?: string;
+  userAgent?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export async function getStoredPushSubscriptionsFromCloud(
+  uid: string
+): Promise<StoredPushSubscriptionDoc[]> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return [];
+  const path = `users/${uid}/pushSubscriptions`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'pushSubscriptions'),
+      where('ownerId', '==', uid)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        subId: d.id,
+        endpoint: String(data.endpoint || '').trim(),
+        p256dh: String(data.p256dh || '').trim(),
+        auth: String(data.auth || '').trim(),
+        platform: typeof data.platform === 'string' ? data.platform : undefined,
+        userAgent: typeof data.userAgent === 'string' ? data.userAgent : undefined,
+        createdAtMs: toMillisSafe(data.createdAt),
+        updatedAtMs: toMillisSafe(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 
 

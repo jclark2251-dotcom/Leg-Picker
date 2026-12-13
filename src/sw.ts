@@ -195,6 +195,21 @@ swSelf.addEventListener('push', (event) => {
       let fallbackSuccess = false;
       let fallbackError = '';
 
+      // 1. Log push receipt immediately into IndexedDB
+      await recordPushDiagnostic({
+        timestamp: receivedAt,
+        dateStr: new Date(receivedAt).toISOString(),
+        source: 'sw_push_event',
+        hasData: Boolean(event.data),
+        dataType,
+        parseSuccess,
+        title: `[Received] ${title}`,
+        bodyPreview: (body || 'Handler entered').slice(0, 100),
+        tag: options.tag,
+        showNotificationCalled: false,
+        showNotificationSuccess: false,
+      }).catch(() => {});
+
       try {
         await swSelf.registration.showNotification(title, options);
         showSuccess = true;
@@ -218,10 +233,10 @@ swSelf.addEventListener('push', (event) => {
         }
       }
 
-      // Record diagnostic into IndexedDB
+      // 2. Record display result into IndexedDB
       await recordPushDiagnostic({
-        timestamp: receivedAt,
-        dateStr: new Date(receivedAt).toISOString(),
+        timestamp: Date.now(),
+        dateStr: new Date().toISOString(),
         source: 'sw_push_event',
         hasData: Boolean(event.data),
         dataType,
@@ -235,7 +250,7 @@ swSelf.addEventListener('push', (event) => {
         fallbackAttempted,
         fallbackSuccess,
         fallbackError: fallbackError || undefined,
-      });
+      }).catch(() => {});
 
       // Notify any currently open window clients
       try {

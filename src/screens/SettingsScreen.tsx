@@ -133,7 +133,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setLoadingDiag(true);
     try {
       const [c, events] = await Promise.all([
-        inspectClientPushDiagnostics(),
+        inspectClientPushDiagnostics(user?.uid),
         getPushDiagnostics(15),
       ]);
       setClientDiag(c);
@@ -141,11 +141,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     } finally {
       setLoadingDiag(false);
     }
-  }, []);
+  }, [user?.uid]);
 
   React.useEffect(() => {
     void refreshDiagnostics();
-  }, [refreshDiagnostics, pushTestResult]);
+  }, [refreshDiagnostics, pushTestResult, pushSubscribed]);
   const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -667,9 +667,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
                     <div className="text-slate-500 dark:text-slate-400 font-medium">Service Worker</div>
-                    <div className={`font-semibold mt-0.5 ${clientDiag?.activeServiceWorker ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
-                      {clientDiag?.activeServiceWorker ? `Active (scope: ${clientDiag.serviceWorkerScope || '/'})` : 'Inactive'}
+                    <div className={`font-semibold mt-0.5 break-all ${clientDiag?.activeServiceWorker ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+                      {clientDiag?.activeServiceWorker
+                        ? `${clientDiag.serviceWorkerState || 'active'} · ${clientDiag.serviceWorkerScriptPath || '/sw.js'} (${clientDiag.swRegistrationCount} reg)`
+                        : 'Inactive'}
                     </div>
+                    {clientDiag?.serviceWorkerScope && (
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 break-all font-mono">
+                        Scope: {clientDiag.serviceWorkerScope}
+                      </div>
+                    )}
                   </div>
 
                   <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
@@ -677,7 +684,131 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate" title={clientDiag?.subId}>
                       {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
                     </div>
+                    {clientDiag?.endpointHost && (
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
+                        Host: {clientDiag.endpointHost}
+                      </div>
+                    )}
                   </div>
+                </div>
+
+                {/* Subscription Lifecycle & Cloud Verification */}
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Subscription Lifecycle & Cloud Match
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        clientDiag?.storedMatchStatus === 'match'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : clientDiag?.storedMatchStatus === 'mismatch' || clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {clientDiag?.storedMatchStatus === 'match'
+                        ? 'Stored Matches Browser ✓'
+                        : clientDiag?.storedMatchStatus === 'mismatch'
+                          ? 'Key / Endpoint Mismatch'
+                          : clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                            ? 'Not Found in Cloud'
+                            : clientDiag?.storedMatchStatus === 'signed_out'
+                              ? 'Signed Out'
+                              : 'No Browser Sub'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-600 dark:text-slate-300">
+                    <div>
+                      Endpoint Host:{' '}
+                      <strong className="font-mono text-slate-800 dark:text-slate-100">
+                        {clientDiag?.endpointHost || '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      VAPID Key:{' '}
+                      <strong
+                        className={
+                          clientDiag?.vapidKeyMatches === 'match'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : clientDiag?.vapidKeyMatches === 'mismatch'
+                              ? 'text-red-600 dark:text-red-400'
+                              : ''
+                        }
+                      >
+                        {clientDiag?.vapidKeyMatches === 'match'
+                          ? 'Matches Server ✓'
+                          : clientDiag?.vapidKeyMatches === 'mismatch'
+                            ? 'Mismatch'
+                            : 'Unknown'}
+                      </strong>
+                    </div>
+                    <div>
+                      Browser Keys:{' '}
+                      <strong>
+                        {clientDiag?.hasP256dh && clientDiag?.hasAuth
+                          ? `p256dh (${clientDiag.p256dhByteLength ?? 65}B) · auth (${clientDiag.authByteLength ?? 16}B)`
+                          : 'Missing'}
+                      </strong>
+                    </div>
+                    <div>
+                      Cloud Sync:{' '}
+                      <strong>
+                        {clientDiag?.storedMatchStatus === 'match'
+                          ? 'Endpoint, p256dh, auth match ✓'
+                          : clientDiag?.storedMatchStatus === 'mismatch'
+                            ? `ep:${clientDiag.endpointMatches ? '✓' : '✗'} p256:${clientDiag.p256dhMatches ? '✓' : '✗'} auth:${clientDiag.authMatches ? '✓' : '✗'}`
+                            : clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                              ? 'Missing in Firestore'
+                              : '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      Created:{' '}
+                      <strong>
+                        {clientDiag?.storedCreatedAtMs
+                          ? new Date(clientDiag.storedCreatedAtMs).toLocaleString()
+                          : '—'}
+                      </strong>
+                    </div>
+                    <div>
+                      Last Updated:{' '}
+                      <strong>
+                        {clientDiag?.storedUpdatedAtMs
+                          ? new Date(clientDiag.storedUpdatedAtMs).toLocaleString()
+                          : '—'}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {clientDiag?.cloudLookupError && (
+                    <div className="text-[10px] text-red-600 dark:text-red-400">
+                      Cloud check error: {clientDiag.cloudLookupError}
+                    </div>
+                  )}
+
+                  {clientDiag?.cloudSubsSummary && clientDiag.cloudSubsSummary.length > 0 && (
+                    <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
+                      <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                        Cloud Subscriptions ({clientDiag.cloudSubCount ?? clientDiag.cloudSubsSummary.length} stored):
+                      </div>
+                      {clientDiag.cloudSubsSummary.map((item, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-700 dark:text-slate-300"
+                        >
+                          <span className="truncate">
+                            {item.subIdPrefix} ({item.endpointHost} · {item.platform || 'web'})
+                            {item.isCurrentDevice ? ' [This device]' : ''}
+                          </span>
+                          <span className="shrink-0 text-slate-500 dark:text-slate-400 font-sans">
+                            {item.createdAtMs ? new Date(item.createdAtMs).toLocaleDateString() : '—'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {clientDiag?.isIOS && !clientDiag.isStandalone && (
@@ -706,19 +837,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         <div
                           key={evt.id ?? idx}
                           className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
-                            evt.showNotificationSuccess || evt.fallbackSuccess
-                              ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
-                              : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                            !evt.showNotificationCalled
+                              ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-900 dark:text-sky-200'
+                              : evt.showNotificationSuccess || evt.fallbackSuccess
+                                ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                                : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
                           }`}
                         >
                           <div className="flex items-center justify-between font-mono">
                             <span>{new Date(evt.timestamp).toLocaleTimeString()}</span>
                             <span className="font-bold">
-                              {evt.showNotificationSuccess
-                                ? 'showNotification: OK'
-                                : evt.fallbackSuccess
-                                  ? 'Fallback OK'
-                                  : 'showNotification: FAILED'}
+                              {!evt.showNotificationCalled
+                                ? 'SW Push Received'
+                                : evt.showNotificationSuccess
+                                  ? 'showNotification: OK'
+                                  : evt.fallbackSuccess
+                                    ? 'Fallback OK'
+                                    : 'showNotification: FAILED'}
                             </span>
                           </div>
                           <div className="font-medium text-[11px]">

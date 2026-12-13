@@ -2,7 +2,9 @@ import {
   deletePushSubscriptionFromCloud,
   getFirebaseIdToken,
   getFirebaseRefreshTokenForBackgroundPush,
+  getStoredPushSubscriptionsFromCloud,
   savePushSubscriptionToCloud,
+  type StoredPushSubscriptionDoc,
 } from './firebase';
 
 const PENDING_UNREGISTER_KEY = 'lp_pending_push_unregister';
@@ -125,6 +127,15 @@ export async function getCurrentPushSubscription(): Promise<PushSubscription | n
   }
 }
 
+export interface StoredCloudSubSummary {
+  subIdPrefix: string;
+  endpointHost: string;
+  platform?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  isCurrentDevice: boolean;
+}
+
 export interface ClientPushDiagnosticsInfo {
   isIOS: boolean;
   isStandalone: boolean;
@@ -132,18 +143,61 @@ export interface ClientPushDiagnosticsInfo {
   serviceWorkerSupported: boolean;
   pushManagerSupported: boolean;
   activeServiceWorker: boolean;
+  serviceWorkerState?: string;
   serviceWorkerScope?: string;
+  serviceWorkerScriptPath?: string;
+  swRegistrationCount: number;
   hasSubscription: boolean;
   subId?: string;
   endpointHost?: string;
-  maskedEndpoint?: string;
   hasP256dh?: boolean;
   hasAuth?: boolean;
+  p256dhByteLength?: number;
+  authByteLength?: number;
+  vapidKeyMatches?: 'match' | 'mismatch' | 'unknown';
+  storedMatchStatus: 'match' | 'mismatch' | 'missing_in_cloud' | 'no_browser_sub' | 'signed_out';
+  endpointMatches?: boolean;
+  p256dhMatches?: boolean;
+  authMatches?: boolean;
+  storedEndpointHost?: string;
+  storedPlatform?: string;
+  storedCreatedAtMs?: number;
+  storedUpdatedAtMs?: number;
+  cloudSubCount?: number;
+  cloudLookupError?: string;
+  cloudSubsSummary?: StoredCloudSubSummary[];
 }
 
-export async function inspectClientPushDiagnostics(): Promise<ClientPushDiagnosticsInfo> {
+function safeHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function inspectClientPushDiagnostics(uid?: string): Promise<ClientPushDiagnosticsInfo> {
   const env = getPushEnvironmentState();
   const reg = await getReadyRegistration();
+  let swRegistrationCount = 0;
+  try {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      swRegistrationCount = regs.length;
+    }
+  } catch {
+    swRegistrationCount = reg ? 1 : 0;
+  }
+
+  let serviceWorkerScriptPath: string | undefined;
+  if (reg?.active?.scriptURL) {
+    try {
+      serviceWorkerScriptPath = new URL(reg.active.scriptURL).pathname;
+    } catch {
+      serviceWorkerScriptPath = undefined;
+    }
+  }
+
   let sub: PushSubscription | null = null;
   try {
     sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
@@ -153,22 +207,91 @@ export async function inspectClientPushDiagnostics(): Promise<ClientPushDiagnost
 
   let subId = '';
   let endpointHost = '';
-  let maskedEndpoint = '';
   let hasP256dh = false;
   let hasAuth = false;
+  let p256dhByteLength: number | undefined;
+  let authByteLength: number | undefined;
+  let browserP256dh = '';
+  let browserAuth = '';
+  let vapidKeyMatches: 'match' | 'mismatch' | 'unknown' = 'unknown';
 
   if (sub) {
     subId = await computeSubId(sub.endpoint);
+    endpointHost = safeHostname(sub.endpoint);
+    const p256dhBuf = sub.getKey('p256dh');
+    const authBuf = sub.getKey('auth');
+    hasP256dh = Boolean(p256dhBuf);
+    hasAuth = Boolean(authBuf);
+    p256dhByteLength = p256dhBuf ? p256dhBuf.byteLength : undefined;
+    authByteLength = authBuf ? authBuf.byteLength : undefined;
+    browserP256dh = arrayBufferToBase64Url(p256dhBuf);
+    browserAuth = arrayBufferToBase64Url(authBuf);
+
     try {
-      const u = new URL(sub.endpoint);
-      endpointHost = u.hostname;
-      const endPart = sub.endpoint.slice(-10);
-      maskedEndpoint = `https://${u.hostname}/...${endPart}`;
+      const appKeyBuf = sub.options?.applicationServerKey ?? null;
+      const appKeyB64 = arrayBufferToBase64Url(appKeyBuf);
+      if (appKeyB64) {
+        const vapidCfg = await fetchVapidConfig();
+        if (vapidCfg.publicKey) {
+          vapidKeyMatches = appKeyB64 === vapidCfg.publicKey ? 'match' : 'mismatch';
+        }
+      }
     } catch {
-      maskedEndpoint = 'https://...';
+      vapidKeyMatches = 'unknown';
     }
-    hasP256dh = Boolean(sub.getKey('p256dh'));
-    hasAuth = Boolean(sub.getKey('auth'));
+  }
+
+  let storedMatchStatus: ClientPushDiagnosticsInfo['storedMatchStatus'] = uid
+    ? sub
+      ? 'missing_in_cloud'
+      : 'no_browser_sub'
+    : 'signed_out';
+  let endpointMatches: boolean | undefined;
+  let p256dhMatches: boolean | undefined;
+  let authMatches: boolean | undefined;
+  let storedEndpointHost: string | undefined;
+  let storedPlatform: string | undefined;
+  let storedCreatedAtMs: number | undefined;
+  let storedUpdatedAtMs: number | undefined;
+  let cloudSubCount: number | undefined;
+  let cloudLookupError: string | undefined;
+  let cloudSubsSummary: StoredCloudSubSummary[] | undefined;
+
+  if (uid) {
+    try {
+      const cloudSubs: StoredPushSubscriptionDoc[] = await getStoredPushSubscriptionsFromCloud(uid);
+      cloudSubCount = cloudSubs.length;
+      cloudSubsSummary = cloudSubs.map((s) => ({
+        subIdPrefix: `${s.subId.slice(0, 12)}…`,
+        endpointHost: safeHostname(s.endpoint),
+        platform: s.platform,
+        createdAtMs: s.createdAtMs || undefined,
+        updatedAtMs: s.updatedAtMs || undefined,
+        isCurrentDevice: Boolean(sub && (s.subId === subId || s.endpoint === sub.endpoint)),
+      }));
+
+      if (sub) {
+        const matchedDoc =
+          cloudSubs.find((s) => s.subId === subId) ||
+          cloudSubs.find((s) => s.endpoint === sub.endpoint);
+
+        if (matchedDoc) {
+          endpointMatches = matchedDoc.endpoint === sub.endpoint;
+          p256dhMatches = Boolean(browserP256dh && matchedDoc.p256dh === browserP256dh);
+          authMatches = Boolean(browserAuth && matchedDoc.auth === browserAuth);
+          storedEndpointHost = safeHostname(matchedDoc.endpoint);
+          storedPlatform = matchedDoc.platform;
+          storedCreatedAtMs = matchedDoc.createdAtMs || undefined;
+          storedUpdatedAtMs = matchedDoc.updatedAtMs || undefined;
+          storedMatchStatus =
+            endpointMatches && p256dhMatches && authMatches ? 'match' : 'mismatch';
+        } else {
+          storedMatchStatus = 'missing_in_cloud';
+        }
+      }
+    } catch (err) {
+      cloudLookupError = err instanceof Error ? err.message : 'Could not inspect cloud subscriptions';
+    }
   }
 
   return {
@@ -178,13 +301,29 @@ export async function inspectClientPushDiagnostics(): Promise<ClientPushDiagnost
     serviceWorkerSupported: typeof navigator !== 'undefined' && 'serviceWorker' in navigator,
     pushManagerSupported: typeof window !== 'undefined' && 'PushManager' in window,
     activeServiceWorker: Boolean(reg?.active),
+    serviceWorkerState: reg?.active?.state,
     serviceWorkerScope: reg?.scope,
+    serviceWorkerScriptPath,
+    swRegistrationCount,
     hasSubscription: Boolean(sub),
     subId: subId || undefined,
     endpointHost: endpointHost || undefined,
-    maskedEndpoint: maskedEndpoint || undefined,
     hasP256dh,
     hasAuth,
+    p256dhByteLength,
+    authByteLength,
+    vapidKeyMatches,
+    storedMatchStatus,
+    endpointMatches,
+    p256dhMatches,
+    authMatches,
+    storedEndpointHost,
+    storedPlatform,
+    storedCreatedAtMs,
+    storedUpdatedAtMs,
+    cloudSubCount,
+    cloudLookupError,
+    cloudSubsSummary,
   };
 }
 
