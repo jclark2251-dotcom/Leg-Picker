@@ -15,7 +15,7 @@ export default defineConfig(() => {
         srcDir: 'src',
         filename: 'sw.ts',
         registerType: 'autoUpdate',
-        includeAssets: ['assets/aistudio/IMG_7144_daba7416.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeManifestIcons: false,
         manifest: {
           id: '/',
           name: 'Leg Picker',
@@ -50,6 +50,7 @@ export default defineConfig(() => {
         injectManifest: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          dontCacheBustURLsMatching: /^assets\/[^/]+-[A-Za-z0-9_-]{8,}\./,
         },
         devOptions: {
           enabled: false,

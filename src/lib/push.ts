@@ -111,6 +111,8 @@ async function getReadyRegistration(): Promise<ServiceWorkerRegistration | null>
   try {
     const existing = await navigator.serviceWorker.getRegistration();
     if (existing) return existing;
+    const allRegs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+    if (allRegs.length > 0) return allRegs[0];
     const ready = await Promise.race([
       navigator.serviceWorker.ready,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
@@ -165,7 +167,9 @@ export interface ClientPushDiagnosticsInfo {
   waitingWorker: SwWorkerSlotInfo;
   installingWorker: SwWorkerSlotInfo;
   controllerMatchesActive: boolean;
+  hasRegistration: boolean;
   hasSubscription: boolean;
+  subLookupError?: string;
   subId?: string;
   endpointHost?: string;
   hasP256dh?: boolean;
@@ -241,10 +245,18 @@ export async function inspectClientPushDiagnostics(uid?: string): Promise<Client
   const serviceWorkerScriptPath = activeWorker.scriptPath;
 
   let sub: PushSubscription | null = null;
-  try {
-    sub = reg?.pushManager ? await reg.pushManager.getSubscription() : null;
-  } catch {
-    sub = null;
+  let subLookupError: string | undefined;
+  if (!reg) {
+    subLookupError = 'No ServiceWorkerRegistration found for this origin.';
+  } else if (!reg.pushManager) {
+    subLookupError = 'registration.pushManager is unavailable in this context.';
+  } else {
+    try {
+      sub = await reg.pushManager.getSubscription();
+    } catch (err) {
+      sub = null;
+      subLookupError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    }
   }
 
   let subId = '';
@@ -352,7 +364,9 @@ export async function inspectClientPushDiagnostics(uid?: string): Promise<Client
     waitingWorker,
     installingWorker,
     controllerMatchesActive,
+    hasRegistration: Boolean(reg),
     hasSubscription: Boolean(sub),
+    subLookupError,
     subId: subId || undefined,
     endpointHost: endpointHost || undefined,
     hasP256dh,

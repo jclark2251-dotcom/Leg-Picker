@@ -77,8 +77,8 @@ const swSelf = self as unknown as SwGlobalScope;
 void swSelf.skipWaiting();
 clientsClaim();
 
-swSelf.addEventListener('install', () => {
-  void swSelf.skipWaiting();
+swSelf.addEventListener('install', (event) => {
+  event.waitUntil(swSelf.skipWaiting());
 });
 
 async function broadcastToWindowClients(message: unknown): Promise<void> {

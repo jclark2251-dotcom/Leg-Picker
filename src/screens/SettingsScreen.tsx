@@ -694,8 +694,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   ) : null}
                 </div>
               )}
+            </>
+          )}
 
-              {/* Device & Service Worker Inspection Panel */}
+          {/* Device & Service Worker Inspection Panel (always shown when push is configured so None subs & SW errors can be diagnosed) */}
+          {pushServerConfigured && (
               <div className="p-4 bg-white dark:bg-[#141922] border-t border-slate-200 dark:border-slate-800 space-y-3.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-slate-900 dark:text-white text-[13px]">
@@ -763,9 +766,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate" title={clientDiag?.subId}>
                       {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
                     </div>
-                    {clientDiag?.endpointHost && (
+                    {clientDiag?.endpointHost ? (
                       <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
                         Host: {clientDiag.endpointHost}
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5 break-words">
+                        {clientDiag?.subLookupError ||
+                          (!clientDiag?.hasRegistration
+                            ? 'No SW registration yet'
+                            : clientDiag.isIOS && !clientDiag.isStandalone
+                              ? 'Open from Home Screen PWA to check subscription'
+                              : 'No browser PushSubscription stored on reg.pushManager')}
                       </div>
                     )}
                   </div>
@@ -1131,7 +1143,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   )}
                 </div>
               </div>
-            </>
           )}
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 px-1 mt-2">
