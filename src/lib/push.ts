@@ -62,8 +62,12 @@ function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
 
 export {
   clearPushDiagnostics,
+  getFallbackSwDiagnostics,
   getPushDiagnostics,
+  readPushDiagnostics,
+  type FallbackSwDiagnosticEntry,
   type PushDiagnosticEvent,
+  type PushDiagnosticReadResult,
 } from './pushDiagnostics';
 
 export async function computeSubId(endpoint: string): Promise<string> {
@@ -736,3 +740,107 @@ export async function sendBackgroundPushTest(
     attempts: Array.isArray(payload.attempts) ? payload.attempts : undefined,
   };
 }
+
+export interface SwDiagnosticLogTestResult {
+  ok: boolean;
+  id?: number;
+  error?: string;
+  timestamp: number;
+}
+
+export async function testSwDiagnosticLogging(): Promise<SwDiagnosticLogTestResult> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return {
+      ok: false,
+      error: 'Service Worker API is not supported in this context.',
+      timestamp: Date.now(),
+    };
+  }
+
+  const reg = await getReadyRegistration();
+  const activeWorker = reg?.active;
+  if (!activeWorker) {
+    return {
+      ok: false,
+      error: 'No active Service Worker is controlling this page yet. Reload once and try again.',
+      timestamp: Date.now(),
+    };
+  }
+
+  const requestId = `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  return await new Promise<SwDiagnosticLogTestResult>((resolve) => {
+    let settled = false;
+    const channel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      if (channel) {
+        channel.port1.onmessage = null;
+        try {
+          channel.port1.close();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const finish = (result: SwDiagnosticLogTestResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const handlePayload = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as {
+        type?: string;
+        requestId?: string;
+        ok?: boolean;
+        id?: number;
+        error?: string;
+        timestamp?: number;
+      };
+      if (data.type !== 'DIAG_LOG_TEST_RESULT' || data.requestId !== requestId) return;
+      finish({
+        ok: Boolean(data.ok),
+        id: typeof data.id === 'number' ? data.id : undefined,
+        error: typeof data.error === 'string' ? data.error : undefined,
+        timestamp: Number(data.timestamp) || Date.now(),
+      });
+    };
+
+    const onSwMessage = (event: MessageEvent) => handlePayload(event.data);
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+
+    if (channel) {
+      channel.port1.onmessage = (event) => handlePayload(event.data);
+    }
+
+    const timer = window.setTimeout(() => {
+      finish({
+        ok: false,
+        error:
+          'Timed out waiting for the Service Worker to respond (the active SW may need a page reload to update).',
+        timestamp: Date.now(),
+      });
+    }, 5000);
+
+    try {
+      if (channel) {
+        activeWorker.postMessage({ type: 'DIAG_LOG_TEST', requestId }, [channel.port2]);
+      } else {
+        activeWorker.postMessage({ type: 'DIAG_LOG_TEST', requestId });
+      }
+    } catch (err) {
+      finish({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to postMessage to Service Worker.',
+        timestamp: Date.now(),
+      });
+    }
+  });
+}
+

@@ -4,11 +4,15 @@ import type { User } from 'firebase/auth';
 import { ApiMetricsSnapshot, ThemeMode } from '../types';
 import {
   clearPushDiagnostics,
-  getPushDiagnostics,
+  getFallbackSwDiagnostics,
   inspectClientPushDiagnostics,
+  readPushDiagnostics,
+  testSwDiagnosticLogging,
   type ClientPushDiagnosticsInfo,
+  type FallbackSwDiagnosticEntry,
   type PushDiagnosticEvent,
   type PushTestResultDisplay,
+  type SwDiagnosticLogTestResult,
 } from '../lib/push';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { OddsSetupGuide } from '../components/OddsSetupGuide';
@@ -127,17 +131,32 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
   const [clientDiag, setClientDiag] = React.useState<ClientPushDiagnosticsInfo | null>(null);
   const [swDiagEvents, setSwDiagEvents] = React.useState<PushDiagnosticEvent[]>([]);
+  const [swDiagReadError, setSwDiagReadError] = React.useState<string | null>(null);
+  const [fallbackSwDiag, setFallbackSwDiag] = React.useState<FallbackSwDiagnosticEntry[]>([]);
+  const [liveSwNotice, setLiveSwNotice] = React.useState<{
+    timestamp: number;
+    title?: string;
+    showSuccess?: boolean;
+    error?: string;
+    diagLogOk?: boolean;
+    diagLogError?: string;
+  } | null>(null);
+  const [swLogTestBusy, setSwLogTestBusy] = React.useState(false);
+  const [swLogTestResult, setSwLogTestResult] = React.useState<SwDiagnosticLogTestResult | null>(null);
   const [loadingDiag, setLoadingDiag] = React.useState(false);
 
   const refreshDiagnostics = React.useCallback(async () => {
     setLoadingDiag(true);
     try {
-      const [c, events] = await Promise.all([
+      const [c, readRes, fb] = await Promise.all([
         inspectClientPushDiagnostics(user?.uid),
-        getPushDiagnostics(15),
+        readPushDiagnostics(15),
+        getFallbackSwDiagnostics(),
       ]);
       setClientDiag(c);
-      setSwDiagEvents(events);
+      setSwDiagEvents(readRes.events);
+      setSwDiagReadError(readRes.error || null);
+      setFallbackSwDiag(fb);
     } finally {
       setLoadingDiag(false);
     }
@@ -146,6 +165,45 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   React.useEffect(() => {
     void refreshDiagnostics();
   }, [refreshDiagnostics, pushTestResult, pushSubscribed]);
+
+  React.useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        timestamp?: number;
+        title?: string;
+        showSuccess?: boolean;
+        error?: string;
+        diagLogOk?: boolean;
+        diagLogError?: string;
+      } | null;
+      if (!data || data.type !== 'SW_PUSH_EVENT_DIAGNOSTIC') return;
+      setLiveSwNotice({
+        timestamp: Number(data.timestamp) || Date.now(),
+        title: data.title,
+        showSuccess: data.showSuccess,
+        error: data.error,
+        diagLogOk: data.diagLogOk,
+        diagLogError: data.diagLogError,
+      });
+      void refreshDiagnostics();
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [refreshDiagnostics]);
+
+  const handleRunSwLogTest = async () => {
+    setSwLogTestBusy(true);
+    setSwLogTestResult(null);
+    try {
+      const res = await testSwDiagnosticLogging();
+      setSwLogTestResult(res);
+      await refreshDiagnostics();
+    } finally {
+      setSwLogTestBusy(false);
+    }
+  };
   const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -818,17 +876,80 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 )}
 
                 {/* Service Worker Push Event Log from IndexedDB */}
-                <div className="space-y-1.5 pt-1">
-                  <div className="font-medium text-slate-600 dark:text-slate-400 text-[11px] flex items-center justify-between">
-                    <span>Service Worker Push Events (IndexedDB log):</span>
-                    <span>{swDiagEvents.length} recorded</span>
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-slate-600 dark:text-slate-400 text-[11px]">
+                      Service Worker Diagnostics Log (IndexedDB): <strong>{swDiagEvents.length}</strong> recorded
+                    </div>
+                    <button
+                      onClick={() => void handleRunSwLogTest()}
+                      disabled={swLogTestBusy}
+                      className="px-2.5 py-1 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 rounded-lg text-[11px] font-semibold transition"
+                    >
+                      {swLogTestBusy ? 'Testing SW Log…' : 'Test SW Logger (No Push)'}
+                    </button>
                   </div>
+
+                  {swLogTestResult && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-[11px] ${
+                        swLogTestResult.ok
+                          ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-800 dark:text-emerald-200'
+                          : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                      }`}
+                    >
+                      {swLogTestResult.ok
+                        ? `SW message test succeeded: Service Worker wrote record #${swLogTestResult.id ?? '?'} to IndexedDB at ${new Date(swLogTestResult.timestamp).toLocaleTimeString()} (verifies local SW logging only, not push delivery).`
+                        : `SW message test failed: ${swLogTestResult.error || 'Unknown error'}`}
+                    </div>
+                  )}
+
+                  {liveSwNotice && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-[11px] space-y-0.5 ${
+                        liveSwNotice.diagLogOk === false
+                          ? 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                          : 'bg-sky-50/60 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        Live SW Push Message ({new Date(liveSwNotice.timestamp).toLocaleTimeString()})
+                      </div>
+                      <div>
+                        {liveSwNotice.title || 'Push'} · showNotification: {liveSwNotice.showSuccess ? 'OK' : `FAILED (${liveSwNotice.error || 'unknown'})`}
+                      </div>
+                      {liveSwNotice.diagLogOk === false && (
+                        <div className="font-mono text-[10px]">
+                          IndexedDB logging error reported by SW: {liveSwNotice.diagLogError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {swDiagReadError && (
+                    <div className="p-2.5 rounded-xl border bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200 text-[11px]">
+                      <strong>IndexedDB Read Error:</strong> {swDiagReadError}
+                    </div>
+                  )}
+
+                  {fallbackSwDiag.length > 0 && (
+                    <div className="p-2.5 rounded-xl border bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/40 text-amber-900 dark:text-amber-200 text-[11px] space-y-1">
+                      <div className="font-semibold">
+                        SW Fallback Error Log ({fallbackSwDiag.length}): IndexedDB write failed during SW execution
+                      </div>
+                      {fallbackSwDiag.map((fb, idx) => (
+                        <div key={idx} className="text-[10px] font-mono break-words">
+                          {new Date(fb.timestamp).toLocaleTimeString()} [{fb.source}/{fb.stage}]: {fb.idbError || fb.showError || 'Unknown error'}
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {swDiagEvents.length === 0 ? (
                     <div className="p-3 bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">
-                      No push events have been received by this Service Worker yet.
+                      No events have been written to IndexedDB by the Service Worker yet.
                       <div className="mt-1 text-[10px] opacity-80">
-                        When Apple APNs delivers a push to this phone, the Service Worker immediately logs the arrival, payload, and showNotification() result here.
+                        Tap <strong>Test SW Logger (No Push)</strong> above to verify that this Service Worker can receive messages and write to IndexedDB. Real Web Push arrivals also log here automatically.
                       </div>
                     </div>
                   ) : (
@@ -837,23 +958,27 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         <div
                           key={evt.id ?? idx}
                           className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
-                            !evt.showNotificationCalled
-                              ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-900 dark:text-sky-200'
-                              : evt.showNotificationSuccess || evt.fallbackSuccess
-                                ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
-                                : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                            evt.source === 'sw_message_test'
+                              ? 'bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900/40 text-indigo-900 dark:text-indigo-200'
+                              : !evt.showNotificationCalled
+                                ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-900 dark:text-sky-200'
+                                : evt.showNotificationSuccess || evt.fallbackSuccess
+                                  ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                                  : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
                           }`}
                         >
                           <div className="flex items-center justify-between font-mono">
                             <span>{new Date(evt.timestamp).toLocaleTimeString()}</span>
                             <span className="font-bold">
-                              {!evt.showNotificationCalled
-                                ? 'SW Push Received'
-                                : evt.showNotificationSuccess
-                                  ? 'showNotification: OK'
-                                  : evt.fallbackSuccess
-                                    ? 'Fallback OK'
-                                    : 'showNotification: FAILED'}
+                              {evt.source === 'sw_message_test'
+                                ? 'SW Log Test (No Push)'
+                                : !evt.showNotificationCalled
+                                  ? 'SW Push Received'
+                                  : evt.showNotificationSuccess
+                                    ? 'showNotification: OK'
+                                    : evt.fallbackSuccess
+                                      ? 'Fallback OK'
+                                      : 'showNotification: FAILED'}
                             </span>
                           </div>
                           <div className="font-medium text-[11px]">

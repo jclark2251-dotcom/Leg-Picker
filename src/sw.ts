@@ -41,7 +41,8 @@ interface SwNotificationClickEvent extends SwExtendableEvent {
 }
 
 interface SwExtendableMessageEvent extends SwExtendableEvent {
-  data?: { type?: string };
+  data?: { type?: string; requestId?: string };
+  ports?: readonly MessagePort[];
 }
 
 interface SwGlobalScope {
@@ -69,9 +70,73 @@ const swSelf = self as unknown as SwGlobalScope;
 void swSelf.skipWaiting();
 clientsClaim();
 
+import { recordFallbackSwDiagnostic, recordPushDiagnostic } from './lib/pushDiagnostics';
+
+async function broadcastToWindowClients(message: unknown): Promise<void> {
+  try {
+    const clients = await swSelf.clients.matchAll({
+      type: 'window',
+      includeUncontrolled: true,
+    });
+    for (const client of clients) {
+      client.postMessage(message);
+    }
+  } catch {
+    // Ignore client broadcast errors when no window clients are reachable
+  }
+}
+
 swSelf.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     void swSelf.skipWaiting();
+    return;
+  }
+
+  if (event.data && event.data.type === 'DIAG_LOG_TEST') {
+    const requestId = typeof event.data.requestId === 'string' ? event.data.requestId : '';
+    const replyPort = event.ports && event.ports.length > 0 ? event.ports[0] : null;
+    event.waitUntil(
+      (async () => {
+        const ts = Date.now();
+        const res = await recordPushDiagnostic({
+          timestamp: ts,
+          dateStr: new Date(ts).toISOString(),
+          source: 'sw_message_test',
+          hasData: true,
+          dataType: 'json',
+          parseSuccess: true,
+          title: '[SW Log Test] IndexedDB write verified',
+          bodyPreview: 'Diagnostic write triggered by SW message event (no push sent).',
+          showNotificationCalled: false,
+          showNotificationSuccess: false,
+        });
+
+        if (!res.ok) {
+          await recordFallbackSwDiagnostic({
+            timestamp: ts,
+            dateStr: new Date(ts).toISOString(),
+            source: 'sw_message_test',
+            stage: 'message_test_write',
+            title: '[SW Log Test]',
+            idbOk: false,
+            idbError: res.error,
+          });
+        }
+
+        const replyPayload = {
+          type: 'DIAG_LOG_TEST_RESULT',
+          requestId,
+          ok: res.ok,
+          id: res.id,
+          error: res.error,
+          timestamp: ts,
+        };
+        if (replyPort) {
+          replyPort.postMessage(replyPayload);
+        }
+        await broadcastToWindowClients(replyPayload);
+      })()
+    );
   }
 });
 
@@ -135,138 +200,189 @@ interface PushNotificationPayload {
   renotify?: boolean;
 }
 
-import { recordPushDiagnostic } from './lib/pushDiagnostics';
+function safeAssetUrl(rawPath: string | undefined, fallbackPath: string): string {
+  try {
+    return new URL(rawPath || fallbackPath, swSelf.location.origin).href;
+  } catch {
+    return new URL(fallbackPath, swSelf.location.origin).href;
+  }
+}
 
 swSelf.addEventListener('push', (event) => {
   event.waitUntil(
     (async () => {
       const receivedAt = Date.now();
-      let payload: PushNotificationPayload = {};
-      let parseSuccess = false;
-      let dataType: 'json' | 'text' | 'empty' = 'empty';
-
-      if (event.data) {
-        dataType = 'text';
-        try {
-          const parsed = event.data.json();
-          if (parsed && typeof parsed === 'object') {
-            payload = parsed as PushNotificationPayload;
-            parseSuccess = true;
-            dataType = 'json';
-          }
-        } catch {
-          try {
-            payload = { body: event.data.text() };
-            dataType = 'text';
-          } catch {
-            payload = {};
-          }
-        }
-      }
-
-      const title = payload.title || 'Leg Picker';
-      const body = payload.body || 'Tap to view your saved bets in Leg Picker.';
-      const url = payload.url || '/?tab=bets';
-
-      const iconUrl = new URL(payload.icon || '/pwa-192x192.png', swSelf.location.origin).href;
-      const badgeUrl = new URL(payload.badge || '/pwa-192x192.png', swSelf.location.origin).href;
-
-      const options: NotificationOptions & { renotify?: boolean } = {
-        body,
-        icon: iconUrl,
-        badge: badgeUrl,
-        tag: payload.tag || `${payload.type || 'lp'}-${payload.betId || 'general'}-${payload.pid || ''}`,
-        data: {
-          url,
-          betId: payload.betId,
-          pid: payload.pid,
-          eid: payload.eid,
-          type: payload.type,
-        },
-      };
-
-      if (typeof payload.renotify === 'boolean') {
-        options.renotify = payload.renotify;
-      }
-
+      let title = 'Leg Picker';
       let showSuccess = false;
-      let showError = '';
-      let fallbackAttempted = false;
       let fallbackSuccess = false;
+      let showError = '';
       let fallbackError = '';
-
-      // 1. Log push receipt immediately into IndexedDB
-      await recordPushDiagnostic({
-        timestamp: receivedAt,
-        dateStr: new Date(receivedAt).toISOString(),
-        source: 'sw_push_event',
-        hasData: Boolean(event.data),
-        dataType,
-        parseSuccess,
-        title: `[Received] ${title}`,
-        bodyPreview: (body || 'Handler entered').slice(0, 100),
-        tag: options.tag,
-        showNotificationCalled: false,
-        showNotificationSuccess: false,
-      }).catch(() => {});
+      let diagErrors: string[] = [];
 
       try {
-        await swSelf.registration.showNotification(title, options);
-        showSuccess = true;
-      } catch (err) {
-        showSuccess = false;
-        showError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-        console.error('showNotification primary call failed:', showError);
+        let payload: PushNotificationPayload = {};
+        let parseSuccess = false;
+        let dataType: 'json' | 'text' | 'empty' = 'empty';
 
-        // Fallback: try minimal notification options (strip icon/badge/tag/renotify)
-        fallbackAttempted = true;
-        try {
-          await swSelf.registration.showNotification(title, {
-            body,
-            data: { url },
-          });
-          fallbackSuccess = true;
-        } catch (fbErr) {
-          fallbackSuccess = false;
-          fallbackError = fbErr instanceof Error ? `${fbErr.name}: ${fbErr.message}` : String(fbErr);
-          console.error('showNotification minimal fallback failed:', fallbackError);
+        if (event.data) {
+          dataType = 'text';
+          try {
+            const parsed = event.data.json();
+            if (parsed && typeof parsed === 'object') {
+              payload = parsed as PushNotificationPayload;
+              parseSuccess = true;
+              dataType = 'json';
+            }
+          } catch {
+            try {
+              payload = { body: event.data.text() };
+              dataType = 'text';
+            } catch {
+              payload = {};
+            }
+          }
         }
-      }
 
-      // 2. Record display result into IndexedDB
-      await recordPushDiagnostic({
-        timestamp: Date.now(),
-        dateStr: new Date().toISOString(),
-        source: 'sw_push_event',
-        hasData: Boolean(event.data),
-        dataType,
-        parseSuccess,
-        title,
-        bodyPreview: body.slice(0, 100),
-        tag: options.tag,
-        showNotificationCalled: true,
-        showNotificationSuccess: showSuccess,
-        showNotificationError: showError || undefined,
-        fallbackAttempted,
-        fallbackSuccess,
-        fallbackError: fallbackError || undefined,
-      }).catch(() => {});
+        title = payload.title || 'Leg Picker';
+        const body = payload.body || 'Tap to view your saved bets in Leg Picker.';
+        const url = payload.url || '/?tab=bets';
 
-      // Notify any currently open window clients
-      try {
-        const clients = await swSelf.clients.matchAll({ type: 'window' });
-        for (const client of clients) {
-          client.postMessage({
-            type: 'SW_PUSH_EVENT_DIAGNOSTIC',
+        const iconUrl = safeAssetUrl(payload.icon, '/pwa-192x192.png');
+        const badgeUrl = safeAssetUrl(payload.badge, '/pwa-192x192.png');
+
+        const options: NotificationOptions & { renotify?: boolean } = {
+          body,
+          icon: iconUrl,
+          badge: badgeUrl,
+          tag: payload.tag || `${payload.type || 'lp'}-${payload.betId || 'general'}-${payload.pid || ''}`,
+          data: {
+            url,
+            betId: payload.betId,
+            pid: payload.pid,
+            eid: payload.eid,
+            type: payload.type,
+          },
+        };
+
+        if (typeof payload.renotify === 'boolean') {
+          options.renotify = payload.renotify;
+        }
+
+        // 1. Log push receipt immediately into IndexedDB
+        const receiptLog = await recordPushDiagnostic({
+          timestamp: receivedAt,
+          dateStr: new Date(receivedAt).toISOString(),
+          source: 'sw_push_event',
+          hasData: Boolean(event.data),
+          dataType,
+          parseSuccess,
+          title: `[Received] ${title}`,
+          bodyPreview: (body || 'Handler entered').slice(0, 100),
+          tag: options.tag,
+          showNotificationCalled: false,
+          showNotificationSuccess: false,
+        });
+
+        if (!receiptLog.ok) {
+          const errMsg = `Receipt IDB write failed: ${receiptLog.error || 'unknown error'}`;
+          diagErrors.push(errMsg);
+          await recordFallbackSwDiagnostic({
             timestamp: receivedAt,
+            dateStr: new Date(receivedAt).toISOString(),
+            source: 'sw_push_event',
+            stage: 'receipt',
+            title,
+            idbOk: false,
+            idbError: errMsg,
+          });
+        }
+
+        let fallbackAttempted = false;
+
+        try {
+          await swSelf.registration.showNotification(title, options);
+          showSuccess = true;
+        } catch (err) {
+          showSuccess = false;
+          showError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+          console.error('showNotification primary call failed:', showError);
+
+          // Fallback: try minimal notification options (strip icon/badge/tag/renotify)
+          fallbackAttempted = true;
+          try {
+            await swSelf.registration.showNotification(title, {
+              body,
+              data: { url },
+            });
+            fallbackSuccess = true;
+          } catch (fbErr) {
+            fallbackSuccess = false;
+            fallbackError = fbErr instanceof Error ? `${fbErr.name}: ${fbErr.message}` : String(fbErr);
+            console.error('showNotification minimal fallback failed:', fallbackError);
+          }
+        }
+
+        // 2. Record display result into IndexedDB
+        const resultTs = Date.now();
+        const finalLog = await recordPushDiagnostic({
+          timestamp: resultTs,
+          dateStr: new Date(resultTs).toISOString(),
+          source: 'sw_push_event',
+          hasData: Boolean(event.data),
+          dataType,
+          parseSuccess,
+          title,
+          bodyPreview: body.slice(0, 100),
+          tag: options.tag,
+          showNotificationCalled: true,
+          showNotificationSuccess: showSuccess,
+          showNotificationError: showError || undefined,
+          fallbackAttempted,
+          fallbackSuccess,
+          fallbackError: fallbackError || undefined,
+        });
+
+        if (!finalLog.ok) {
+          const errMsg = `Result IDB write failed: ${finalLog.error || 'unknown error'}`;
+          diagErrors.push(errMsg);
+          await recordFallbackSwDiagnostic({
+            timestamp: resultTs,
+            dateStr: new Date(resultTs).toISOString(),
+            source: 'sw_push_event',
+            stage: 'display_result',
             title,
             showSuccess: showSuccess || fallbackSuccess,
-            error: showError || fallbackError || undefined,
+            showError: showError || fallbackError || undefined,
+            idbOk: false,
+            idbError: errMsg,
           });
         }
-      } catch {
-        // Ignore client message errors
+      } catch (unexpectedErr) {
+        const msg = unexpectedErr instanceof Error ? `${unexpectedErr.name}: ${unexpectedErr.message}` : String(unexpectedErr);
+        diagErrors.push(`Push handler error: ${msg}`);
+        await recordFallbackSwDiagnostic({
+          timestamp: Date.now(),
+          dateStr: new Date().toISOString(),
+          source: 'sw_push_event',
+          stage: 'unexpected_error',
+          title,
+          showSuccess: showSuccess || fallbackSuccess,
+          showError: msg,
+          idbOk: false,
+          idbError: msg,
+        });
       }
+
+      // 3. Report push event & any IndexedDB logging failure to open window clients
+      await broadcastToWindowClients({
+        type: 'SW_PUSH_EVENT_DIAGNOSTIC',
+        timestamp: receivedAt,
+        title,
+        showSuccess: showSuccess || fallbackSuccess,
+        error: showError || fallbackError || undefined,
+        diagLogOk: diagErrors.length === 0,
+        diagLogError: diagErrors.length > 0 ? diagErrors.join(' | ') : undefined,
+      });
     })()
   );
 });
