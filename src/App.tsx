@@ -967,6 +967,12 @@ export default function App() {
     }
   }, [authReady, isAdmin, stage]);
 
+  useEffect(() => {
+    if (authReady && stage === 7 && !isAdmin) {
+      setStage(5);
+    }
+  }, [authReady, isAdmin, stage]);
+
   const refreshPushState = useCallback(async () => {
     const [cfg, sub] = await Promise.all([fetchVapidConfig(), getCurrentPushSubscription()]);
     setPushServerConfigured(cfg.configured);

@@ -515,7 +515,7 @@ export function buildAutoMultis(
     });
   });
 
-  let pool = cands
+  const strictPool = cands
     .filter(
       (c) =>
         (c.odds ?? 0) >= 1.2 &&
@@ -525,11 +525,28 @@ export function buildAutoMultis(
     )
     .sort(
       (a, b) =>
-        Number(Boolean(a.small)) - Number(Boolean(b.small)) ||
+        Number(Boolean(a.small)) - Number(Boolean(a.small)) ||
         Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
         streakOf(b) - streakOf(a) ||
         marginOf(b) - marginOf(a)
     );
+
+  const fallbackPool = cands
+    .filter(
+      (c) =>
+        (c.odds ?? 0) >= 1.2 &&
+        !usedTodayPids.has(c.pid) &&
+        !/out/i.test(c.inj || '')
+    )
+    .sort(
+      (a, b) =>
+        Number(Boolean(a.small)) - Number(Boolean(a.small)) ||
+        Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
+        streakOf(b) - streakOf(a) ||
+        marginOf(b) - marginOf(a)
+    );
+
+  let pool = strictPool.length >= 3 ? strictPool : fallbackPool;
 
   const maxCount = Math.min(2, Math.max(1, desiredCount));
   const multis: MultiSlip[] = [];
@@ -543,6 +560,21 @@ export function buildAutoMultis(
     m.legs.forEach((l) => batchPids.add(l.pid));
     pool = pool.filter((c) => !m.legs.includes(c));
   }
+
+  if (multis.length === 0 && strictPool !== fallbackPool && fallbackPool.length >= 3) {
+    pool = fallbackPool;
+    batchPids.clear();
+    usedTodayPids.forEach((p) => batchPids.add(p));
+    while (multis.length < maxCount) {
+      const currentPool = pool.filter((c) => !batchPids.has(c.pid));
+      const m = makeSingleMulti(currentPool, false, target) || makeSingleMulti(currentPool, true, target);
+      if (!m) break;
+      multis.push(m);
+      m.legs.forEach((l) => batchPids.add(l.pid));
+      pool = pool.filter((c) => !m.legs.includes(c));
+    }
+  }
+
   const skippedCount = learn ? cands.filter((c) => (c.odds ?? 0) >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
   return { multis, skippedCount };
 }
