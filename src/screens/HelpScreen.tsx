@@ -2,11 +2,12 @@ import React from 'react';
 import { ChevronRight } from 'lucide-react';
 
 interface HelpScreenProps {
+  isAdmin?: boolean;
   logs: string[];
   onClearLogs: () => void;
 }
 
-export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => {
+export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, onClearLogs }) => {
   const detailsCls =
     'rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 overflow-hidden group';
   const summaryCls =
@@ -112,21 +113,39 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
 
       <details className={detailsCls}>
         <summary className={summaryCls}>
-          <span>Odds and credits</span>
+          <span>{isAdmin ? 'Odds and credits' : 'Live odds'}</span>
           <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
         </summary>
         <div className={bodyCls}>
-          <p>
-            Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown. Live odds use the
-            free tier (500 credits per month) through the server&apos;s 10-minute shared cache, and prices fill in for
-            matching lines. You can still type or edit odds by hand.
-          </p>
-          <ul className="list-disc pl-5 space-y-1.5">
-            <li>Each person can be assigned their own server-side key so hitting your 500/month limit never uses anyone else&apos;s credits.</li>
-            <li>Finding the game event list costs 0 credits; each stat market with legs costs 1 credit (up to 4 per game).</li>
-            <li>The 10-minute cache is still shared—if someone else just checked a game, everyone gets those prices for 0 credits.</li>
-            <li>Switching bookmaker is free, and Settings tracks remaining monthly credits for your key.</li>
-          </ul>
+          {isAdmin ? (
+            <>
+              <p>
+                Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown. Live odds use
+                the free tier (500 credits per month) through the server&apos;s 10-minute shared cache, and prices fill
+                in for matching lines. You can still type or edit odds by hand.
+              </p>
+              <ul className="list-disc pl-5 space-y-1.5">
+                <li>
+                  Each person can be assigned their own server-side key so hitting your 500/month limit never uses anyone
+                  else&apos;s credits.
+                </li>
+                <li>
+                  Finding the game event list costs 0 credits; each stat market with legs costs 1 credit (up to 4 per
+                  game).
+                </li>
+                <li>
+                  The 10-minute cache is still shared—if someone else just checked a game, everyone gets those prices
+                  for 0 credits.
+                </li>
+                <li>Switching bookmaker is free, and Admin Settings tracks remaining monthly credits for your key.</li>
+              </ul>
+            </>
+          ) : (
+            <p>
+              Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown to fill in live
+              prices for matching lines. You can also type or edit Sportsbet odds by hand at any time.
+            </p>
+          )}
         </div>
       </details>
 
@@ -249,7 +268,7 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
 
       <details className={detailsCls}>
         <summary className={summaryCls}>
-          <span>Alerts, notifications and the digest</span>
+          <span>Alerts and notifications</span>
           <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
         </summary>
         <div className={bodyCls}>
@@ -258,20 +277,20 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
               <strong>In-app alerts:</strong> a banner and beep when a leg hits or a bet settles, while the app is open.
             </li>
             <li>
-              <strong>Phone notifications (no extra app):</strong> tap{' '}
-              <strong>Phone notifications</strong> in Settings after adding Leg Picker to your Home Screen (iOS 16.4+ or
-              Android/Desktop). Native OS notifications fire while the app is open.
+              <strong>Background push alerts:</strong> add Leg Picker to your Home Screen (iOS 16.4+ Safari Share → Add to
+              Home Screen, or Android/Desktop), sign in, and turn on <strong>Background push on this device</strong> in
+              Settings to get lock-screen notifications even when the app is closed.
             </li>
             <li>
-              <strong>Background alerts without ntfy:</strong> iOS pauses web apps when closed. To get alerts on your
-              lock screen while the app is closed without installing ntfy, add your email address to{' '}
-              <code>ALERT_EMAIL</code> (or a Discord/Slack webhook to <code>WEBHOOK_URL</code>) in your Google Apps
-              Script.
+              <strong>Alert choices:</strong> toggle Player target reached, Player unavailable, and Bet automatically won
+              in Settings.
             </li>
-            <li>
-              <strong>Morning digest:</strong> sent at 8am Sydney time with today&apos;s games, hot streaks and an
-              injury watch. Tap <strong>Send morning digest now</strong> in Settings to test it.
-            </li>
+            {isAdmin && (
+              <li>
+                <strong>Legacy Apps Script / ntfy:</strong> optional fallback settings remain inside Admin &amp;
+                Diagnostics in Settings.
+              </li>
+            )}
           </ul>
         </div>
       </details>
@@ -295,23 +314,24 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
 
       <details className={detailsCls}>
         <summary className={summaryCls}>
-          <span>Sync, backup and export</span>
+          <span>Sync and export</span>
           <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
         </summary>
         <div className={bodyCls}>
           <ul className="list-disc pl-5 space-y-1.5">
             <li>
-              <strong>Google Sheet:</strong> Settings → Google Sheet. Paste your web app URL and secret word, and your
-              bets sync across devices.
+              <strong>Cloud sync:</strong> sign in with Google in Settings (or the top-right Sign in button) to keep
+              your bets and preferences synced across devices.
             </li>
             <li>
-              <strong>Copy backup / Restore:</strong> copies everything as text you can paste into Notes, and puts it
-              back later.
+              <strong>Export bets (CSV):</strong> download your saved bets and leg results for a spreadsheet in Settings.
             </li>
-            <li>
-              <strong>Export bets (CSV):</strong> one row per leg, for a spreadsheet.
-            </li>
-            <li>The Home Screen app and Safari store data separately. Back up before deleting the app.</li>
+            {isAdmin && (
+              <li>
+                <strong>Shadow leg log (CSV):</strong> available in Admin &amp; Diagnostics in Settings.
+              </li>
+            )}
+            <li>The Home Screen app and Safari store local data separately. Sign in to sync before deleting the app.</li>
           </ul>
         </div>
       </details>
@@ -336,8 +356,8 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
               minutes to Any.
             </li>
             <li>
-              <strong>Get odds fails:</strong> check the key in Settings. The game&apos;s props may not be posted yet,
-              or your credits may be used up.
+              <strong>Get odds fails:</strong> the game&apos;s props may not be posted yet, or you may need to sign in
+              first. You can always type odds by hand.
             </li>
             <li>
               <strong>Logos or photos missing:</strong> they come from ESPN and are hidden if they can&apos;t load.
@@ -348,21 +368,23 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ logs, onClearLogs }) => 
               Otherwise tap Won or Lost.
             </li>
           </ul>
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                Debug log (send me this if something looks wrong):
-              </span>
-              {logs.length > 0 && (
-                <button onClick={onClearLogs} className="text-xs font-semibold text-[#ff5a1f]">
-                  Clear
-                </button>
-              )}
+          {isAdmin && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Debug log:
+                </span>
+                {logs.length > 0 && (
+                  <button onClick={onClearLogs} className="text-xs font-semibold text-[#ff5a1f]">
+                    Clear
+                  </button>
+                )}
+              </div>
+              <pre className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-all">
+                {logs.length ? logs.join('\n') : 'No errors logged.'}
+              </pre>
             </div>
-            <pre className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 whitespace-pre-wrap break-all">
-              {logs.length ? logs.join('\n') : 'No errors logged.'}
-            </pre>
-          </div>
+          )}
         </div>
       </details>
 

@@ -66,6 +66,7 @@ import {
 import { buildLegMissReview } from './lib/missReview';
 import {
   getAllShadowLogs,
+  getOverduePendingShadowEids,
   recordShadowLogs,
   settleShadowLogs,
   downloadShadowLogCsv,
@@ -123,6 +124,7 @@ import {
   updateUserProfilePatch,
   UserProfileSettings,
 } from './lib/firebase';
+import { isAdminEmail } from './lib/admin';
 import {
   checkPlatformBiometricAvailable,
   clearLastAccount,
@@ -136,6 +138,7 @@ import {
   saveLastAccount,
   setRememberMePref,
   setStoredBiometricAutoLock,
+  setStoredBiometricLockOnOpen,
   StoredBiometricConfig,
   verifyBiometric,
 } from './lib/biometrics';
@@ -220,9 +223,23 @@ export default function App() {
   const activeBets = useMemo(() => allBets.filter((x) => !x.del), [allBets]);
 
   const [oddsServerConfigured, setOddsServerConfigured] = useState<boolean>(false);
+  const [serverIsAdmin, setServerIsAdmin] = useState<boolean>(false);
   const [oddsQuota, setOddsQuota] = useState<OddsQuotaInfo | null>(null);
   const [oddsSetupOpen, setOddsSetupOpen] = useState<boolean>(false);
   const [apiMetrics, setApiMetrics] = useState<ApiMetricsSnapshot | null>(null);
+  const isAdmin = useMemo(
+    () =>
+      Boolean(
+        authUser &&
+          (serverIsAdmin ||
+            isAdminEmail(
+              authUser.email,
+              import.meta.env.VITE_ADMIN_EMAILS as string | undefined,
+              authUser.emailVerified !== false
+            ))
+      ),
+    [authUser, serverIsAdmin]
+  );
   const [learnOnState, setLearnOnState] = useState<boolean>(() => isLearnOn());
   const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
   const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
@@ -274,6 +291,7 @@ export default function App() {
     const snap = await fetchApiMetricsSummary();
     setApiMetrics(snap);
     if (snap.oddsQuota) setOddsQuota(snap.oddsQuota);
+    if (typeof snap.isAdmin === 'boolean') setServerIsAdmin(snap.isAdmin);
   }, []);
 
   const getLocalProfileDefaults = useCallback((): UserProfileSettings => {
@@ -315,7 +333,7 @@ export default function App() {
         setLastAccount(info);
         const bio = getStoredBiometric(u.uid);
         setBiometricConfig(bio);
-        if (isInitial && bio?.enabled) {
+        if (isInitial && bio?.enabled && bio.lockOnOpen) {
           setAppLocked(true);
         }
       } else {
@@ -324,6 +342,7 @@ export default function App() {
           clearLastAccount();
           setLastAccount(null);
         }
+        setServerIsAdmin(false);
         setBiometricConfig(null);
         setAppLocked(false);
       }
@@ -356,6 +375,7 @@ export default function App() {
         setAllBets(getAllBetsRaw());
         setOddsSetupOpen(false);
         setOddsQuota(null);
+        setServerIsAdmin(false);
       }
       return;
     }
@@ -417,9 +437,17 @@ export default function App() {
         void fetchOddsServerStatus().then((st) => {
           if (cancelled) return;
           setOddsServerConfigured(st.configured);
+          setServerIsAdmin(Boolean(st.isAdmin));
           if (st.quota) setOddsQuota(st.quota);
+          const adminUser =
+            Boolean(st.isAdmin) ||
+            isAdminEmail(
+              authUser.email,
+              import.meta.env.VITE_ADMIN_EMAILS as string | undefined,
+              authUser.emailVerified !== false
+            );
           const seenKey = `lp_odds_setup_seen_${uid}`;
-          if (st.configured || st.quota?.keyScope === 'personal') {
+          if (!adminUser || st.configured || st.quota?.keyScope === 'personal') {
             try {
               localStorage.setItem(seenKey, '1');
             } catch {
@@ -542,7 +570,7 @@ export default function App() {
     setAuthError('');
     setBiometricError('');
     try {
-      await signInWithGoogle();
+      await signInWithGoogle(rememberMe);
       setAppLocked(false);
       setAuthOpen(false);
       setSyncMsg('Signed in and synced.');
@@ -635,6 +663,12 @@ export default function App() {
   const handleToggleAutoLock = (next: boolean) => {
     if (!authUser) return;
     const updated = setStoredBiometricAutoLock(authUser.uid, next);
+    if (updated) setBiometricConfig(updated);
+  };
+
+  const handleToggleLockOnOpen = (next: boolean) => {
+    if (!authUser) return;
+    const updated = setStoredBiometricLockOnOpen(authUser.uid, next);
     if (updated) setBiometricConfig(updated);
   };
 
@@ -927,6 +961,12 @@ export default function App() {
     window.scrollTo({ top: 0 });
   }, []);
 
+  useEffect(() => {
+    if (authReady && stage === 7 && !isAdmin) {
+      setStage(5);
+    }
+  }, [authReady, isAdmin, stage]);
+
   const refreshPushState = useCallback(async () => {
     const [cfg, sub] = await Promise.all([fetchVapidConfig(), getCurrentPushSubscription()]);
     setPushServerConfigured(cfg.configured);
@@ -1201,7 +1241,7 @@ export default function App() {
                       small,
                       inj: p.st || '',
                       v: v20,
-                      odds: 0,
+                      odds: null,
                       avgMin5: +avgMin5.toFixed(1),
                       eid: curGame.eid,
                       game: curGame.name,
@@ -1219,7 +1259,7 @@ export default function App() {
                         team: tm.abbr,
                         stat: s,
                         line: selLine,
-                        odds: 0,
+                        odds: null,
                         streak: streakOf(cand),
                         last5: last5Vals,
                         last10: last10Vals,
@@ -1278,8 +1318,12 @@ export default function App() {
   const syncPickedAndShadowOdds = useCallback(
     (updatedCands: CandidateLeg[], bkTitle?: string) => {
       updatedCands.forEach((c) => {
-        if (c.odds > 0) {
-          updateShadowLogOdds(c.eid || curGame.eid, c.pid, c.stat, c.sel, c.odds, bkTitle);
+        const legEid = c.eid || curGame.eid;
+        if (!legEid) return;
+        if (c.odds != null && c.odds > 0) {
+          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, c.odds, bkTitle, true);
+        } else if (bkTitle || c.offered === false) {
+          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, null, bkTitle, false);
         }
       });
       setPickedLegs((prev) =>
@@ -1291,8 +1335,18 @@ export default function App() {
               (c.eid || curGame.eid) === (p.eid || curGame.eid)
           );
           if (!match) return p;
-          const nextOdds = match.prices ? match.prices[p.sel] || p.odds : match.odds || p.odds;
-          return { ...p, prices: match.prices || p.prices, odds: nextOdds };
+          const hasPrices = Boolean(match.prices && Object.keys(match.prices).length > 0);
+          const rawLinePrice = match.prices ? match.prices[p.sel] : undefined;
+          const nextOdds =
+            rawLinePrice && rawLinePrice > 0
+              ? rawLinePrice
+              : hasPrices
+                ? null
+                : match.odds != null && match.odds > 0
+                  ? match.odds
+                  : p.odds;
+          const nextOffered = nextOdds != null && nextOdds > 0 ? true : hasPrices ? false : match.offered ?? p.offered;
+          return { ...p, prices: match.prices || p.prices, odds: nextOdds, offered: nextOffered };
         })
       );
     },
@@ -1301,9 +1355,14 @@ export default function App() {
 
   // Server-side Odds API actions (10-min shared cache, key stays on server, 500 credits/mo free tier)
   const handleGetOdds = async () => {
+    if (!authUser) {
+      setAuthOpen(true);
+      setOddsMsg('Sign in with Google to load live odds.');
+      return;
+    }
     const matchedGame = [...(games || []), ...(todayGames || [])].find((g) => g.id === curGame.eid);
     if (matchedGame?.completed) {
-      setOddsMsg('This game has already finished — skipping live odds fetch to save credits.');
+      setOddsMsg('This game has already finished — skipping live odds fetch.');
       return;
     }
     setOddsLoading(true);
@@ -1336,10 +1395,11 @@ export default function App() {
         : `${creditsUsed} credit${creditsUsed === 1 ? '' : 's'} used`;
       const remNote =
         quota?.remaining != null ? ` · ${quota.remaining}/${quota.monthlyLimit || 500} left` : '';
+      const adminCreditSuffix = isAdmin ? ` (${creditNote}${remNote})` : '';
       setOddsMsg(
         warning
           ? `${warning} (${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title})`
-          : `${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title} (${creditNote}${remNote}). Type any missing odds by hand.`
+          : `${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title}${adminCreditSuffix}. Type any missing odds by hand.`
       );
       void refreshApiMetrics();
     } catch (e) {
@@ -1423,7 +1483,7 @@ export default function App() {
 
   const handleBuildManual = () => {
     if (!pickedLegs.length) return;
-    const total = pickedLegs.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
+    const total = pickedLegs.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
     setSlipMultis([
       {
         legs: pickedLegs,
@@ -1474,32 +1534,37 @@ export default function App() {
     setPickedLegs([]);
   };
 
-  const handleUpdateManualLegOdds = (legIndex: number, odds: number) => {
+  const handleUpdateManualLegOdds = (legIndex: number, odds: number | null) => {
     const currentLeg = pickedLegs[legIndex];
     if (!currentLeg) return;
-    const nextPicked = pickedLegs.map((p, i) => (i === legIndex ? { ...p, odds } : p));
+    const cleanOdds = odds != null && odds > 0 ? odds : null;
+    const nextOffered = cleanOdds != null ? true : currentLeg.offered;
+    const nextPicked = pickedLegs.map((p, i) =>
+      i === legIndex ? { ...p, odds: cleanOdds, offered: nextOffered } : p
+    );
     setPickedLegs(nextPicked);
 
     const targetEid = currentLeg.eid || curGame.eid;
     setCands((prev) =>
       prev.map((c) =>
         c.pid === currentLeg.pid && c.stat === currentLeg.stat && (c.eid || curGame.eid) === targetEid
-          ? { ...c, odds }
+          ? { ...c, odds: cleanOdds, offered: nextOffered }
           : c
       )
     );
-    if (odds > 0) {
+    if (cleanOdds != null) {
       updateShadowLogOdds(
         targetEid,
         currentLeg.pid,
         currentLeg.stat,
         currentLeg.sel,
-        odds,
-        bookmakers?.[selectedBkIdx]?.title
+        cleanOdds,
+        bookmakers?.[selectedBkIdx]?.title,
+        true
       );
     }
 
-    const total = nextPicked.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
+    const total = nextPicked.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
     setSlipMultis([
       {
         legs: nextPicked,
@@ -1518,7 +1583,7 @@ export default function App() {
       setSlipOpen(false);
       return;
     }
-    const total = nextPicked.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
+    const total = nextPicked.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
     setSlipMultis([
       {
         legs: nextPicked,
@@ -1559,7 +1624,7 @@ export default function App() {
         name: c.name,
         stat: c.stat,
         line: c.sel,
-        odds: c.odds,
+        odds: c.odds ?? 0,
         res: null,
         k: streakOf(c),
         m: +marginOf(c).toFixed(2),
@@ -1611,11 +1676,65 @@ export default function App() {
   };
 
   // Settlement & Live Polling
+  const settleOverduePendingShadowLogs = useCallback(
+    async (alreadyCheckedEids?: Set<string>): Promise<number> => {
+      const overdueEids = getOverduePendingShadowEids(4).filter((eid) => !alreadyCheckedEids?.has(eid));
+      if (!overdueEids.length) return 0;
+
+      const settledShadowEids: string[] = [];
+      for (const eid of overdueEids.slice(0, 25)) {
+        try {
+          const bx = await getBoxscoreWithCache(eid);
+          if (bx.done) {
+            const changedCount = settleShadowLogs(eid, bx);
+            if (changedCount > 0) {
+              settledShadowEids.push(eid);
+            }
+          }
+        } catch (e) {
+          addLog(`Shadow settle failed (${eid}): ${(e as Error).message}`);
+        }
+      }
+
+      if (settledShadowEids.length > 0) {
+        await syncClosingPricesForEvents(settledShadowEids).catch(() => {});
+        await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+      }
+      return settledShadowEids.length;
+    },
+    [addLog, teamsByGame]
+  );
+
+  useEffect(() => {
+    if (!authReady || (authUser && appLocked)) return;
+    const runDailyCheck = () => {
+      const today = auDay(new Date());
+      let lastDay = '';
+      try {
+        lastDay = localStorage.getItem('lp_shadow_daily_settle') || '';
+      } catch {
+        lastDay = '';
+      }
+      if (lastDay === today) return;
+      void settleOverduePendingShadowLogs().then(() => {
+        try {
+          localStorage.setItem('lp_shadow_daily_settle', today);
+        } catch {
+          // ignore storage errors
+        }
+      });
+    };
+    runDailyCheck();
+    const timer = window.setInterval(runDailyCheck, 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [appLocked, authReady, authUser, settleOverduePendingShadowLogs]);
+
   const handleSettle = useCallback(async () => {
     const currentAll = allBetsRef.current;
     const pend = currentAll.filter((x) => !x.del && x.status === 'pending');
-    if (!pend.length) {
-      setSyncMsg('No pending bets to check.');
+    const overdueShadow = getOverduePendingShadowEids(4);
+    if (!pend.length && !overdueShadow.length) {
+      setSyncMsg('No pending bets or overdue shadow games to check.');
       return;
     }
     setSettling(true);
@@ -1637,6 +1756,7 @@ export default function App() {
       }
     });
     const settledEids = new Set<string>();
+    const checkedEids = new Set<string>();
 
     const updatedAll = currentAll.map((b) => ({
       ...b,
@@ -1654,6 +1774,7 @@ export default function App() {
       const uniqueIds = [...new Set(legIds)];
       try {
         for (const eid of uniqueIds) {
+          checkedEids.add(eid);
           if (!cache[eid]) {
             cache[eid] = await getBoxscoreWithCache(eid);
           }
@@ -1749,7 +1870,11 @@ export default function App() {
       }
     }
 
-    persistBetsState(updatedAll, changedBets);
+    if (changedBets.length > 0) {
+      persistBetsState(updatedAll, changedBets);
+    }
+
+    const overdueShadowSettledCount = await settleOverduePendingShadowLogs(checkedEids);
     setSettling(false);
 
     if (settledEids.size > 0) {
@@ -1762,6 +1887,9 @@ export default function App() {
     const parts: string[] = [];
     if (won || lost || voided)
       parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
+    if (overdueShadowSettledCount > 0) {
+      parts.push(`Settled overdue shadow logs for ${overdueShadowSettledCount} game${overdueShadowSettledCount > 1 ? 's' : ''}.`);
+    }
     if (notFinal) parts.push(`${notFinal} bet${notFinal > 1 ? 's are' : ' is'} waiting for the game to finish.`);
     if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won, Lost, or Void.`);
     if (failed) parts.push(`${failed} could not be read from ESPN. See the debug log.`);
@@ -1771,10 +1899,10 @@ export default function App() {
     setSyncMsg(parts.join(' ') || 'Nothing changed.');
     void syncNow(true);
     void refreshApiMetrics();
-  }, [addLog, persistBetsState, refreshApiMetrics, showBanner, showToast, syncNow, teamsByGame]);
+  }, [addLog, persistBetsState, refreshApiMetrics, settleOverduePendingShadowLogs, showBanner, showToast, syncNow, teamsByGame]);
 
   const refreshLive = useCallback(async () => {
-    if (document.hidden || !authUser || appLocked) return;
+    if (document.hidden || (authUser && appLocked)) return;
     const now = Date.now();
     const pendBets = allBetsRef.current.filter((x) => {
       if (x.del || x.status !== 'pending') return false;
@@ -1923,9 +2051,9 @@ export default function App() {
   );
 
   // Bottom bar helpers for Legs screen
-  const pricedCount = useMemo(() => cands.filter((c) => c.odds >= 1.2).length, [cands]);
-  const manualTotalOdds = pickedLegs.reduce((a, c) => a * (c.odds > 0 ? c.odds : 1), 1);
-  const manualAllPriced = pickedLegs.length > 0 && pickedLegs.every((c) => c.odds > 0);
+  const pricedCount = useMemo(() => cands.filter((c) => (c.odds ?? 0) >= 1.2).length, [cands]);
+  const manualTotalOdds = pickedLegs.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
+  const manualAllPriced = pickedLegs.length > 0 && pickedLegs.every((c) => (c.odds ?? 0) > 0);
   const distinctPickedGames = useMemo(
     () => new Set(pickedLegs.map((p) => p.eid || p.game || curGame.eid)).size,
     [pickedLegs, curGame.eid]
@@ -1943,6 +2071,7 @@ export default function App() {
       void refreshApiMetrics();
       void fetchOddsServerStatus().then((st) => {
         setOddsServerConfigured(st.configured);
+        setServerIsAdmin(Boolean(st.isAdmin));
         if (st.quota) setOddsQuota(st.quota);
       });
     } else {
@@ -2009,11 +2138,11 @@ export default function App() {
     );
   }
 
-  if (!authUser || appLocked) {
+  if (authUser && appLocked) {
     const savedBioForLast = Boolean(lastAccount && getStoredBiometric(lastAccount.uid)?.enabled);
     return (
       <LoginScreen
-        mode={authUser && appLocked ? 'lock' : 'signin'}
+        mode="lock"
         user={authUser}
         lastAccount={lastAccount}
         rememberMe={rememberMe}
@@ -2021,7 +2150,7 @@ export default function App() {
         biometricAvailable={biometricAvailable}
         hasSavedBiometricForLastAccount={savedBioForLast}
         loading={authLoading || biometricBusy}
-        error={appLocked ? biometricError || authError : authError}
+        error={biometricError || authError}
         onToggleRememberMe={handleToggleRememberMe}
         onSignInGoogle={() => void handleSignInGoogle()}
         onUnlockBiometric={() => void handleUnlockBiometric()}
@@ -2137,8 +2266,6 @@ export default function App() {
 
         {stage === 0 && (
           <HomeScreen
-            user={authUser}
-            authReady={authReady}
             bets={activeBets}
             todayGames={todayGames}
             todayGamesLoading={todayGamesLoading}
@@ -2148,12 +2275,6 @@ export default function App() {
             hotN={hotN}
             photosOn={photosOnState}
             isDark={isDark}
-            biometricAvailable={biometricAvailable}
-            biometricLabel={biometricLabel}
-            biometricEnabled={Boolean(biometricConfig?.enabled)}
-            biometricBusy={biometricBusy}
-            onEnableBiometric={() => void handleEnableBiometric()}
-            onOpenAuth={() => setAuthOpen(true)}
             onSetHotN={setHotN}
             onScanHot={() => void handleScanHot()}
             onPickGame={(t, n, eid, d) => void handlePickGame(t, n, eid, d)}
@@ -2228,6 +2349,7 @@ export default function App() {
             oddsLoading={oddsLoading}
             oddsQuota={oddsQuota}
             oddsConfigured={oddsServerConfigured}
+            isAdmin={isAdmin}
             injMsg={injMsg}
             injLoading={injLoading}
             newOutsCount={newOuts.length}
@@ -2240,7 +2362,16 @@ export default function App() {
             onSelectLine={(idx, line) => {
               const target = cands[idx];
               if (!target) return;
-              const nextOdds = target.prices ? target.prices[line] || 0 : target.odds;
+              const hasBookmakerPrices = Boolean(target.prices && Object.keys(target.prices).length > 0);
+              const rawLinePrice = target.prices ? target.prices[line] : undefined;
+              const nextOdds =
+                rawLinePrice && rawLinePrice > 0
+                  ? rawLinePrice
+                  : hasBookmakerPrices
+                    ? null
+                    : target.odds;
+              const nextOffered =
+                nextOdds != null && nextOdds > 0 ? true : hasBookmakerPrices ? false : target.offered;
               const targetEid = target.eid || curGame.eid;
               setCands((prev) =>
                 prev.map((c, i) =>
@@ -2249,6 +2380,7 @@ export default function App() {
                         ...c,
                         sel: line,
                         odds: nextOdds,
+                        offered: nextOffered,
                       }
                     : c
                 )
@@ -2256,41 +2388,57 @@ export default function App() {
               setPickedLegs((prev) =>
                 prev.map((p) =>
                   p.pid === target.pid && p.stat === target.stat && (p.eid || curGame.eid) === targetEid
-                    ? { ...p, sel: line, odds: nextOdds }
+                    ? { ...p, sel: line, odds: nextOdds, offered: nextOffered }
                     : p
                 )
               );
-              if (nextOdds > 0) {
+              if (nextOdds != null && nextOdds > 0) {
                 updateShadowLogOdds(
                   targetEid,
                   target.pid,
                   target.stat,
                   line,
                   nextOdds,
-                  bookmakers?.[selectedBkIdx]?.title
+                  bookmakers?.[selectedBkIdx]?.title,
+                  true
+                );
+              } else if (hasBookmakerPrices) {
+                updateShadowLogOdds(
+                  targetEid,
+                  target.pid,
+                  target.stat,
+                  line,
+                  null,
+                  bookmakers?.[selectedBkIdx]?.title,
+                  false
                 );
               }
             }}
             onUpdateOdds={(idx, odds) => {
               const target = cands[idx];
               if (!target) return;
+              const cleanOdds = odds != null && odds > 0 ? odds : null;
+              const nextOffered = cleanOdds != null ? true : target.offered;
               const targetEid = target.eid || curGame.eid;
-              setCands((prev) => prev.map((c, i) => (i === idx ? { ...c, odds } : c)));
+              setCands((prev) =>
+                prev.map((c, i) => (i === idx ? { ...c, odds: cleanOdds, offered: nextOffered } : c))
+              );
               setPickedLegs((prev) =>
                 prev.map((p) =>
                   p.pid === target.pid && p.stat === target.stat && (p.eid || curGame.eid) === targetEid
-                    ? { ...p, odds }
+                    ? { ...p, odds: cleanOdds, offered: nextOffered }
                     : p
                 )
               );
-              if (odds > 0) {
+              if (cleanOdds != null) {
                 updateShadowLogOdds(
                   targetEid,
                   target.pid,
                   target.stat,
                   target.sel,
-                  odds,
-                  bookmakers?.[selectedBkIdx]?.title
+                  cleanOdds,
+                  bookmakers?.[selectedBkIdx]?.title,
+                  true
                 );
               }
             }}
@@ -2350,9 +2498,11 @@ export default function App() {
           return (
             <SettingsScreen
               user={authUser}
+              isAdmin={isAdmin}
               biometricAvailable={biometricAvailable}
               biometricLabel={biometricLabel}
               biometricEnabled={Boolean(biometricConfig?.enabled)}
+              biometricLockOnOpen={Boolean(biometricConfig?.lockOnOpen)}
               biometricBusy={biometricBusy}
               oddsServerConfigured={oddsServerConfigured}
               apiMetrics={apiMetrics}
@@ -2556,9 +2706,9 @@ export default function App() {
           );
         })()}
 
-        {stage === 6 && <HelpScreen logs={logs} onClearLogs={() => setLogs([])} />}
+        {stage === 6 && <HelpScreen isAdmin={isAdmin} logs={logs} onClearLogs={() => setLogs([])} />}
 
-        {stage === 7 && <ResearchScreen onToast={showToast} />}
+        {stage === 7 && isAdmin && <ResearchScreen onToast={showToast} />}
       </main>
 
       {/* Sticky Cross-Game Basket Bar (Stages 1 & 2) */}
@@ -2778,12 +2928,13 @@ export default function App() {
         onImportGuestBets={() => void handleImportGuestBets()}
         onEnableBiometric={() => void handleEnableBiometric()}
         onDisableBiometric={handleDisableBiometric}
+        onToggleLockOnOpen={handleToggleLockOnOpen}
         onToggleAutoLock={handleToggleAutoLock}
         onLockNow={handleLockNow}
       />
 
       <FirstLoginOddsModal
-        open={oddsSetupOpen}
+        open={isAdmin && oddsSetupOpen}
         userEmail={authUser?.email}
         keyScope={oddsQuota?.keyScope || 'none'}
         onDismiss={() => {

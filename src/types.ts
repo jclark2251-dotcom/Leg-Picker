@@ -60,7 +60,8 @@ export interface CandidateLeg {
   small: boolean;
   inj: string;
   v: number[];
-  odds: number;
+  odds: number | null;
+  offered?: boolean;
   prices?: Record<number, number>;
   avgMin5?: number;
   pick?: boolean;
@@ -197,9 +198,10 @@ export interface ShadowLegLog {
   team: string;
   stat: StatKey;
   line: number;
-  odds: number;
-  priceAtBuild?: number;
-  closingPrice?: number;
+  odds: number | null;
+  offered?: boolean;
+  priceAtBuild?: number | null;
+  closingPrice?: number | null;
   bookmaker?: string;
   implied?: number | null;
   closingImplied?: number | null;
@@ -278,18 +280,31 @@ export interface OddsQuotaInfo {
   keyLast4?: string | null;
 }
 
+export interface ClosingSnapshotLogEntry {
+  ts: number;
+  eid: string;
+  game: string;
+  creditsUsed: number;
+  markets: string[];
+  topLegsCount: number;
+  matchedLegsCount: number;
+}
+
 export interface ApiMetricsSnapshot {
   today: string;
   days: Record<string, DailyApiMetrics>;
+  isAdmin?: boolean;
   oddsQuota?: OddsQuotaInfo;
   dailyOddsBudget?: {
     limit: number;
     usedToday: number;
     remainingToday: number;
     closingSnapshotsToday: number;
+    closingCreditsUsedToday?: number;
     skippedBudgetToday: number;
     closingCapturedCount: number;
     watchedGamesCount: number;
+    recentClosingLogs?: ClosingSnapshotLogEntry[];
   };
   scheduler?: {
     lastDaily6amDay: string | null;
@@ -316,6 +331,9 @@ export interface OddsSnapshotCapture {
   ts: number;
   kind: 'manual' | 'closing';
   lines: OddsSnapshotLine[];
+  creditsUsed?: number;
+  markets?: string[];
+  topLegsCount?: number;
 }
 
 export interface OddsSnapshotDoc {

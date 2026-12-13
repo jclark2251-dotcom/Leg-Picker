@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Flame, Loader2, ScanFace, X } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { ChevronRight, Flame, Loader2 } from 'lucide-react';
 import {
   GameEvent,
   HotPlayer,
@@ -25,8 +24,6 @@ import { MatchupLabel, TeamLogo } from '../components/TeamLogo';
 import { PlayerPhoto } from '../components/PlayerPhoto';
 
 interface HomeScreenProps {
-  user: User | null;
-  authReady: boolean;
   bets: SavedBet[];
   todayGames: GameEvent[] | null;
   todayGamesLoading: boolean;
@@ -36,12 +33,6 @@ interface HomeScreenProps {
   hotN: number;
   photosOn: boolean;
   isDark: boolean;
-  biometricAvailable: boolean;
-  biometricLabel: string;
-  biometricEnabled: boolean;
-  biometricBusy: boolean;
-  onEnableBiometric: () => void;
-  onOpenAuth: () => void;
   onSetHotN: (n: number) => void;
   onScanHot: () => void;
   onPickGame: (teams: TeamInfo[], shortName: string, eid: string, date: string) => void;
@@ -51,8 +42,6 @@ interface HomeScreenProps {
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
-  user,
-  authReady,
   bets,
   todayGames,
   todayGamesLoading,
@@ -62,12 +51,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   hotN,
   photosOn,
   isDark,
-  biometricAvailable,
-  biometricLabel,
-  biometricEnabled,
-  biometricBusy,
-  onEnableBiometric,
-  onOpenAuth: _onOpenAuth,
   onSetHotN,
   onScanHot,
   onPickGame,
@@ -78,13 +61,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [hotStat, setHotStat] = useState<StatKey>('PTS');
   const [wkSel, setWkSel] = useState<1 | 0>(1);
   const [wkOpen, setWkOpen] = useState<boolean | null>(null);
-  const [bioDismissed, setBioDismissed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('lp_bio_prompt_dismissed') === '1';
-    } catch {
-      return false;
-    }
-  });
 
   const today = auDay(new Date());
   const ws = weekStart(today);
@@ -191,45 +167,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   return (
     <div className="space-y-5">
-      {authReady && user && biometricAvailable && !biometricEnabled && !bioDismissed && (
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="text-sm font-bold text-slate-900 dark:text-white">
-              Turn on {biometricLabel}
-            </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Unlock Leg Picker with {biometricLabel} when you open the app.
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={onEnableBiometric}
-              disabled={biometricBusy}
-              className="min-h-[40px] px-3.5 rounded-xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm shadow-[#ff5a1f]/20 active:scale-95 transition-transform disabled:opacity-60"
-            >
-              {biometricBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ScanFace className="w-3.5 h-3.5" />}
-              <span>Enable</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setBioDismissed(true);
-                try {
-                  localStorage.setItem('lp_bio_prompt_dismissed', '1');
-                } catch {
-                  // ignore
-                }
-              }}
-              aria-label="Dismiss Face ID prompt"
-              className="min-w-[40px] min-h-[40px] rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 flex items-center justify-center"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
-
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
         {/* Summary & Bankroll Card */}
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between">

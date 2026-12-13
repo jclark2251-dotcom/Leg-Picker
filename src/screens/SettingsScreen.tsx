@@ -21,9 +21,11 @@ import { OddsSetupGuide } from '../components/OddsSetupGuide';
 
 interface SettingsScreenProps {
   user: User | null;
+  isAdmin: boolean;
   biometricAvailable: boolean;
   biometricLabel: string;
   biometricEnabled: boolean;
+  biometricLockOnOpen: boolean;
   biometricBusy: boolean;
   oddsServerConfigured: boolean;
   apiMetrics: ApiMetricsSnapshot | null;
@@ -78,9 +80,11 @@ interface SettingsScreenProps {
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   user,
+  isAdmin,
   biometricAvailable,
   biometricLabel,
   biometricEnabled,
+  biometricLockOnOpen,
   biometricBusy,
   oddsServerConfigured,
   apiMetrics,
@@ -130,7 +134,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenResearch,
   onUpdateDailyBudget,
 }) => {
-  const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [adminOpen, setAdminOpen] = React.useState(false);
   const [clientDiag, setClientDiag] = React.useState<ClientPushDiagnosticsInfo | null>(null);
   const [swDiagEvents, setSwDiagEvents] = React.useState<PushDiagnosticEvent[]>([]);
   const [swDiagReadError, setSwDiagReadError] = React.useState<string | null>(null);
@@ -150,6 +154,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [loadingDiag, setLoadingDiag] = React.useState(false);
 
   const refreshDiagnostics = React.useCallback(async () => {
+    if (!isAdmin) return;
     setLoadingDiag(true);
     try {
       const [c, readRes, fb] = await Promise.all([
@@ -164,13 +169,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     } finally {
       setLoadingDiag(false);
     }
-  }, [user?.uid]);
+  }, [isAdmin, user?.uid]);
 
   React.useEffect(() => {
+    if (!isAdmin || !adminOpen) return;
     void refreshDiagnostics();
-  }, [refreshDiagnostics, pushTestResult, pushSubscribed]);
+  }, [isAdmin, adminOpen, refreshDiagnostics, pushTestResult, pushSubscribed]);
 
   React.useEffect(() => {
+    if (!isAdmin || !adminOpen) return;
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSwMessage = (event: MessageEvent) => {
       const data = event.data as {
@@ -195,7 +202,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [refreshDiagnostics]);
+  }, [isAdmin, adminOpen, refreshDiagnostics]);
 
   const handleRunSwLogTest = async () => {
     setSwLogTestBusy(true);
@@ -220,6 +227,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setSwUpdateBusy(false);
     }
   };
+
   const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
@@ -236,7 +244,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     <div className="space-y-5 max-w-2xl mx-auto">
       <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Account & Security
+          Account &amp; Security
         </h2>
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
           <button onClick={onOpenAuth} className={rowBtn}>
@@ -258,7 +266,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   {user ? user.displayName || user.email || 'Signed in' : 'Sign in for cloud sync'}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                  {user ? `${user.email} · Private account synced` : 'Sync your bets & stats across devices'}
+                  {user ? `${user.email} · Private account synced` : 'Sync bets across devices & get alerts'}
                 </div>
               </div>
             </div>
@@ -279,8 +287,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     {!biometricAvailable
                       ? 'Unavailable in this browser'
                       : biometricEnabled
-                        ? 'Required when opening the app'
-                        : 'Require device biometrics on launch'}
+                        ? biometricLockOnOpen
+                          ? 'Required when opening the app'
+                          : 'Enabled · tap Account to lock on launch'
+                        : 'Optional device lock for this app'}
                   </div>
                 </div>
               </div>
@@ -323,204 +333,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       </div>
 
       <section>
-        <div className="flex items-center justify-between px-1 mb-2">
-          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Shared Cache & Daily API Log
-          </h2>
-          <button
-            type="button"
-            onClick={onRefreshApiMetrics}
-            className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1"
-          >
-            <RefreshCw className="w-3 h-3" />
-            <span>Refresh</span>
-          </button>
-        </div>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-3.5 min-h-[50px]">
-            <div>
-              <div className="text-[15px] text-slate-900 dark:text-white">
-                Odds API (
-                {apiMetrics?.oddsQuota?.keyScope === 'personal'
-                  ? 'personal key'
-                  : apiMetrics?.oddsQuota?.keyScope === 'shared'
-                    ? 'shared server key'
-                    : 'server-side'}
-                )
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                {apiMetrics?.oddsQuota?.keyScope === 'personal'
-                  ? 'Your own 500/mo limit · 10 min shared cache'
-                  : '10 min cache · fetches only needed stat markets'}
-              </div>
-            </div>
-            <span
-              className={`text-sm font-semibold ${
-                oddsServerConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {oddsServerConfigured ? 'Configured ✓' : 'Not configured'}
-            </span>
-          </div>
-
-          {apiMetrics?.oddsQuota && (
-            <div className="px-4 py-3 space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-600 dark:text-slate-300 font-medium">
-                  {apiMetrics.oddsQuota.keyScope === 'personal'
-                    ? `Your monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`
-                    : `Free-tier monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`}
-                </span>
-                <span
-                  className={`font-mono-num font-bold ${
-                    apiMetrics.oddsQuota.remaining != null && apiMetrics.oddsQuota.remaining <= 50
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-slate-900 dark:text-white'
-                  }`}
-                >
-                  {apiMetrics.oddsQuota.remaining != null
-                    ? `${apiMetrics.oddsQuota.remaining} / ${apiMetrics.oddsQuota.monthlyLimit || 500} left`
-                    : 'Not called yet'}
-                </span>
-              </div>
-              {apiMetrics.oddsQuota.remaining != null && (
-                <svg
-                  viewBox="0 0 100 4"
-                  preserveAspectRatio="none"
-                  className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 block"
-                  aria-label="Remaining monthly Odds API credits"
-                >
-                  <rect
-                    x="0"
-                    y="0"
-                    height="4"
-                    rx="2"
-                    width={Math.min(
-                      100,
-                      Math.max(
-                        0,
-                        Math.round(
-                          (apiMetrics.oddsQuota.remaining / (apiMetrics.oddsQuota.monthlyLimit || 500)) * 100
-                        )
-                      )
-                    )}
-                    className={apiMetrics.oddsQuota.remaining <= 50 ? 'fill-amber-500' : 'fill-emerald-500'}
-                  />
-                </svg>
-              )}
-            </div>
-          )}
-
-          <details
-            open={apiMetrics?.oddsQuota?.keyScope !== 'personal'}
-            className="group"
-          >
-            <summary className="list-none cursor-pointer px-4 py-3 text-sm font-semibold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40">
-              <span>How to get your free Odds API key</span>
-              <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
-            </summary>
-            <div className="px-4 pb-4 pt-1">
-              <OddsSetupGuide
-                userEmail={user?.email}
-                keyScope={apiMetrics?.oddsQuota?.keyScope || 'none'}
-                compact
-              />
-            </div>
-          </details>
-
-          <div className="px-4 py-3.5 space-y-2.5">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Daily ESPN calls &amp; Odds credits vs cache hits</span>
-              {apiMetrics?.scheduler?.lastDaily6amDay && (
-                <span className="font-mono-num">6am AEDT sync: {apiMetrics.scheduler.lastDaily6amDay}</span>
-              )}
-            </div>
-
-            {dayRows.length === 0 ? (
-              <div className="text-xs text-slate-500 dark:text-slate-400">No API calls logged yet today.</div>
-            ) : (
-              <div className="space-y-2">
-                {dayRows.map(([day, m]) => {
-                  const espnTotal = m.espnLive + m.espnCached;
-                  const oddsTotal = m.oddsLive + m.oddsCached;
-                  const totalAll = espnTotal + oddsTotal;
-                  const savedAll = m.espnCached + m.oddsCached;
-                  const savedPct = totalAll > 0 ? Math.round((savedAll / totalAll) * 100) : 0;
-                  return (
-                    <div
-                      key={day}
-                      className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs space-y-1"
-                    >
-                      <div className="flex items-center justify-between font-semibold text-slate-900 dark:text-white">
-                        <span className="font-mono-num">{day}</span>
-                        <span className="text-emerald-600 dark:text-emerald-400 font-mono-num">
-                          {savedPct}% cached ({savedAll} saved)
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
-                        <div>
-                          ESPN: <strong>{m.espnLive}</strong> live · <strong>{m.espnCached}</strong> cached
-                        </div>
-                        <div className="text-right">
-                          Odds: <strong>{m.oddsLive}</strong> cr · <strong>{m.oddsCached}</strong> saved
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      </section>
-
-      <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Smart features
-        </h2>
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          <button onClick={onToggleLearn} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white pr-4">
-              Skip legs my history says to avoid
-            </span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
-              {learnOn ? 'On' : 'Off'}
-            </span>
-          </button>
-          <button onClick={onToggleConfSize} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white pr-4">Size stakes by confidence</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
-              {confSizeOn ? 'On' : 'Off'}
-            </span>
-          </button>
-          <button onClick={onToggleAlerts} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white pr-4">In-app alerts and sound</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
-              {alertsOn ? 'On' : 'Off'}
-            </span>
-          </button>
-          <button onClick={onAskNotify} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white pr-4">Phone notifications (no extra app)</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">{notifStatus}</span>
-          </button>
-          {notifStatus === 'Allowed' && (
-            <button onClick={onTestNotify} className={rowBtn}>
-              <span className="text-[15px] text-slate-900 dark:text-white pr-4">Test phone notification</span>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            </button>
-          )}
-          <button onClick={onOpenNtfy} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white pr-4">Lock-screen alerts via ntfy (optional)</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
-              {ntfySaved ? 'Set ✓' : 'Not set'}
-            </span>
-          </button>
-        </div>
-      </section>
-
-      <section>
-        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Background Push Alerts (App Closed)
+          Notifications &amp; Alerts
         </h2>
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
           <button onClick={onToggleBackgroundPush} disabled={pushBusy} className={rowBtn}>
@@ -530,7 +344,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
                 {pushSubscribed
-                  ? 'Tap to unsubscribe this phone or browser'
+                  ? 'Tap to turn off on this phone or browser'
                   : 'Receive alerts even when Leg Picker is closed'}
               </div>
             </div>
@@ -581,588 +395,42 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </button>
 
-          {pushSubscribed && pushServerConfigured && (
-            <>
-              <button onClick={onTestImmediatePush} disabled={pushTestBusy || pushBusy} className={rowBtn}>
-                <div className="min-w-0 pr-4">
-                  <div className="text-[15px] text-slate-900 dark:text-white">
-                    {pushTestBusy ? 'Sending immediate push test...' : 'Send immediate test push (0s)'}
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    Tests delivery right now and returns real HTTP status & error results
-                  </div>
-                </div>
-                <span className="text-xs font-semibold text-sky-600 dark:text-sky-400 shrink-0">
-                  {pushTestBusy ? 'Testing…' : 'Test now'}
-                </span>
-              </button>
+          <button onClick={onToggleAlerts} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white pr-4">In-app alerts and sound</span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {alertsOn ? 'On' : 'Off'}
+            </span>
+          </button>
 
-              <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
-                <div className="min-w-0 pr-4">
-                  <div className="text-[15px] text-slate-900 dark:text-white">
-                    {pushTestRemainingSec > 0
-                      ? `Background test scheduled (${pushTestRemainingSec}s)`
-                      : 'Send background test push (10s delay)'}
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {pushTestRemainingSec > 0
-                      ? 'You can lock your phone or exit the app now — push will arrive shortly'
-                      : 'Waits 10 seconds so you can turn off your screen or close the app'}
-                  </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-              </button>
-
-              {(pushTestBusy || pushTestResult) && (
-                <div className="p-4 bg-slate-50 dark:bg-[#0f141d] border-t border-slate-200 dark:border-slate-800 space-y-3 text-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900 dark:text-white">
-                      {pushTestBusy ? 'Running Test Push...' : `Test Push Results (${new Date(pushTestResult!.timestamp).toLocaleTimeString()})`}
-                    </span>
-                    {!pushTestBusy && pushTestResult && (
-                      <button
-                        onClick={onDismissPushTestResult}
-                        className="text-xs px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
-                      >
-                        Dismiss
-                      </button>
-                    )}
-                  </div>
-
-                  {pushTestBusy ? (
-                    <div className="py-3 text-center text-xs text-slate-500 dark:text-slate-400">
-                      Sending push payload via VAPID and querying push service endpoints...
-                    </div>
-                  ) : pushTestResult?.error ? (
-                    <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-red-700 dark:text-red-300 text-xs">
-                      <strong>Error:</strong> {pushTestResult.error}
-                    </div>
-                  ) : pushTestResult ? (
-                    <>
-                      <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
-                          <div className="text-slate-500 dark:text-slate-400">Found</div>
-                          <div className="text-base font-bold text-slate-900 dark:text-white">{pushTestResult.totalSubs}</div>
-                        </div>
-                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
-                          <div className="text-emerald-600 dark:text-emerald-400">Sent</div>
-                          <div className="text-base font-bold text-emerald-600 dark:text-emerald-400">{pushTestResult.sent}</div>
-                        </div>
-                        <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
-                          <div className="text-red-600 dark:text-red-400">Failed</div>
-                          <div className="text-base font-bold text-red-600 dark:text-red-400">{pushTestResult.failed}</div>
-                        </div>
-                      </div>
-
-                      {pushTestResult.attempts && pushTestResult.attempts.length > 0 ? (
-                        <div className="space-y-2">
-                          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Device Attempts:</div>
-                          {pushTestResult.attempts.map((att, i) => (
-                            <div
-                              key={i}
-                              className={`p-2.5 rounded-xl border text-xs flex flex-col gap-1 ${
-                                att.ok
-                                  ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
-                                  : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between font-mono">
-                                <span className="font-semibold">
-                                  Sub: {att.subId.slice(0, 12)}...
-                                  {clientDiag?.subId === att.subId && (
-                                    <span className="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200 font-sans font-medium">
-                                      This device
-                                    </span>
-                                  )}
-                                </span>
-                                <span className="font-bold">HTTP {att.status} ({att.ok ? 'SUCCESS' : 'FAILED'})</span>
-                              </div>
-                              {att.error && (
-                                <div className="text-[11px] opacity-90 break-words font-sans">
-                                  {att.error}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="text-xs text-slate-500 dark:text-slate-400 italic">
-                          No subscription delivery attempts recorded.
-                        </div>
-                      )}
-                    </>
-                  ) : null}
-                </div>
-              )}
-            </>
-          )}
-
-          {/* Device & Service Worker Inspection Panel (always shown when push is configured so None subs & SW errors can be diagnosed) */}
-          {pushServerConfigured && (
-              <div className="p-4 bg-white dark:bg-[#141922] border-t border-slate-200 dark:border-slate-800 space-y-3.5 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-slate-900 dark:text-white text-[13px]">
-                    iPhone PWA & Service Worker Status
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => void handleCheckSwUpdate()}
-                      disabled={swUpdateBusy}
-                      className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
-                    >
-                      {swUpdateBusy ? 'Updating...' : 'Check SW Update'}
-                    </button>
-                    <button
-                      onClick={() => void refreshDiagnostics()}
-                      disabled={loadingDiag}
-                      className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
-                    >
-                      {loadingDiag ? 'Checking...' : 'Refresh'}
-                    </button>
-                    {swDiagEvents.length > 0 && (
-                      <button
-                        onClick={async () => {
-                          await clearPushDiagnostics();
-                          void refreshDiagnostics();
-                        }}
-                        className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 hover:text-red-600 rounded-lg transition"
-                      >
-                        Clear SW Log
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {swUpdateResult && (
-                  <div
-                    className={`p-2 rounded-xl border text-[11px] ${
-                      swUpdateResult.ok
-                        ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
-                        : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
-                    }`}
-                  >
-                    {swUpdateResult.message}
-                  </div>
-                )}
-
-                {/* Device Environment Checks */}
-                <div className="grid grid-cols-2 gap-2 text-[11px]">
-                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
-                    <div className="text-slate-500 dark:text-slate-400 font-medium">Home Screen Mode (iOS)</div>
-                    <div className={`font-semibold mt-0.5 ${clientDiag?.isStandalone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                      {clientDiag?.isStandalone ? 'Standalone PWA (Home Screen) ✓' : 'Browser Tab (Not installed)'}
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
-                    <div className="text-slate-500 dark:text-slate-400 font-medium">Notification Permission</div>
-                    <div className={`font-semibold mt-0.5 ${clientDiag?.notificationPermission === 'granted' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                      {clientDiag?.notificationPermission === 'granted' ? 'Granted ✓' : clientDiag?.notificationPermission || 'Unknown'}
-                    </div>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
-                    <div className="text-slate-500 dark:text-slate-400 font-medium">This Device Sub ID</div>
-                    <div className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate" title={clientDiag?.subId}>
-                      {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
-                    </div>
-                    {clientDiag?.endpointHost ? (
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
-                        Host: {clientDiag.endpointHost}
-                      </div>
-                    ) : (
-                      <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5 break-words">
-                        {clientDiag?.subLookupError ||
-                          (!clientDiag?.hasRegistration
-                            ? 'No SW registration yet'
-                            : clientDiag.isIOS && !clientDiag.isStandalone
-                              ? 'Open from Home Screen PWA to check subscription'
-                              : 'No browser PushSubscription stored on reg.pushManager')}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
-                    <div className="text-slate-500 dark:text-slate-400 font-medium">Registrations</div>
-                    <div className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
-                      {clientDiag?.swRegistrationCount ?? 0} total · Target SW {SW_DIAG_VERSION}
-                    </div>
-                    {clientDiag?.serviceWorkerScope && (
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 break-all font-mono">
-                        Scope: {clientDiag.serviceWorkerScope}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="col-span-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-1 text-[10px]">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                      Service Worker Slots (Controller vs Registration)
-                    </div>
-                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-slate-700 dark:text-slate-300">
-                      <div className="break-all">
-                        <span className="font-sans text-slate-500 dark:text-slate-400">controller: </span>
-                        {clientDiag?.controllerWorker.present ? (
-                          <strong className="text-emerald-600 dark:text-emerald-400">
-                            {clientDiag.controllerWorker.scriptPath || clientDiag.controllerWorker.scriptURL} ({clientDiag.controllerWorker.state})
-                          </strong>
-                        ) : (
-                          <strong className="text-amber-600 dark:text-amber-400">null (uncontrolled)</strong>
-                        )}
-                      </div>
-                      <div className="break-all">
-                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.active: </span>
-                        {clientDiag?.activeWorker.present ? (
-                          <strong className="text-emerald-600 dark:text-emerald-400">
-                            {clientDiag.activeWorker.scriptPath || clientDiag.activeWorker.scriptURL} ({clientDiag.activeWorker.state})
-                          </strong>
-                        ) : (
-                          <strong className="text-red-600 dark:text-red-400">null</strong>
-                        )}
-                      </div>
-                      <div className="break-all">
-                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.waiting: </span>
-                        <strong>
-                          {clientDiag?.waitingWorker.present
-                            ? `${clientDiag.waitingWorker.scriptPath || clientDiag.waitingWorker.scriptURL} (${clientDiag.waitingWorker.state})`
-                            : 'none'}
-                        </strong>
-                      </div>
-                      <div className="break-all">
-                        <span className="font-sans text-slate-500 dark:text-slate-400">reg.installing: </span>
-                        <strong>
-                          {clientDiag?.installingWorker.present
-                            ? `${clientDiag.installingWorker.scriptPath || clientDiag.installingWorker.scriptURL} (${clientDiag.installingWorker.state})`
-                            : 'none'}
-                        </strong>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Subscription Lifecycle & Cloud Verification */}
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-2 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-700 dark:text-slate-200">
-                      Subscription Lifecycle & Cloud Match
-                    </span>
-                    <span
-                      className={`font-semibold ${
-                        clientDiag?.storedMatchStatus === 'match'
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : clientDiag?.storedMatchStatus === 'mismatch' || clientDiag?.storedMatchStatus === 'missing_in_cloud'
-                            ? 'text-red-600 dark:text-red-400'
-                            : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {clientDiag?.storedMatchStatus === 'match'
-                        ? 'Stored Matches Browser ✓'
-                        : clientDiag?.storedMatchStatus === 'mismatch'
-                          ? 'Key / Endpoint Mismatch'
-                          : clientDiag?.storedMatchStatus === 'missing_in_cloud'
-                            ? 'Not Found in Cloud'
-                            : clientDiag?.storedMatchStatus === 'signed_out'
-                              ? 'Signed Out'
-                              : 'No Browser Sub'}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-600 dark:text-slate-300">
-                    <div>
-                      Endpoint Host:{' '}
-                      <strong className="font-mono text-slate-800 dark:text-slate-100">
-                        {clientDiag?.endpointHost || '—'}
-                      </strong>
-                    </div>
-                    <div>
-                      VAPID Key:{' '}
-                      <strong
-                        className={
-                          clientDiag?.vapidKeyMatches === 'match'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : clientDiag?.vapidKeyMatches === 'mismatch'
-                              ? 'text-red-600 dark:text-red-400'
-                              : ''
-                        }
-                      >
-                        {clientDiag?.vapidKeyMatches === 'match'
-                          ? 'Matches Server ✓'
-                          : clientDiag?.vapidKeyMatches === 'mismatch'
-                            ? 'Mismatch'
-                            : 'Unknown'}
-                      </strong>
-                    </div>
-                    <div>
-                      Browser Keys:{' '}
-                      <strong>
-                        {clientDiag?.hasP256dh && clientDiag?.hasAuth
-                          ? `p256dh (${clientDiag.p256dhByteLength ?? 65}B) · auth (${clientDiag.authByteLength ?? 16}B)`
-                          : 'Missing'}
-                      </strong>
-                    </div>
-                    <div>
-                      Cloud Sync:{' '}
-                      <strong>
-                        {clientDiag?.storedMatchStatus === 'match'
-                          ? 'Endpoint, p256dh, auth match ✓'
-                          : clientDiag?.storedMatchStatus === 'mismatch'
-                            ? `ep:${clientDiag.endpointMatches ? '✓' : '✗'} p256:${clientDiag.p256dhMatches ? '✓' : '✗'} auth:${clientDiag.authMatches ? '✓' : '✗'}`
-                            : clientDiag?.storedMatchStatus === 'missing_in_cloud'
-                              ? 'Missing in Firestore'
-                              : '—'}
-                      </strong>
-                    </div>
-                    <div>
-                      Created:{' '}
-                      <strong>
-                        {clientDiag?.storedCreatedAtMs
-                          ? new Date(clientDiag.storedCreatedAtMs).toLocaleString()
-                          : '—'}
-                      </strong>
-                    </div>
-                    <div>
-                      Last Updated:{' '}
-                      <strong>
-                        {clientDiag?.storedUpdatedAtMs
-                          ? new Date(clientDiag.storedUpdatedAtMs).toLocaleString()
-                          : '—'}
-                      </strong>
-                    </div>
-                  </div>
-
-                  {clientDiag?.cloudLookupError && (
-                    <div className="text-[10px] text-red-600 dark:text-red-400">
-                      Cloud check error: {clientDiag.cloudLookupError}
-                    </div>
-                  )}
-
-                  {clientDiag?.cloudSubsSummary && clientDiag.cloudSubsSummary.length > 0 && (
-                    <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
-                      <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                        Cloud Subscriptions ({clientDiag.cloudSubCount ?? clientDiag.cloudSubsSummary.length} stored):
-                      </div>
-                      {clientDiag.cloudSubsSummary.map((item, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-700 dark:text-slate-300"
-                        >
-                          <span className="truncate">
-                            {item.subIdPrefix} ({item.endpointHost} · {item.platform || 'web'})
-                            {item.isCurrentDevice ? ' [This device]' : ''}
-                          </span>
-                          <span className="shrink-0 text-slate-500 dark:text-slate-400 font-sans">
-                            {item.createdAtMs ? new Date(item.createdAtMs).toLocaleDateString() : '—'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {clientDiag?.isIOS && !clientDiag.isStandalone && (
-                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/40 rounded-xl text-amber-800 dark:text-amber-300 text-[11px] leading-relaxed">
-                    ⚠️ <strong>iOS Requirement:</strong> On iPhone/iPad, Web Push notifications only operate when Leg Picker is launched from your Home Screen (Share → Add to Home Screen). Notifications cannot be displayed while in a Safari browser tab.
-                  </div>
-                )}
-
-                {/* Service Worker Push Event Log from IndexedDB */}
-                <div className="space-y-2 pt-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-medium text-slate-600 dark:text-slate-400 text-[11px]">
-                      Service Worker Diagnostics Log (IndexedDB): <strong>{swDiagEvents.length}</strong> recorded
-                    </div>
-                    <button
-                      onClick={() => void handleRunSwLogTest()}
-                      disabled={swLogTestBusy}
-                      className="px-2.5 py-1 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 rounded-lg text-[11px] font-semibold transition"
-                    >
-                      {swLogTestBusy ? 'Testing SW Log…' : 'Test SW Logger (No Push)'}
-                    </button>
-                  </div>
-
-                  {swLogTestResult && (
-                    <div
-                      className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
-                        swLogTestResult.ok
-                          ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-800 dark:text-emerald-200'
-                          : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
-                      }`}
-                    >
-                      <div className="font-semibold">
-                        {swLogTestResult.ok
-                          ? `SW message test succeeded (#${swLogTestResult.id ?? '?'}) — verifies local SW logging only, not push delivery.`
-                          : 'SW message test failed'}
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]">
-                        <div>
-                          Target: <strong className="font-mono">{swLogTestResult.targetUsed}</strong>
-                        </div>
-                        <div>
-                          Controller:{' '}
-                          <strong className="font-mono">
-                            {swLogTestResult.controller.present
-                              ? `${swLogTestResult.controller.scriptPath || swLogTestResult.controller.scriptURL} (${swLogTestResult.controller.state})`
-                              : 'null'}
-                          </strong>
-                        </div>
-                        <div>
-                          Active SW:{' '}
-                          <strong className="font-mono">
-                            {swLogTestResult.activeWorker.present
-                              ? `${swLogTestResult.activeWorker.scriptPath || swLogTestResult.activeWorker.scriptURL} (${swLogTestResult.activeWorker.state})`
-                              : 'null'}
-                          </strong>
-                        </div>
-                        <div>
-                          Worker Received: <strong>{swLogTestResult.workerReceivedMessage ? 'Yes ✓' : 'No ✗'}</strong>
-                        </div>
-                        <div>
-                          IndexedDB Written:{' '}
-                          <strong>
-                            {swLogTestResult.idbWritten
-                              ? `Yes (#${swLogTestResult.id ?? '?'}) ✓`
-                              : 'No ✗'}
-                          </strong>
-                        </div>
-                        <div>
-                          Response Returned:{' '}
-                          <strong>
-                            {swLogTestResult.responseReturned
-                              ? `Yes (${swLogTestResult.roundTripMs ?? 0}ms) ✓`
-                              : `No (timed out ${swLogTestResult.roundTripMs ?? 8000}ms)`}
-                          </strong>
-                        </div>
-                        <div className="col-span-2">
-                          SW Version:{' '}
-                          <strong className="font-mono">
-                            {swLogTestResult.swVersion || 'none returned (older /sw.js or suspended)'}
-                          </strong>{' '}
-                          (expected <span className="font-mono">{swLogTestResult.expectedSwVersion}</span>)
-                        </div>
-                      </div>
-                      {swLogTestResult.error && (
-                        <div className="text-[10px] break-words border-t border-current/15 pt-1">
-                          <strong>Detail:</strong> {swLogTestResult.error}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {liveSwNotice && (
-                    <div
-                      className={`p-2.5 rounded-xl border text-[11px] space-y-0.5 ${
-                        liveSwNotice.diagLogOk === false
-                          ? 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
-                          : 'bg-sky-50/60 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
-                      }`}
-                    >
-                      <div className="font-semibold">
-                        Live SW Push Message ({new Date(liveSwNotice.timestamp).toLocaleTimeString()})
-                      </div>
-                      <div>
-                        {liveSwNotice.title || 'Push'} · showNotification: {liveSwNotice.showSuccess ? 'OK' : `FAILED (${liveSwNotice.error || 'unknown'})`}
-                      </div>
-                      {liveSwNotice.diagLogOk === false && (
-                        <div className="font-mono text-[10px]">
-                          IndexedDB logging error reported by SW: {liveSwNotice.diagLogError}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {swDiagReadError && (
-                    <div className="p-2.5 rounded-xl border bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200 text-[11px]">
-                      <strong>IndexedDB Read Error:</strong> {swDiagReadError}
-                    </div>
-                  )}
-
-                  {fallbackSwDiag.length > 0 && (
-                    <div className="p-2.5 rounded-xl border bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/40 text-amber-900 dark:text-amber-200 text-[11px] space-y-1">
-                      <div className="font-semibold">
-                        SW Fallback Error Log ({fallbackSwDiag.length}): IndexedDB write failed during SW execution
-                      </div>
-                      {fallbackSwDiag.map((fb, idx) => (
-                        <div key={idx} className="text-[10px] font-mono break-words">
-                          {new Date(fb.timestamp).toLocaleTimeString()} [{fb.source}/{fb.stage}]: {fb.idbError || fb.showError || 'Unknown error'}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {swDiagEvents.length === 0 ? (
-                    <div className="p-3 bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">
-                      No events have been written to IndexedDB by the Service Worker yet.
-                      <div className="mt-1 text-[10px] opacity-80">
-                        Tap <strong>Test SW Logger (No Push)</strong> above to verify that this Service Worker can receive messages and write to IndexedDB. Real Web Push arrivals also log here automatically.
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2 max-h-48 overflow-y-auto">
-                      {swDiagEvents.map((evt, idx) => (
-                        <div
-                          key={evt.id ?? idx}
-                          className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
-                            evt.source === 'sw_message_test'
-                              ? 'bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900/40 text-indigo-900 dark:text-indigo-200'
-                              : !evt.showNotificationCalled
-                                ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-900 dark:text-sky-200'
-                                : evt.showNotificationSuccess || evt.fallbackSuccess
-                                  ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
-                                  : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between font-mono">
-                            <span>{new Date(evt.timestamp).toLocaleTimeString()}</span>
-                            <span className="font-bold">
-                              {evt.source === 'sw_message_test'
-                                ? 'SW Log Test (No Push)'
-                                : !evt.showNotificationCalled
-                                  ? 'SW Push Received'
-                                  : evt.showNotificationSuccess
-                                    ? 'showNotification: OK'
-                                    : evt.fallbackSuccess
-                                      ? 'Fallback OK'
-                                      : 'showNotification: FAILED'}
-                            </span>
-                          </div>
-                          <div className="font-medium text-[11px]">
-                            {evt.title || 'Notification'} {evt.bodyPreview ? `— ${evt.bodyPreview}` : ''}
-                          </div>
-                          {evt.showNotificationError && (
-                            <div className="text-[10px] text-red-600 dark:text-red-400 font-mono break-words">
-                              Error: {evt.showNotificationError}
-                            </div>
-                          )}
-                          {evt.fallbackAttempted && (
-                            <div className="text-[10px] opacity-85">
-                              Fallback attempted: {evt.fallbackSuccess ? 'Succeeded' : `Failed (${evt.fallbackError || 'unknown'})`}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-          )}
+          <button onClick={onAskNotify} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white pr-4">Browser notification permission</span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">{notifStatus}</span>
+          </button>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400 px-1 mt-2">
-          Your three alert toggles sync across devices via Firebase. On iPhone/iPad, add Leg Picker to your Home Screen
-          first (Safari Share → Add to Home Screen) so background Web Push stays active when closed.
+          On iPhone/iPad, add Leg Picker to your Home Screen first (Safari Share → Add to Home Screen) so background
+          notifications stay active when closed.
         </p>
       </section>
 
       <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
-          Display
+          Smart features
         </h2>
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-          <button onClick={onTogglePhotos} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Show player photos</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400">{photosOn ? 'On' : 'Off'}</span>
+          <button onClick={onToggleLearn} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white pr-4">
+              Skip legs my history says to avoid
+            </span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {learnOn ? 'On' : 'Off'}
+            </span>
           </button>
-          <button onClick={onCycleTheme} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Appearance</span>
-            <span className="text-sm font-medium text-slate-500 dark:text-slate-400">{themeLabel}</span>
+          <button onClick={onToggleConfSize} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white pr-4">Size stakes by confidence</span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {confSizeOn ? 'On' : 'Off'}
+            </span>
           </button>
         </div>
       </section>
@@ -1187,6 +455,22 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
       <section>
         <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+          Display
+        </h2>
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+          <button onClick={onTogglePhotos} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white">Show player photos</span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400">{photosOn ? 'On' : 'Off'}</span>
+          </button>
+          <button onClick={onCycleTheme} className={rowBtn}>
+            <span className="text-[15px] text-slate-900 dark:text-white">Appearance</span>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400">{themeLabel}</span>
+          </button>
+        </div>
+      </section>
+
+      <section>
+        <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
           Data Export
         </h2>
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
@@ -1194,61 +478,864 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <span className="text-[15px] text-slate-900 dark:text-white">Export bets (CSV)</span>
             <ChevronRight className="w-4 h-4 text-slate-400" />
           </button>
-          <button onClick={onExportShadowLog} className={rowBtn}>
-            <span className="text-[15px] text-slate-900 dark:text-white">Export shadow leg log (CSV)</span>
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          </button>
         </div>
       </section>
 
-      <section>
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((v) => !v)}
-          aria-expanded={advancedOpen}
-          className="w-full flex items-center justify-between px-1 py-1 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
-        >
-          <span>Advanced</span>
-          <ChevronRight className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? 'rotate-90' : ''}`} />
-        </button>
+      {isAdmin && (
+        <section>
+          <button
+            type="button"
+            onClick={() => setAdminOpen((v) => !v)}
+            aria-expanded={adminOpen}
+            className="w-full flex items-center justify-between px-1 py-1 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+          >
+            <span>Admin &amp; Diagnostics</span>
+            <ChevronRight className={`w-3.5 h-3.5 transition-transform ${adminOpen ? 'rotate-90' : ''}`} />
+          </button>
 
-        {advancedOpen && (
-          <div className="mt-2 rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
-            <button onClick={onOpenResearch} className={rowBtn}>
+          {adminOpen && (
+            <div className="mt-3 space-y-4">
+              {/* Admin Shared Cache & Daily API Log */}
               <div>
-                <div className="font-semibold text-[15px] text-slate-900 dark:text-white">Research</div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Daily season backtest, Wilson 95% intervals &amp; price CLV
+                <div className="flex items-center justify-between px-1 mb-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Shared Cache &amp; Daily API Log
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={onRefreshApiMetrics}
+                    className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+                <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                  <div className="flex items-center justify-between px-4 py-3.5 min-h-[50px]">
+                    <div>
+                      <div className="text-[15px] text-slate-900 dark:text-white">
+                        Odds API (
+                        {apiMetrics?.oddsQuota?.keyScope === 'personal'
+                          ? 'personal key'
+                          : apiMetrics?.oddsQuota?.keyScope === 'shared'
+                            ? 'shared server key'
+                            : 'server-side'}
+                        )
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {apiMetrics?.oddsQuota?.keyScope === 'personal'
+                          ? 'Your own 500/mo limit · 10 min shared cache'
+                          : '10 min cache · fetches only needed stat markets'}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-sm font-semibold ${
+                        oddsServerConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {oddsServerConfigured ? 'Configured ✓' : 'Not configured'}
+                    </span>
+                  </div>
+
+                  {apiMetrics?.oddsQuota && (
+                    <div className="px-4 py-3 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-600 dark:text-slate-300 font-medium">
+                          {apiMetrics.oddsQuota.keyScope === 'personal'
+                            ? `Your monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`
+                            : `Free-tier monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`}
+                        </span>
+                        <span
+                          className={`font-mono-num font-bold ${
+                            apiMetrics.oddsQuota.remaining != null && apiMetrics.oddsQuota.remaining <= 50
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {apiMetrics.oddsQuota.remaining != null
+                            ? `${apiMetrics.oddsQuota.remaining} / ${apiMetrics.oddsQuota.monthlyLimit || 500} left`
+                            : 'Not called yet'}
+                        </span>
+                      </div>
+                      {apiMetrics.oddsQuota.remaining != null && (
+                        <svg
+                          viewBox="0 0 100 4"
+                          preserveAspectRatio="none"
+                          className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 block"
+                          aria-label="Remaining monthly Odds API credits"
+                        >
+                          <rect
+                            x="0"
+                            y="0"
+                            height="4"
+                            rx="2"
+                            width={Math.min(
+                              100,
+                              Math.max(
+                                0,
+                                Math.round(
+                                  (apiMetrics.oddsQuota.remaining / (apiMetrics.oddsQuota.monthlyLimit || 500)) * 100
+                                )
+                              )
+                            )}
+                            className={apiMetrics.oddsQuota.remaining <= 50 ? 'fill-amber-500' : 'fill-emerald-500'}
+                          />
+                        </svg>
+                      )}
+                    </div>
+                  )}
+
+                  <details open={apiMetrics?.oddsQuota?.keyScope !== 'personal'} className="group">
+                    <summary className="list-none cursor-pointer px-4 py-3 text-sm font-semibold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <span>How to get your free Odds API key</span>
+                      <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+                    </summary>
+                    <div className="px-4 pb-4 pt-1">
+                      <OddsSetupGuide
+                        userEmail={user?.email}
+                        keyScope={apiMetrics?.oddsQuota?.keyScope || 'none'}
+                        compact
+                      />
+                    </div>
+                  </details>
+
+                  <div className="px-4 py-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span>Daily ESPN calls &amp; Odds credits vs cache hits</span>
+                      {apiMetrics?.scheduler?.lastDaily6amDay && (
+                        <span className="font-mono-num">6am AEDT sync: {apiMetrics.scheduler.lastDaily6amDay}</span>
+                      )}
+                    </div>
+
+                    {dayRows.length === 0 ? (
+                      <div className="text-xs text-slate-500 dark:text-slate-400">No API calls logged yet today.</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {dayRows.map(([day, m]) => {
+                          const espnTotal = m.espnLive + m.espnCached;
+                          const oddsTotal = m.oddsLive + m.oddsCached;
+                          const totalAll = espnTotal + oddsTotal;
+                          const savedAll = m.espnCached + m.oddsCached;
+                          const savedPct = totalAll > 0 ? Math.round((savedAll / totalAll) * 100) : 0;
+                          return (
+                            <div
+                              key={day}
+                              className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs space-y-1"
+                            >
+                              <div className="flex items-center justify-between font-semibold text-slate-900 dark:text-white">
+                                <span className="font-mono-num">{day}</span>
+                                <span className="text-emerald-600 dark:text-emerald-400 font-mono-num">
+                                  {savedPct}% cached ({savedAll} saved)
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                                <div>
+                                  ESPN: <strong>{m.espnLive}</strong> live · <strong>{m.espnCached}</strong> cached
+                                </div>
+                                <div className="text-right">
+                                  Odds: <strong>{m.oddsLive}</strong> cr · <strong>{m.oddsCached}</strong> saved
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {apiMetrics?.dailyOddsBudget && (
+                      <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs space-y-1.5">
+                        <div className="flex items-center justify-between font-semibold text-slate-900 dark:text-white">
+                          <span>Closing snapshots (top 3 legs / game)</span>
+                          <span className="font-mono-num text-slate-700 dark:text-slate-200">
+                            {apiMetrics.dailyOddsBudget.closingSnapshotsToday} today ·{' '}
+                            {apiMetrics.dailyOddsBudget.closingCreditsUsedToday ?? 0} cr used
+                          </span>
+                        </div>
+                        {apiMetrics.dailyOddsBudget.recentClosingLogs &&
+                          apiMetrics.dailyOddsBudget.recentClosingLogs.length > 0 && (
+                            <div className="space-y-1 pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                              {apiMetrics.dailyOddsBudget.recentClosingLogs.slice(0, 5).map((entry, idx) => (
+                                <div key={`${entry.eid}-${idx}`} className="flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    {entry.game} ({entry.matchedLegsCount}/{entry.topLegsCount} legs)
+                                  </span>
+                                  <span className="shrink-0 font-semibold">{entry.creditsUsed} cr</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            </button>
 
-            <div className="flex items-center justify-between px-4 py-3.5 min-h-[52px] gap-3">
+              {/* Admin Research, Budget & Shadow Log */}
               <div>
-                <div className="text-[15px] text-slate-900 dark:text-white">Daily Odds API budget</div>
-                <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                  {apiMetrics?.dailyOddsBudget
-                    ? `${apiMetrics.dailyOddsBudget.usedToday}/${currentBudget} credits used today · ${apiMetrics.dailyOddsBudget.closingSnapshotsToday} closing`
-                    : `${currentBudget} credits/day cap for closing snapshots`}
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+                  Research &amp; Data
+                </h3>
+                <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                  <button onClick={onOpenResearch} className={rowBtn}>
+                    <div>
+                      <div className="font-semibold text-[15px] text-slate-900 dark:text-white">Research</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        Daily season backtest, Wilson 95% intervals &amp; price CLV
+                      </div>
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
+                  </button>
+
+                  <div className="flex items-center justify-between px-4 py-3.5 min-h-[52px] gap-3">
+                    <div>
+                      <div className="text-[15px] text-slate-900 dark:text-white">Daily Odds API budget</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                        {apiMetrics?.dailyOddsBudget
+                          ? `${apiMetrics.dailyOddsBudget.usedToday}/${currentBudget} cr today · ${apiMetrics.dailyOddsBudget.closingSnapshotsToday} closing (${apiMetrics.dailyOddsBudget.closingCreditsUsedToday ?? 0} cr)`
+                          : `${currentBudget} credits/day cap for closing snapshots`}
+                      </div>
+                    </div>
+                    <select
+                      aria-label="Daily Odds API credit budget"
+                      value={currentBudget}
+                      onChange={(e) => onUpdateDailyBudget(Number(e.target.value))}
+                      className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 text-xs font-mono-num font-bold text-slate-900 dark:text-white"
+                    >
+                      {[0, 5, 10, 15, 25, 40, 60].map((n) => (
+                        <option key={n} value={n}>
+                          {n}/day
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button onClick={onExportShadowLog} className={rowBtn}>
+                    <span className="text-[15px] text-slate-900 dark:text-white">Export shadow leg log (CSV)</span>
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
+                  </button>
                 </div>
               </div>
-              <select
-                aria-label="Daily Odds API credit budget"
-                value={currentBudget}
-                onChange={(e) => onUpdateDailyBudget(Number(e.target.value))}
-                className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 text-xs font-mono-num font-bold text-slate-900 dark:text-white"
-              >
-                {[0, 5, 10, 15, 25, 40, 60].map((n) => (
-                  <option key={n} value={n}>
-                    {n}/day
-                  </option>
-                ))}
-              </select>
+
+              {/* Admin Push Tests & Service Worker Diagnostics */}
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1 mb-2">
+                  Push Testing &amp; Service Worker Diagnostics
+                </h3>
+                <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                  {notifStatus === 'Allowed' && (
+                    <button onClick={onTestNotify} className={rowBtn}>
+                      <span className="text-[15px] text-slate-900 dark:text-white pr-4">Test browser notification</span>
+                      <ChevronRight className="w-4 h-4 text-slate-400" />
+                    </button>
+                  )}
+
+                  <button onClick={onOpenNtfy} className={rowBtn}>
+                    <span className="text-[15px] text-slate-900 dark:text-white pr-4">
+                      Lock-screen alerts via ntfy (optional)
+                    </span>
+                    <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                      {ntfySaved ? 'Set ✓' : 'Not set'}
+                    </span>
+                  </button>
+
+                  {pushSubscribed && pushServerConfigured && (
+                    <>
+                      <button onClick={onTestImmediatePush} disabled={pushTestBusy || pushBusy} className={rowBtn}>
+                        <div className="min-w-0 pr-4">
+                          <div className="text-[15px] text-slate-900 dark:text-white">
+                            {pushTestBusy ? 'Sending immediate push test...' : 'Send immediate test push (0s)'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            Tests delivery right now and returns real HTTP status &amp; error results
+                          </div>
+                        </div>
+                        <span className="text-xs font-semibold text-sky-600 dark:text-sky-400 shrink-0">
+                          {pushTestBusy ? 'Testing…' : 'Test now'}
+                        </span>
+                      </button>
+
+                      <button onClick={onTestBackgroundPush} disabled={pushBusy} className={rowBtn}>
+                        <div className="min-w-0 pr-4">
+                          <div className="text-[15px] text-slate-900 dark:text-white">
+                            {pushTestRemainingSec > 0
+                              ? `Background test scheduled (${pushTestRemainingSec}s)`
+                              : 'Send background test push (10s delay)'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {pushTestRemainingSec > 0
+                              ? 'You can lock your phone or exit the app now — push will arrive shortly'
+                              : 'Waits 10 seconds so you can turn off your screen or close the app'}
+                          </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                      </button>
+
+                      {(pushTestBusy || pushTestResult) && (
+                        <div className="p-4 bg-slate-50 dark:bg-[#0f141d] border-t border-slate-200 dark:border-slate-800 space-y-3 text-sm">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {pushTestBusy
+                                ? 'Running Test Push...'
+                                : `Test Push Results (${new Date(pushTestResult!.timestamp).toLocaleTimeString()})`}
+                            </span>
+                            {!pushTestBusy && pushTestResult && (
+                              <button
+                                onClick={onDismissPushTestResult}
+                                className="text-xs px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                              >
+                                Dismiss
+                              </button>
+                            )}
+                          </div>
+
+                          {pushTestBusy ? (
+                            <div className="py-3 text-center text-xs text-slate-500 dark:text-slate-400">
+                              Sending push payload via VAPID and querying push service endpoints...
+                            </div>
+                          ) : pushTestResult?.error ? (
+                            <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/50 rounded-xl text-red-700 dark:text-red-300 text-xs">
+                              <strong>Error:</strong> {pushTestResult.error}
+                            </div>
+                          ) : pushTestResult ? (
+                            <>
+                              <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                                <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                                  <div className="text-slate-500 dark:text-slate-400">Found</div>
+                                  <div className="text-base font-bold text-slate-900 dark:text-white">
+                                    {pushTestResult.totalSubs}
+                                  </div>
+                                </div>
+                                <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                                  <div className="text-emerald-600 dark:text-emerald-400">Sent</div>
+                                  <div className="text-base font-bold text-emerald-600 dark:text-emerald-400">
+                                    {pushTestResult.sent}
+                                  </div>
+                                </div>
+                                <div className="p-2 bg-white dark:bg-[#141922] rounded-xl border border-slate-200 dark:border-slate-800">
+                                  <div className="text-red-600 dark:text-red-400">Failed</div>
+                                  <div className="text-base font-bold text-red-600 dark:text-red-400">
+                                    {pushTestResult.failed}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {pushTestResult.attempts && pushTestResult.attempts.length > 0 ? (
+                                <div className="space-y-2">
+                                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                    Device Attempts:
+                                  </div>
+                                  {pushTestResult.attempts.map((att, i) => (
+                                    <div
+                                      key={i}
+                                      className={`p-2.5 rounded-xl border text-xs flex flex-col gap-1 ${
+                                        att.ok
+                                          ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                                          : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between font-mono">
+                                        <span className="font-semibold">
+                                          Sub: {att.subId.slice(0, 12)}...
+                                          {clientDiag?.subId === att.subId && (
+                                            <span className="ml-1 text-[11px] px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200 font-sans font-medium">
+                                              This device
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span className="font-bold">
+                                          HTTP {att.status} ({att.ok ? 'SUCCESS' : 'FAILED'})
+                                        </span>
+                                      </div>
+                                      {att.error && (
+                                        <div className="text-[11px] opacity-90 break-words font-sans">{att.error}</div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-xs text-slate-500 dark:text-slate-400 italic">
+                                  No subscription delivery attempts recorded.
+                                </div>
+                              )}
+                            </>
+                          ) : null}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {pushServerConfigured && (
+                    <div className="p-4 bg-white dark:bg-[#141922] border-t border-slate-200 dark:border-slate-800 space-y-3.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-semibold text-slate-900 dark:text-white text-[13px]">
+                          iPhone PWA &amp; Service Worker Status
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => void handleCheckSwUpdate()}
+                            disabled={swUpdateBusy}
+                            className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                          >
+                            {swUpdateBusy ? 'Updating...' : 'Check SW Update'}
+                          </button>
+                          <button
+                            onClick={() => void refreshDiagnostics()}
+                            disabled={loadingDiag}
+                            className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg transition"
+                          >
+                            {loadingDiag ? 'Checking...' : 'Refresh'}
+                          </button>
+                          {swDiagEvents.length > 0 && (
+                            <button
+                              onClick={async () => {
+                                await clearPushDiagnostics();
+                                void refreshDiagnostics();
+                              }}
+                              className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 hover:text-red-600 rounded-lg transition"
+                            >
+                              Clear SW Log
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {swUpdateResult && (
+                        <div
+                          className={`p-2 rounded-xl border text-[11px] ${
+                            swUpdateResult.ok
+                              ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
+                              : 'bg-red-50/70 dark:bg-red-950/30 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                          }`}
+                        >
+                          {swUpdateResult.message}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                          <div className="text-slate-500 dark:text-slate-400 font-medium">Home Screen Mode (iOS)</div>
+                          <div
+                            className={`font-semibold mt-0.5 ${
+                              clientDiag?.isStandalone
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {clientDiag?.isStandalone
+                              ? 'Standalone PWA (Home Screen) ✓'
+                              : 'Browser Tab (Not installed)'}
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                          <div className="text-slate-500 dark:text-slate-400 font-medium">
+                            Notification Permission
+                          </div>
+                          <div
+                            className={`font-semibold mt-0.5 ${
+                              clientDiag?.notificationPermission === 'granted'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {clientDiag?.notificationPermission === 'granted'
+                              ? 'Granted ✓'
+                              : clientDiag?.notificationPermission || 'Unknown'}
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                          <div className="text-slate-500 dark:text-slate-400 font-medium">This Device Sub ID</div>
+                          <div
+                            className="font-mono font-medium text-slate-800 dark:text-slate-200 mt-0.5 truncate"
+                            title={clientDiag?.subId}
+                          >
+                            {clientDiag?.subId ? clientDiag.subId.slice(0, 14) + '...' : 'None'}
+                          </div>
+                          {clientDiag?.endpointHost ? (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono truncate">
+                              Host: {clientDiag.endpointHost}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5 break-words">
+                              {clientDiag?.subLookupError ||
+                                (!clientDiag?.hasRegistration
+                                  ? 'No SW registration yet'
+                                  : clientDiag.isIOS && !clientDiag.isStandalone
+                                    ? 'Open from Home Screen PWA to check subscription'
+                                    : 'No browser PushSubscription stored on reg.pushManager')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800">
+                          <div className="text-slate-500 dark:text-slate-400 font-medium">Registrations</div>
+                          <div className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                            {clientDiag?.swRegistrationCount ?? 0} total · Target SW {SW_DIAG_VERSION}
+                          </div>
+                          {clientDiag?.serviceWorkerScope && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 break-all font-mono">
+                              Scope: {clientDiag.serviceWorkerScope}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="col-span-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-1 text-[10px]">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                            Service Worker Slots (Controller vs Registration)
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-slate-700 dark:text-slate-300">
+                            <div className="break-all">
+                              <span className="font-sans text-slate-500 dark:text-slate-400">controller: </span>
+                              {clientDiag?.controllerWorker.present ? (
+                                <strong className="text-emerald-600 dark:text-emerald-400">
+                                  {clientDiag.controllerWorker.scriptPath || clientDiag.controllerWorker.scriptURL} (
+                                  {clientDiag.controllerWorker.state})
+                                </strong>
+                              ) : (
+                                <strong className="text-amber-600 dark:text-amber-400">null (uncontrolled)</strong>
+                              )}
+                            </div>
+                            <div className="break-all">
+                              <span className="font-sans text-slate-500 dark:text-slate-400">reg.active: </span>
+                              {clientDiag?.activeWorker.present ? (
+                                <strong className="text-emerald-600 dark:text-emerald-400">
+                                  {clientDiag.activeWorker.scriptPath || clientDiag.activeWorker.scriptURL} (
+                                  {clientDiag.activeWorker.state})
+                                </strong>
+                              ) : (
+                                <strong className="text-red-600 dark:text-red-400">null</strong>
+                              )}
+                            </div>
+                            <div className="break-all">
+                              <span className="font-sans text-slate-500 dark:text-slate-400">reg.waiting: </span>
+                              <strong>
+                                {clientDiag?.waitingWorker.present
+                                  ? `${clientDiag.waitingWorker.scriptPath || clientDiag.waitingWorker.scriptURL} (${clientDiag.waitingWorker.state})`
+                                  : 'none'}
+                              </strong>
+                            </div>
+                            <div className="break-all">
+                              <span className="font-sans text-slate-500 dark:text-slate-400">reg.installing: </span>
+                              <strong>
+                                {clientDiag?.installingWorker.present
+                                  ? `${clientDiag.installingWorker.scriptPath || clientDiag.installingWorker.scriptURL} (${clientDiag.installingWorker.state})`
+                                  : 'none'}
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800 space-y-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-700 dark:text-slate-200">
+                            Subscription Lifecycle &amp; Cloud Match
+                          </span>
+                          <span
+                            className={`font-semibold ${
+                              clientDiag?.storedMatchStatus === 'match'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : clientDiag?.storedMatchStatus === 'mismatch' ||
+                                    clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {clientDiag?.storedMatchStatus === 'match'
+                              ? 'Stored Matches Browser ✓'
+                              : clientDiag?.storedMatchStatus === 'mismatch'
+                                ? 'Key / Endpoint Mismatch'
+                                : clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                                  ? 'Not Found in Cloud'
+                                  : clientDiag?.storedMatchStatus === 'signed_out'
+                                    ? 'Signed Out'
+                                    : 'No Browser Sub'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-600 dark:text-slate-300">
+                          <div>
+                            Endpoint Host:{' '}
+                            <strong className="font-mono text-slate-800 dark:text-slate-100">
+                              {clientDiag?.endpointHost || '—'}
+                            </strong>
+                          </div>
+                          <div>
+                            VAPID Key:{' '}
+                            <strong
+                              className={
+                                clientDiag?.vapidKeyMatches === 'match'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : clientDiag?.vapidKeyMatches === 'mismatch'
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : ''
+                              }
+                            >
+                              {clientDiag?.vapidKeyMatches === 'match'
+                                ? 'Matches Server ✓'
+                                : clientDiag?.vapidKeyMatches === 'mismatch'
+                                  ? 'Mismatch'
+                                  : 'Unknown'}
+                            </strong>
+                          </div>
+                          <div>
+                            Browser Keys:{' '}
+                            <strong>
+                              {clientDiag?.hasP256dh && clientDiag?.hasAuth
+                                ? `p256dh (${clientDiag.p256dhByteLength ?? 65}B) · auth (${clientDiag.authByteLength ?? 16}B)`
+                                : 'Missing'}
+                            </strong>
+                          </div>
+                          <div>
+                            Cloud Sync:{' '}
+                            <strong>
+                              {clientDiag?.storedMatchStatus === 'match'
+                                ? 'Endpoint, p256dh, auth match ✓'
+                                : clientDiag?.storedMatchStatus === 'mismatch'
+                                  ? `ep:${clientDiag.endpointMatches ? '✓' : '✗'} p256:${clientDiag.p256dhMatches ? '✓' : '✗'} auth:${clientDiag.authMatches ? '✓' : '✗'}`
+                                  : clientDiag?.storedMatchStatus === 'missing_in_cloud'
+                                    ? 'Missing in Firestore'
+                                    : '—'}
+                            </strong>
+                          </div>
+                          <div>
+                            Created:{' '}
+                            <strong>
+                              {clientDiag?.storedCreatedAtMs
+                                ? new Date(clientDiag.storedCreatedAtMs).toLocaleString()
+                                : '—'}
+                            </strong>
+                          </div>
+                          <div>
+                            Last Updated:{' '}
+                            <strong>
+                              {clientDiag?.storedUpdatedAtMs
+                                ? new Date(clientDiag.storedUpdatedAtMs).toLocaleString()
+                                : '—'}
+                            </strong>
+                          </div>
+                        </div>
+
+                        {clientDiag?.cloudLookupError && (
+                          <div className="text-[10px] text-red-600 dark:text-red-400">
+                            Cloud check error: {clientDiag.cloudLookupError}
+                          </div>
+                        )}
+
+                        {clientDiag?.cloudSubsSummary && clientDiag.cloudSubsSummary.length > 0 && (
+                          <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 space-y-1">
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                              Cloud Subscriptions ({clientDiag.cloudSubCount ?? clientDiag.cloudSubsSummary.length}{' '}
+                              stored):
+                            </div>
+                            {clientDiag.cloudSubsSummary.map((item, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-700 dark:text-slate-300"
+                              >
+                                <span className="truncate">
+                                  {item.subIdPrefix} ({item.endpointHost} · {item.platform || 'web'})
+                                  {item.isCurrentDevice ? ' [This device]' : ''}
+                                </span>
+                                <span className="shrink-0 text-slate-500 dark:text-slate-400 font-sans">
+                                  {item.createdAtMs ? new Date(item.createdAtMs).toLocaleDateString() : '—'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-2 pt-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-medium text-slate-600 dark:text-slate-400 text-[11px]">
+                            Service Worker Diagnostics Log (IndexedDB): <strong>{swDiagEvents.length}</strong> recorded
+                          </div>
+                          <button
+                            onClick={() => void handleRunSwLogTest()}
+                            disabled={swLogTestBusy}
+                            className="px-2.5 py-1 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 rounded-lg text-[11px] font-semibold transition"
+                          >
+                            {swLogTestBusy ? 'Testing SW Log…' : 'Test SW Logger (No Push)'}
+                          </button>
+                        </div>
+
+                        {swLogTestResult && (
+                          <div
+                            className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
+                              swLogTestResult.ok
+                                ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-800 dark:text-emerald-200'
+                                : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              {swLogTestResult.ok
+                                ? `SW message test succeeded (#${swLogTestResult.id ?? '?'}) — verifies local SW logging only, not push delivery.`
+                                : 'SW message test failed'}
+                            </div>
+                            <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]">
+                              <div>
+                                Target: <strong className="font-mono">{swLogTestResult.targetUsed}</strong>
+                              </div>
+                              <div>
+                                Controller:{' '}
+                                <strong className="font-mono">
+                                  {swLogTestResult.controller.present
+                                    ? `${swLogTestResult.controller.scriptPath || swLogTestResult.controller.scriptURL} (${swLogTestResult.controller.state})`
+                                    : 'null'}
+                                </strong>
+                              </div>
+                              <div>
+                                Active SW:{' '}
+                                <strong className="font-mono">
+                                  {swLogTestResult.activeWorker.present
+                                    ? `${swLogTestResult.activeWorker.scriptPath || swLogTestResult.activeWorker.scriptURL} (${swLogTestResult.activeWorker.state})`
+                                    : 'null'}
+                                </strong>
+                              </div>
+                              <div>
+                                Worker Received:{' '}
+                                <strong>{swLogTestResult.workerReceivedMessage ? 'Yes ✓' : 'No ✗'}</strong>
+                              </div>
+                              <div>
+                                IndexedDB Written:{' '}
+                                <strong>
+                                  {swLogTestResult.idbWritten ? `Yes (#${swLogTestResult.id ?? '?'}) ✓` : 'No ✗'}
+                                </strong>
+                              </div>
+                              <div>
+                                Response Returned:{' '}
+                                <strong>
+                                  {swLogTestResult.responseReturned
+                                    ? `Yes (${swLogTestResult.roundTripMs ?? 0}ms) ✓`
+                                    : `No (timed out ${swLogTestResult.roundTripMs ?? 8000}ms)`}
+                                </strong>
+                              </div>
+                              <div className="col-span-2">
+                                SW Version:{' '}
+                                <strong className="font-mono">
+                                  {swLogTestResult.swVersion || 'none returned (older /sw.js or suspended)'}
+                                </strong>{' '}
+                                (expected <span className="font-mono">{swLogTestResult.expectedSwVersion}</span>)
+                              </div>
+                            </div>
+                            {swLogTestResult.error && (
+                              <div className="text-[10px] break-words border-t border-current/15 pt-1">
+                                <strong>Detail:</strong> {swLogTestResult.error}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {liveSwNotice && (
+                          <div
+                            className={`p-2.5 rounded-xl border text-[11px] space-y-0.5 ${
+                              liveSwNotice.diagLogOk === false
+                                ? 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200'
+                                : 'bg-sky-50/60 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-800 dark:text-sky-200'
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              Live SW Push Message ({new Date(liveSwNotice.timestamp).toLocaleTimeString()})
+                            </div>
+                            <div>
+                              {liveSwNotice.title || 'Push'} · showNotification:{' '}
+                              {liveSwNotice.showSuccess ? 'OK' : `FAILED (${liveSwNotice.error || 'unknown'})`}
+                            </div>
+                            {liveSwNotice.diagLogOk === false && (
+                              <div className="font-mono text-[10px]">
+                                IndexedDB logging error reported by SW: {liveSwNotice.diagLogError}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {swDiagReadError && (
+                          <div className="p-2.5 rounded-xl border bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-800 dark:text-red-200 text-[11px]">
+                            <strong>IndexedDB Read Error:</strong> {swDiagReadError}
+                          </div>
+                        )}
+
+                        {fallbackSwDiag.length > 0 && (
+                          <div className="p-2.5 rounded-xl border bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/40 text-amber-900 dark:text-amber-200 text-[11px] space-y-1">
+                            <div className="font-semibold">
+                              SW Fallback Error Log ({fallbackSwDiag.length}): IndexedDB write failed during SW
+                              execution
+                            </div>
+                            {fallbackSwDiag.map((fb, idx) => (
+                              <div key={idx} className="text-[10px] font-mono break-words">
+                                {new Date(fb.timestamp).toLocaleTimeString()} [{fb.source}/{fb.stage}]:{' '}
+                                {fb.idbError || fb.showError || 'Unknown error'}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {swDiagEvents.length === 0 ? (
+                          <div className="p-3 bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">
+                            No events have been written to IndexedDB by the Service Worker yet.
+                            <div className="mt-1 text-[10px] opacity-80">
+                              Tap <strong>Test SW Logger (No Push)</strong> above to verify that this Service Worker can
+                              receive messages and write to IndexedDB. Real Web Push arrivals also log here
+                              automatically.
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2 max-h-48 overflow-y-auto">
+                            {swDiagEvents.map((evt, idx) => (
+                              <div
+                                key={evt.id ?? idx}
+                                className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                                  evt.source === 'sw_message_test'
+                                    ? 'bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900/40 text-indigo-900 dark:text-indigo-200'
+                                    : !evt.showNotificationCalled
+                                      ? 'bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900/40 text-sky-900 dark:text-sky-200'
+                                      : evt.showNotificationSuccess || evt.fallbackSuccess
+                                        ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                                        : 'bg-red-50/50 dark:bg-red-950/20 border-red-200 dark:border-red-900/40 text-red-900 dark:text-red-200'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between font-mono">
+                                  <span>{new Date(evt.timestamp).toLocaleTimeString()}</span>
+                                  <span className="font-bold">
+                                    {evt.source === 'sw_message_test'
+                                      ? 'SW Log Test (No Push)'
+                                      : !evt.showNotificationCalled
+                                        ? 'SW Push Received'
+                                        : evt.showNotificationSuccess
+                                          ? 'showNotification: OK'
+                                          : evt.fallbackSuccess
+                                            ? 'Fallback OK'
+                                            : 'showNotification: FAILED'}
+                                  </span>
+                                </div>
+                                <div className="font-medium text-[11px]">
+                                  {evt.title || 'Notification'} {evt.bodyPreview ? `— ${evt.bodyPreview}` : ''}
+                                </div>
+                                {evt.showNotificationError && (
+                                  <div className="text-[10px] text-red-600 dark:text-red-400 font-mono break-words">
+                                    Error: {evt.showNotificationError}
+                                  </div>
+                                )}
+                                {evt.fallbackAttempted && (
+                                  <div className="text-[10px] opacity-85">
+                                    Fallback attempted:{' '}
+                                    {evt.fallbackSuccess ? 'Succeeded' : `Failed (${evt.fallbackError || 'unknown'})`}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+      )}
 
       <div className="text-center text-xs text-slate-500 dark:text-slate-400 py-2">
         {user ? `Leg Picker · synced to ${user.email || 'your account'}` : 'Leg Picker · saved on this device'}

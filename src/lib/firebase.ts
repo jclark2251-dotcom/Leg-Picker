@@ -259,11 +259,16 @@ function sanitizeBetPayload(bet: SavedBet, uid: string): Record<string, unknown>
   return out;
 }
 
-export function setAuthPersistence(rememberMe: boolean): void {
-  void setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence).catch(() => {});
+export async function setAuthPersistence(rememberMe: boolean): Promise<void> {
+  try {
+    await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+  } catch {
+    // ignore storage persistence fallback
+  }
 }
 
-export async function signInWithGoogle(): Promise<User> {
+export async function signInWithGoogle(rememberMe = true): Promise<User> {
+  await setAuthPersistence(rememberMe);
   const provider = new GoogleAuthProvider();
   const cred = await signInWithPopup(auth, provider);
   return cred.user;

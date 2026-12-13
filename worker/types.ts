@@ -62,6 +62,7 @@ export interface WorkerEnv {
   CRON_SECRET?: string;
   ODDS_API_KEY?: string;
   ODDS_API_KEYS?: string;
+  ADMIN_EMAILS?: string;
 }
 
 export interface WorkerExecutionContext {

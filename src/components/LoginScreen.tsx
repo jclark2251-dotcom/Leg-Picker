@@ -18,6 +18,7 @@ interface LoginScreenProps {
   onSignInGoogle: () => void;
   onUnlockBiometric: () => void;
   onSwitchAccount: () => void;
+  onSkipSignIn?: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -34,6 +35,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onSignInGoogle,
   onUnlockBiometric,
   onSwitchAccount,
+  onSkipSignIn,
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const isLockMode = mode === 'lock' && Boolean(user);
@@ -257,6 +259,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Use a different Google account</span>
+                    </button>
+                  )}
+
+                  {onSkipSignIn && (
+                    <button
+                      type="button"
+                      onClick={onSkipSignIn}
+                      disabled={loading}
+                      className="w-full min-h-[44px] rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
+                    >
+                      Continue without signing in
                     </button>
                   )}
                 </div>

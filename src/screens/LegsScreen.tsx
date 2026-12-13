@@ -11,10 +11,15 @@ import {
   TeamInfo,
 } from '../types';
 import {
+  avgDivLineOf,
   buildPlayerStatHistory,
+  compareLegsByPriceBandAndCushion,
   computeInsights,
   getCandidateFlags,
   oppDefRatio,
+  PRICE_BAND_META,
+  priceBandOf,
+  PriceBandKey,
   streakOf,
 } from '../lib/analytics';
 import { TeamLogo } from '../components/TeamLogo';
@@ -38,6 +43,7 @@ interface LegsScreenProps {
   oddsLoading: boolean;
   oddsQuota?: OddsQuotaInfo | null;
   oddsConfigured?: boolean;
+  isAdmin?: boolean;
   injMsg: string;
   injLoading: boolean;
   newOutsCount: number;
@@ -48,7 +54,7 @@ interface LegsScreenProps {
   onSelectStat: (s: StatKey) => void;
   onToggleHotOnly: () => void;
   onSelectLine: (candIndex: number, line: number) => void;
-  onUpdateOdds: (candIndex: number, odds: number) => void;
+  onUpdateOdds: (candIndex: number, odds: number | null) => void;
   onTogglePick: (candIndex: number) => void;
   onRemovePickedLeg: (leg: CandidateLeg) => void;
   onClearPickedLegs: () => void;
@@ -78,6 +84,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
   oddsLoading,
   oddsQuota = null,
   oddsConfigured = false,
+  isAdmin = false,
   injMsg,
   injLoading,
   newOutsCount,
@@ -114,11 +121,26 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
           const sk = streakOf(c);
           if (hotOnly && sk < hotN) return false;
           if (streakTab === 'streak7' && sk < 7) return false;
-          if (streakTab === 'watch' && sk >= 7) return false;
+          if (streakTab === 'watch' && (sk < 5 || sk >= 7)) return false;
           return true;
-        }),
+        })
+        .sort((a, b) => compareLegsByPriceBandAndCushion(a.c, b.c)),
     [cands, stat, hotOnly, hotN, streakTab]
   );
+
+  const groupedByBand = useMemo(() => {
+    const groups = new Map<PriceBandKey, Array<{ c: CandidateLeg; idx: number }>>();
+    visibleList.forEach((item) => {
+      const band = priceBandOf(item.c.odds);
+      const list = groups.get(band);
+      if (list) list.push(item);
+      else groups.set(band, [item]);
+    });
+    return PRICE_BAND_META.map((meta) => ({
+      meta,
+      items: groups.get(meta.key) || [],
+    })).filter((g) => g.items.length > 0);
+  }, [visibleList]);
 
   useEffect(() => {
     Object.values(lineRowRefs.current).forEach((el) => {
@@ -210,7 +232,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
             <span>{oddsLoading ? 'Getting odds…' : oddsMsg}</span>
           </div>
         ) : (
-          (oddsConfigured || oddsQuota?.remaining != null) && (
+          isAdmin && (oddsConfigured || oddsQuota?.remaining != null) && (
             <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2 flex-wrap">
               <span>
                 Only fetches active stat markets ({Math.max(1, new Set(cands.map((c) => c.stat)).size)} cr · 10m cache)
@@ -329,7 +351,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
                   </span>
                 )}
                 <span className="font-mono-num font-bold text-[#ff5a1f]">
-                  {p.odds > 0 ? `$${p.odds.toFixed(2)}` : 'no odds'}
+                  {(p.odds ?? 0) > 0 ? `$${p.odds!.toFixed(2)}` : p.offered === false ? 'not offered' : 'no odds'}
                 </span>
                 <button
                   type="button"
@@ -395,12 +417,20 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
               : 'text-slate-600 dark:text-slate-400'
           }`}
         >
-          Watch only (&lt; 7) ({cands.filter((c) => c.stat === stat && streakOf(c) < 7).length})
+          Watch only (5–6) (
+          {cands.filter((c) => c.stat === stat && streakOf(c) >= 5 && streakOf(c) < 7).length})
         </button>
       </div>
 
+      {streakTab === 'watch' && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          Streaks of 5–6 are kept in <strong>Watch only</strong> by default and still logged to shadow history.
+        </div>
+      )}
+
       <p className="text-xs text-slate-500 dark:text-slate-400 px-1">
-        Each leg cleared its line in all of the last 5 games, with and without your out players.{' '}
+        Each leg cleared its line in all of the last 5 games, with and without your out players, ranked within each price
+        band by Avg/Line cushion.{' '}
         <button onClick={onOpenHelp} className="text-[#ff5a1f] font-semibold hover:underline">
           How this works
         </button>
@@ -436,191 +466,217 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {visibleList.map(({ c, idx }) => {
-            const isPriced = c.odds >= 1.2;
-            const isPicked = pickedLegs.some(
-              (p) => p.pid === c.pid && p.stat === c.stat && (p.eid || '') === (c.eid || curGameId)
-            );
-            const streak = streakOf(c);
-            const isRuledOut = /out/i.test(c.inj || '');
-            const defR = oppDefRatio(c, teams, ctx);
-            const defPct = defR != null ? Math.round((defR - 1) * 100) : null;
-            const oppAbbr = teams.find((t) => t.abbr !== c.team)?.abbr;
-            const hist = histMap[`${c.pid}|${c.stat}`];
-            const histPct = hist ? Math.round((100 * hist.w) / hist.n) : 0;
-            const histBad = hist && hist.n >= 4 && histPct < 50;
-            const histGood = hist && hist.n >= 4 && histPct >= 70;
-            const flags = getCandidateFlags(c, insights);
-
-            return (
-              <div
-                key={`${c.eid || curGameId}-${c.pid}-${c.stat}`}
-                className={`rounded-2xl bg-white dark:bg-[#141922] p-3.5 transition-all ${
-                  isPriced
-                    ? 'border-2 border-emerald-500 shadow-[0_0_0_4px_rgba(14,159,110,0.12)]'
-                    : 'border border-slate-200 dark:border-slate-800'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
-                    <span className="font-bold text-slate-900 dark:text-white truncate">{c.name}</span>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="inline-flex items-center gap-1 text-xs font-bold text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg">
-                      <TeamLogo abbr={c.team} size={14} isDark={isDark} />
-                      {c.team}
-                    </span>
-                    <button
-                      onClick={() => onTogglePick(idx)}
-                      className={`min-h-[34px] px-3 rounded-full text-xs font-semibold border transition-colors ${
-                        isPicked
-                          ? 'bg-[#ff5a1f] border-[#ff5a1f] text-white'
-                          : 'bg-[#f4f5f8] dark:bg-[#0b0e14] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
-                      }`}
-                    >
-                      {isPicked ? '✓ Added' : '+ Add'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Horizontal Line Picker */}
-                <div
-                  ref={(el) => {
-                    lineRowRefs.current[`${c.pid}-${c.stat}`] = el;
-                  }}
-                  className="flex gap-1.5 overflow-x-auto no-scrollbar mt-2.5 -mx-3.5 px-3.5 snap-x"
-                >
-                  {c.lines.map((l) => {
-                    const active = l === c.sel;
-                    return (
-                      <button
-                        key={l}
-                        data-active={active ? 'true' : 'false'}
-                        onClick={() => onSelectLine(idx, l)}
-                        className={`min-w-[44px] h-[34px] px-2.5 rounded-xl border text-sm font-mono-num snap-center shrink-0 transition-colors ${
-                          active
-                            ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white font-bold'
-                            : 'bg-[#f4f5f8] dark:bg-[#0b0e14] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
-                        }`}
-                      >
-                        {l}+
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Recent stats */}
-                <div className="mt-2.5 space-y-1 text-xs text-slate-500 dark:text-slate-400">
-                  <div className="flex items-center flex-wrap gap-1.5">
-                    <span>Last 5</span>
-                    {c.n.map((v, vi) => (
-                      <span
-                        key={vi}
-                        className="px-2 py-0.5 rounded-md bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 font-semibold font-mono-num"
-                      >
-                        {v}
-                      </span>
-                    ))}
-                  </div>
-                  {c.woOn && (
-                    <div className="flex items-center flex-wrap gap-1.5">
-                      <span>Out ({c.w.length})</span>
-                      {c.w.map((v, vi) => (
-                        <span
-                          key={vi}
-                          className="px-2 py-0.5 rounded-md bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 font-semibold font-mono-num"
-                        >
-                          {v}
-                        </span>
-                      ))}
-                      {c.small && (
-                        <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
-                          {c.w.length ? '· small sample' : '· no games with them out'}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Contextual Notes */}
-                <div className="mt-2 flex flex-wrap gap-1.5 empty:hidden">
-                  {c.inj && (
-                    <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                        isRuledOut ? 'bg-rose-600 text-white' : 'bg-amber-400 text-slate-950'
-                      }`}
-                    >
-                      {isRuledOut ? 'Now ruled out' : c.inj}
-                    </span>
-                  )}
-                  {ctx?.b2b[c.team] && (
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-400 text-slate-950">
-                      Back-to-back
-                    </span>
-                  )}
-                  {ctx?.spread != null && ctx.spread >= 10 && (
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-400 text-slate-950">
-                      Blowout risk
-                    </span>
-                  )}
-                  {defPct != null && oppAbbr && Math.abs(defPct) >= 5 && (
-                    <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md text-white ${
-                        defPct > 0 ? 'bg-emerald-600' : 'bg-rose-600'
-                      }`}
-                    >
-                      {oppAbbr} allow {defPct > 0 ? '+' : ''}
-                      {defPct}% {c.stat}
-                      {defPct > 0 ? ' (soft)' : ' (tough)'}
-                    </span>
-                  )}
-                  {streak >= 6 && (
-                    <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                        streak >= hotN
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
-                      }`}
-                    >
-                      🔥 {streak >= 20 ? '20+' : streak} in a row at {c.sel}+
-                    </span>
-                  )}
-                  {hist && (
-                    <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                        histBad
-                          ? 'bg-rose-600 text-white'
-                          : histGood
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      {histBad ? 'Careful: ' : ''}You have hit {hist.w} of {hist.n} ({histPct}%) on his {c.stat}
-                    </span>
-                  )}
-                  {flags.length > 0 && (
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-rose-600 text-white">
-                      History: {flags[0].lab} hit {flags[0].hit}% vs {flags[0].imp}% expected
-                      {flags.length > 1 ? ` (+${flags.length - 1} more)` : ''}
-                    </span>
-                  )}
-                </div>
-
-                {/* Odds Input */}
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  step="0.01"
-                  placeholder="Sportsbet odds"
-                  value={c.odds || ''}
-                  onChange={(e) => onUpdateOdds(idx, parseFloat(e.target.value) || 0)}
-                  className="mt-2.5 w-full h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-3.5 text-base font-semibold font-mono-num text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
-                />
+        <div className="space-y-4">
+          {groupedByBand.map(({ meta, items }) => (
+            <div key={meta.key} className="space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {meta.label} ({items.length})
+                </h3>
+                <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                  Ranked by Avg/Line
+                </span>
               </div>
-            );
-          })}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {items.map(({ c, idx }) => {
+                  const isPriced = (c.odds ?? 0) >= 1.2;
+                  const cushion = avgDivLineOf(c);
+                  const isPicked = pickedLegs.some(
+                    (p) => p.pid === c.pid && p.stat === c.stat && (p.eid || '') === (c.eid || curGameId)
+                  );
+                  const streak = streakOf(c);
+                  const isRuledOut = /out/i.test(c.inj || '');
+                  const defR = oppDefRatio(c, teams, ctx);
+                  const defPct = defR != null ? Math.round((defR - 1) * 100) : null;
+                  const oppAbbr = teams.find((t) => t.abbr !== c.team)?.abbr;
+                  const hist = histMap[`${c.pid}|${c.stat}`];
+                  const histPct = hist ? Math.round((100 * hist.w) / hist.n) : 0;
+                  const histBad = hist && hist.n >= 4 && histPct < 50;
+                  const histGood = hist && hist.n >= 4 && histPct >= 70;
+                  const flags = getCandidateFlags(c, insights);
+
+                  return (
+                    <div
+                      key={`${c.eid || curGameId}-${c.pid}-${c.stat}`}
+                      className={`rounded-2xl bg-white dark:bg-[#141922] p-3.5 transition-all ${
+                        isPriced
+                          ? 'border-2 border-emerald-500 shadow-[0_0_0_4px_rgba(14,159,110,0.12)]'
+                          : 'border border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <PlayerPhoto pid={c.pid} name={c.name} size={30} enabled={photosOn} />
+                          <span className="font-bold text-slate-900 dark:text-white truncate">{c.name}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] font-bold font-mono-num text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 px-2 py-1 rounded-lg">
+                            {cushion.toFixed(2)}x avg
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#ff5a1f] bg-[#ff5a1f]/10 px-2 py-1 rounded-lg">
+                            <TeamLogo abbr={c.team} size={14} isDark={isDark} />
+                            {c.team}
+                          </span>
+                          <button
+                            onClick={() => onTogglePick(idx)}
+                            className={`min-h-[34px] px-3 rounded-full text-xs font-semibold border transition-colors ${
+                              isPicked
+                                ? 'bg-[#ff5a1f] border-[#ff5a1f] text-white'
+                                : 'bg-[#f4f5f8] dark:bg-[#0b0e14] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            {isPicked ? '✓ Added' : '+ Add'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Horizontal Line Picker */}
+                      <div
+                        ref={(el) => {
+                          lineRowRefs.current[`${c.pid}-${c.stat}`] = el;
+                        }}
+                        className="flex gap-1.5 overflow-x-auto no-scrollbar mt-2.5 -mx-3.5 px-3.5 snap-x"
+                      >
+                        {c.lines.map((l) => {
+                          const active = l === c.sel;
+                          return (
+                            <button
+                              key={l}
+                              data-active={active ? 'true' : 'false'}
+                              onClick={() => onSelectLine(idx, l)}
+                              className={`min-w-[44px] h-[34px] px-2.5 rounded-xl border text-sm font-mono-num snap-center shrink-0 transition-colors ${
+                                active
+                                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white font-bold'
+                                  : 'bg-[#f4f5f8] dark:bg-[#0b0e14] border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                              }`}
+                            >
+                              {l}+
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Recent stats */}
+                      <div className="mt-2.5 space-y-1 text-xs text-slate-500 dark:text-slate-400">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <span>Last 5</span>
+                          {c.n.map((v, vi) => (
+                            <span
+                              key={vi}
+                              className="px-2 py-0.5 rounded-md bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 font-semibold font-mono-num"
+                            >
+                              {v}
+                            </span>
+                          ))}
+                        </div>
+                        {c.woOn && (
+                          <div className="flex items-center flex-wrap gap-1.5">
+                            <span>Out ({c.w.length})</span>
+                            {c.w.map((v, vi) => (
+                              <span
+                                key={vi}
+                                className="px-2 py-0.5 rounded-md bg-[#f4f5f8] dark:bg-[#0b0e14] text-slate-900 dark:text-slate-100 font-semibold font-mono-num"
+                              >
+                                {v}
+                              </span>
+                            ))}
+                            {c.small && (
+                              <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                                {c.w.length ? '· small sample' : '· no games with them out'}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Contextual Notes */}
+                      <div className="mt-2 flex flex-wrap gap-1.5 empty:hidden">
+                        {c.inj && (
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                              isRuledOut ? 'bg-rose-600 text-white' : 'bg-amber-400 text-slate-950'
+                            }`}
+                          >
+                            {isRuledOut ? 'Now ruled out' : c.inj}
+                          </span>
+                        )}
+                        {ctx?.b2b[c.team] && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-400 text-slate-950">
+                            Back-to-back
+                          </span>
+                        )}
+                        {ctx?.spread != null && ctx.spread >= 10 && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-400 text-slate-950">
+                            Blowout risk
+                          </span>
+                        )}
+                        {defPct != null && oppAbbr && Math.abs(defPct) >= 5 && (
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md text-white ${
+                              defPct > 0 ? 'bg-emerald-600' : 'bg-rose-600'
+                            }`}
+                          >
+                            {oppAbbr} allow {defPct > 0 ? '+' : ''}
+                            {defPct}% {c.stat}
+                            {defPct > 0 ? ' (soft)' : ' (tough)'}
+                          </span>
+                        )}
+                        {streak >= 6 && (
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                              streak >= hotN
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-[#ff5a1f]/12 text-[#ff5a1f]'
+                            }`}
+                          >
+                            🔥 {streak >= 20 ? '20+' : streak} in a row at {c.sel}+
+                          </span>
+                        )}
+                        {hist && (
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                              histBad
+                                ? 'bg-rose-600 text-white'
+                                : histGood
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {histBad ? 'Careful: ' : ''}You have hit {hist.w} of {hist.n} ({histPct}%) on his {c.stat}
+                          </span>
+                        )}
+                        {flags.length > 0 && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-rose-600 text-white">
+                            History: {flags[0].lab} hit {flags[0].hit}% vs {flags[0].imp}% expected
+                            {flags.length > 1 ? ` (+${flags.length - 1} more)` : ''}
+                          </span>
+                        )}
+                        {c.offered === false && !(c.odds != null && c.odds > 0) && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                            Not offered by bookmaker
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Odds Input */}
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        step="0.01"
+                        placeholder={c.offered === false ? 'Not offered — enter manually' : 'Sportsbet odds'}
+                        value={c.odds ?? ''}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          onUpdateOdds(idx, Number.isFinite(v) && v > 0 ? v : null);
+                        }}
+                        className="mt-2.5 w-full h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-3.5 text-base font-semibold font-mono-num text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

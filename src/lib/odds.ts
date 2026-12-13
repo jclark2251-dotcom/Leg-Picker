@@ -10,7 +10,7 @@ import {
   TeamInfo,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
-import { applyShadowClosingPrices } from './shadowLog';
+import { applyShadowClosingPrices, mergeShadowLogsFromServer } from './shadowLog';
 
 export const MARKET_KEYS: Record<StatKey, string> = {
   PTS: 'player_points_alternate',
@@ -31,21 +31,27 @@ export function normalizePlayerName(s: string): string {
 export async function fetchOddsServerStatus(): Promise<{
   configured: boolean;
   quota: OddsQuotaInfo | null;
+  isAdmin: boolean;
 }> {
   try {
     const token = await getFirebaseIdToken();
-    if (!token) return { configured: false, quota: null };
+    if (!token) return { configured: false, quota: null, isAdmin: false };
     const res = await fetch('/api/live/odds/status', {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return { configured: false, quota: null };
-    const data = (await res.json()) as { configured?: boolean; quota?: OddsQuotaInfo };
+    if (!res.ok) return { configured: false, quota: null, isAdmin: false };
+    const data = (await res.json()) as {
+      configured?: boolean;
+      quota?: OddsQuotaInfo;
+      isAdmin?: boolean;
+    };
     return {
       configured: Boolean(data.configured),
       quota: data.quota || null,
+      isAdmin: Boolean(data.isAdmin),
     };
   } catch {
-    return { configured: false, quota: null };
+    return { configured: false, quota: null, isAdmin: false };
   }
 }
 
@@ -186,12 +192,16 @@ export function applyBookmakerPrices(
       m.outcomes
         .filter((o) => o.name === 'Over' && normalizePlayerName(o.description) === normalizePlayerName(c.name))
         .forEach((o) => {
-          prices[Math.round(o.point + 0.5)] = o.price;
+          if (o.price > 0) {
+            prices[Math.round(o.point + 0.5)] = o.price;
+          }
         });
     }
-    const odds = prices[c.sel] || 0;
-    if (odds) pricedCount++;
-    return { ...c, prices, odds };
+    const rawPrice = prices[c.sel];
+    const offered = typeof rawPrice === 'number' && rawPrice > 0;
+    const odds = offered ? rawPrice : null;
+    if (offered) pricedCount++;
+    return { ...c, prices, odds, offered };
   });
   return { nextCands, pricedCount };
 }
@@ -251,7 +261,7 @@ export async function syncWatchGamesAndShadowLogs(
     });
 
     const watchedGames = Array.from(pendingByEid.values())
-      .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 5)
+      .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 1)
       .map((g) => ({
         eid: g.eid,
         game: g.game,
@@ -263,7 +273,7 @@ export async function syncWatchGamesAndShadowLogs(
         markets: Array.from(g.stats).map((s) => MARKET_KEYS[s]).filter(Boolean),
       }));
 
-    await fetch('/api/research/sync', {
+    const res = await fetch('/api/research/sync', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -274,6 +284,12 @@ export async function syncWatchGamesAndShadowLogs(
         shadowLogs: shadowLogs.slice(-1000),
       }),
     });
+    if (res.ok) {
+      const payload = (await res.json().catch(() => ({}))) as { updatedShadowLogs?: ShadowLegLog[] };
+      if (Array.isArray(payload.updatedShadowLogs) && payload.updatedShadowLogs.length > 0) {
+        mergeShadowLogsFromServer(payload.updatedShadowLogs);
+      }
+    }
   } catch {
     // non-fatal background sync
   }
@@ -290,14 +306,21 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
     if (!res.ok) return;
     const data = (await res.json()) as { snapshots?: Record<string, OddsSnapshotDoc> };
     const snaps = data.snapshots || {};
+    const MARKET_TO_STAT: Record<string, StatKey> = {
+      player_points_alternate: 'PTS',
+      player_assists_alternate: 'AST',
+      player_rebounds_alternate: 'REB',
+      player_threes_alternate: '3PM',
+    };
     for (const [eid, doc] of Object.entries(snaps)) {
-      const closing = [...(doc.captures || [])]
-        .reverse()
-        .find((c) => c.kind === 'closing') || doc.captures?.[doc.captures.length - 1];
-      if (!closing?.lines?.length) continue;
+      const closing =
+        [...(doc.captures || [])].reverse().find((c) => c.kind === 'closing') ||
+        doc.captures?.[doc.captures.length - 1];
+      if (!closing) continue;
       // Prefer Sportsbet closing price when present, fallback to first bookmaker for player/stat/line
       const byKey = new Map<string, { normPlayer: string; stat: StatKey; line: number; closingPrice: number; bookmaker: string }>();
-      for (const line of closing.lines) {
+      for (const line of closing.lines || []) {
+        if (!(line.price > 0)) continue;
         const k = `${line.normPlayer}|${line.stat}|${line.line}`;
         const existing = byKey.get(k);
         const isSb = /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle);
@@ -311,7 +334,10 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
           });
         }
       }
-      applyShadowClosingPrices(eid, Array.from(byKey.values()));
+      const capturedStats = (closing.markets || [])
+        .map((m) => MARKET_TO_STAT[m])
+        .filter((s): s is StatKey => Boolean(s));
+      applyShadowClosingPrices(eid, Array.from(byKey.values()), capturedStats);
     }
   } catch {
     // non-fatal

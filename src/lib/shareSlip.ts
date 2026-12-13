@@ -61,7 +61,7 @@ export function slipFromMulti(
       name: c.name,
       stat: c.stat,
       line: c.sel,
-      odds: c.odds,
+      odds: c.odds ?? 0,
       game: c.game,
       margin: marginOf(c),
     })),

@@ -304,7 +304,7 @@ export function runSeasonBacktest(
     }
     if (lo <= 0) return false;
     const prevTs = dates[lo - 1];
-    return targetTs - prevTs < 30 * 3600 * 1000;
+    return targetTs - prevTs < 36 * 3600 * 1000;
   }
 
   // Second pass: walk every player's chronological season game by game, ZERO look-ahead!
@@ -461,7 +461,7 @@ function groupIntoBands(
 export function computeResearchPricesSummary(shadowLogs: ShadowLegLog[]): ResearchPricesSummary {
   const settled = shadowLogs.filter((l) => l.res === true || l.res === false);
   const getBuildOrOdds = (l: ShadowLegLog) =>
-    l.priceAtBuild && l.priceAtBuild > 1 ? l.priceAtBuild : l.odds > 1 ? l.odds : 0;
+    l.priceAtBuild && l.priceAtBuild > 1 ? l.priceAtBuild : l.odds && l.odds > 1 ? l.odds : 0;
   const getRefPrice = (l: ShadowLegLog) => {
     const p = getBuildOrOdds(l);
     if (p > 1) return p;

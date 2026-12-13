@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Share2, X } from 'lucide-react';
+import { AlertTriangle, Share2, X } from 'lucide-react';
 import {
   CandidateLeg,
   GameContext,
@@ -9,6 +9,7 @@ import {
   TeamInfo,
 } from '../types';
 import {
+  analyzePreSaveWarnings,
   confidenceOf,
   estimateMultiWinProb,
   InsightsResult,
@@ -39,7 +40,7 @@ interface SlipSheetProps {
   onSaveBet: (index: number, stake: number, actualOdds: number) => void;
   onSaveAll: (entries: Array<{ index: number; stake: number; actualOdds: number }>) => void;
   onShareSlip: (slip: ShareableSlip) => void;
-  onUpdateManualLegOdds?: (legIndex: number, odds: number) => void;
+  onUpdateManualLegOdds?: (legIndex: number, odds: number | null) => void;
   onRemoveManualLeg?: (legIndex: number) => void;
 }
 
@@ -115,8 +116,8 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   const shouldReduceMotion = useReducedMotion();
 
   const sgmF = sgmFactor(bets);
-  const pricedCount = cands.filter((c) => c.odds >= 1.2).length;
-  const underCount = cands.filter((c) => c.odds > 0 && c.odds < 1.2).length;
+  const pricedCount = cands.filter((c) => (c.odds ?? 0) >= 1.2).length;
+  const underCount = cands.filter((c) => (c.odds ?? 0) > 0 && (c.odds ?? 0) < 1.2).length;
   const isManual = Boolean(multis[0]?.manual);
 
   const handleSaveOne = (i: number) => {
@@ -238,6 +239,15 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                     : `${Math.round((actVal / m.total - 1) * 100)}% above the simple multiply ($${m.total.toFixed(2)})`
                   : '';
 
+              const otherBatchSlips = multis
+                .map((om, oi) => ({
+                  oi,
+                  label: om.manual ? 'Your multi' : `Multi ${oi + 1}`,
+                  legs: om.legs,
+                }))
+                .filter((x) => x.oi !== i);
+              const preSaveWarnings = analyzePreSaveWarnings(m.legs, bets, otherBatchSlips);
+
               const probToneText =
                 winProb.winPct >= 55
                   ? 'text-emerald-600 dark:text-emerald-400'
@@ -297,7 +307,7 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                                 )}
                               </div>
                               <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                                {c.stat} {c.sel}+ · {c.odds > 0 ? `$${c.odds.toFixed(2)}` : 'no odds'}
+                                {c.stat} {c.sel}+ · {(c.odds ?? 0) > 0 ? `$${c.odds!.toFixed(2)}` : c.offered === false ? 'not offered' : 'no odds'}
                                 {legHist && legHist.total > 0 ? ` · ${legHist.hits}/${legHist.total} (${legHist.pct}%)` : ''}
                               </div>
                             </div>
@@ -309,8 +319,11 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                                 inputMode="decimal"
                                 step="0.01"
                                 placeholder="Odds"
-                                value={c.odds || ''}
-                                onChange={(e) => onUpdateManualLegOdds(li, parseFloat(e.target.value) || 0)}
+                                value={c.odds ?? ''}
+                                onChange={(e) => {
+                                  const v = parseFloat(e.target.value);
+                                  onUpdateManualLegOdds(li, Number.isFinite(v) && v > 0 ? v : null);
+                                }}
                                 aria-label={`${c.name} ${c.stat} odds`}
                                 className="w-16 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2 text-xs font-semibold font-mono-num text-right text-slate-900 dark:text-white focus:outline-2 focus:outline-[#ff5a1f]"
                               />
@@ -394,12 +407,36 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
                         Includes one player twice with different stats, so those legs are linked.
                       </div>
                     )}
-                    {m.manual && m.legs.some((c) => c.odds < 1.2) && (
+                    {m.manual && m.legs.some((c) => (c.odds ?? 0) > 0 && (c.odds ?? 0) < 1.2) && (
                       <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                         Includes a leg under $1.20.
                       </div>
                     )}
                   </div>
+
+                  {preSaveWarnings.hasWarning && (
+                    <div
+                      role="alert"
+                      className="mt-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800/70 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-1.5"
+                    >
+                      <div className="flex items-center gap-1.5 font-bold">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Pre-save warning</span>
+                      </div>
+                      {preSaveWarnings.duplicatePlayers.map((dp, di) => (
+                        <div key={`dp-${di}`}>
+                          Player appears twice: <strong>{dp.name}</strong> ({dp.legs.join(' & ')}). You can still save if intentional.
+                        </div>
+                      ))}
+                      {preSaveWarnings.sharedBets.map((sb, si) => (
+                        <div key={`sb-${si}`}>
+                          Shares {sb.sharedLabels.length} legs with{' '}
+                          <strong>{sb.game}</strong>
+                          {!sb.isSameBatch ? ` (${sb.status})` : ' (in this batch)'}: {sb.sharedLabels.join(', ')}.
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="mt-3 space-y-2.5">
                     <div className="flex items-center justify-between gap-3">

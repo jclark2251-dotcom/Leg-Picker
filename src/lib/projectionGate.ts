@@ -445,12 +445,12 @@ export function evaluateProjectionGate(
   // (d) Price test using shadow-logged legs with prices
   const settledPricedShadow = shadowLogs.filter((l) => {
     if (l.res !== true && l.res !== false) return false;
-    const price = l.priceAtBuild || (l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
+    const price = l.priceAtBuild || (l.odds && l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
     return price > 1;
   });
 
   const edgeLegs = settledPricedShadow.filter((l) => {
-    const price = l.priceAtBuild || (l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
+    const price = l.priceAtBuild || (l.odds && l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
     const implied = 1 / price;
     const p = predictLogisticProb(modelWeights, {
       stat: l.stat,
@@ -469,7 +469,7 @@ export function evaluateProjectionGate(
 
   const ptHits = edgeLegs.filter((l) => l.res === true).length;
   const ptProfit = edgeLegs.reduce((sum, l) => {
-    const price = l.priceAtBuild || (l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
+    const price = l.priceAtBuild || (l.odds && l.odds > 1 ? l.odds : 0) || l.closingPrice || 0;
     return sum + (l.res === true ? price - 1 : -1);
   }, 0);
   const ptRoi = edgeLegs.length > 0 ? Number(((ptProfit / edgeLegs.length) * 100).toFixed(2)) : null;

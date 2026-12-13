@@ -20,6 +20,49 @@ export function marginOf(c: CandidateLeg): number {
   return Math.min(...c.n, ...c.w) / c.sel;
 }
 
+export function avgDivLineOf(c: Pick<CandidateLeg, 'n' | 'sel'>): number {
+  if (!c.sel || !c.n?.length) return 0;
+  const avg = c.n.reduce((sum, v) => sum + v, 0) / c.n.length;
+  return avg / c.sel;
+}
+
+export type PriceBandKey = '120_139' | '140_169' | '170_plus' | 'under_120' | 'unpriced';
+
+export const PRICE_BAND_META: Array<{ key: PriceBandKey; label: string }> = [
+  { key: '120_139', label: '$1.20 to $1.39' },
+  { key: '140_169', label: '$1.40 to $1.69' },
+  { key: '170_plus', label: '$1.70 and over' },
+  { key: 'under_120', label: 'Under $1.20' },
+  { key: 'unpriced', label: 'Unpriced' },
+];
+
+export function priceBandOf(odds?: number | null): PriceBandKey {
+  if (odds == null || !(odds > 0)) return 'unpriced';
+  if (odds < 1.2) return 'under_120';
+  if (odds < 1.4) return '120_139';
+  if (odds < 1.7) return '140_169';
+  return '170_plus';
+}
+
+export function priceBandOrder(odds?: number | null): number {
+  const key = priceBandOf(odds);
+  return PRICE_BAND_META.findIndex((b) => b.key === key);
+}
+
+export function compareLegsWithinBand(a: CandidateLeg, b: CandidateLeg): number {
+  const cushionDiff = avgDivLineOf(b) - avgDivLineOf(a);
+  if (Math.abs(cushionDiff) > 1e-6) return cushionDiff;
+  const streakDiff = streakOf(b) - streakOf(a);
+  if (streakDiff !== 0) return streakDiff;
+  return marginOf(b) - marginOf(a);
+}
+
+export function compareLegsByPriceBandAndCushion(a: CandidateLeg, b: CandidateLeg): number {
+  const bandDiff = priceBandOrder(a.odds) - priceBandOrder(b.odds);
+  if (bandDiff !== 0) return bandDiff;
+  return compareLegsWithinBand(a, b);
+}
+
 export function streakOf(c: CandidateLeg): number {
   let k = 0;
   const v = c.v || [];
@@ -188,12 +231,12 @@ const kb = (k: number) => (k < 6 ? 0 : k < 10 ? 1 : k < 15 ? 2 : 3);
 const mb = (m: number) => (m < 1.15 ? 0 : m < 1.4 ? 1 : m < 1.8 ? 2 : 3);
 
 export function legKeys(
-  l: { stat: StatKey; odds: number },
+  l: { stat: StatKey; odds?: number | null },
   k?: number | null,
   m?: number | null
 ): Array<[string, string]> {
   const a: Array<[string, string]> = [[`stat|${l.stat}`, `${l.stat} legs`]];
-  if (l.odds > 0) a.push([`odds|${ob(l.odds)}`, OLAB[ob(l.odds)]]);
+  if (l.odds != null && l.odds > 0) a.push([`odds|${ob(l.odds)}`, OLAB[ob(l.odds)]]);
   if (k != null) a.push([`streak|${kb(k)}`, KLAB[kb(k)]]);
   if (m != null) a.push([`margin|${mb(m)}`, MLAB[mb(m)]]);
   return a;
@@ -431,19 +474,20 @@ function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): 
   for (const c of pool) {
     if (s.length === 4) break;
     if (!relax && used.has(c.name)) continue;
+    const co = c.odds ?? 0;
     s.push(c);
     used.add(c.name);
-    p *= c.odds;
+    p *= co;
     if (s.length >= 3 && p >= target) break;
   }
   while (p < target && s.length) {
-    const lo = s.reduce((a, b) => (a.odds < b.odds ? a : b));
+    const lo = s.reduce((a, b) => ((a.odds ?? 0) < (b.odds ?? 0) ? a : b));
     const rest = pool.filter((c) => !s.includes(c) && (relax || !s.some((x) => x !== lo && x.name === c.name)));
     if (!rest.length) break;
-    const hi = rest.reduce((a, b) => (a.odds > b.odds ? a : b));
-    if (hi.odds <= lo.odds) break;
+    const hi = rest.reduce((a, b) => ((a.odds ?? 0) > (b.odds ?? 0) ? a : b));
+    if ((hi.odds ?? 0) <= (lo.odds ?? 0)) break;
     s[s.indexOf(lo)] = hi;
-    p = s.reduce((a, c) => a * c.odds, 1);
+    p = s.reduce((a, c) => a * (c.odds ?? 0), 1);
   }
   return s.length >= 3
     ? { legs: s, total: p, same: new Set(s.map((c) => c.name)).size < s.length }
@@ -474,7 +518,7 @@ export function buildAutoMultis(
   let pool = cands
     .filter(
       (c) =>
-        c.odds >= 1.2 &&
+        (c.odds ?? 0) >= 1.2 &&
         !usedTodayPids.has(c.pid) &&
         !/out/i.test(c.inj || '') &&
         !(learn && getCandidateFlags(c, ins).length)
@@ -499,7 +543,7 @@ export function buildAutoMultis(
     m.legs.forEach((l) => batchPids.add(l.pid));
     pool = pool.filter((c) => !m.legs.includes(c));
   }
-  const skippedCount = learn ? cands.filter((c) => c.odds >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
+  const skippedCount = learn ? cands.filter((c) => (c.odds ?? 0) >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
   return { multis, skippedCount };
 }
 
@@ -580,7 +624,7 @@ export function buildBetsCsv(bets: SavedBet[]): string | null {
           l.name,
           l.stat,
           l.line,
-          l.odds,
+          l.odds > 0 ? l.odds : '',
           l.res === true ? 'hit' : l.res === false ? 'miss' : l.res === 'void' ? 'void' : 'pending',
           l.act ?? '',
           l.k ?? '',
@@ -593,3 +637,125 @@ export function buildBetsCsv(bets: SavedBet[]): string | null {
   if (rows.length === 1) return null;
   return rows.map((r) => r.map(q).join(',')).join('\n');
 }
+
+export interface SharedBetOverlap {
+  betId: number | string;
+  game: string;
+  status: string;
+  sharedLabels: string[];
+  isSameBatch?: boolean;
+}
+
+export interface DuplicatePlayerWarning {
+  name: string;
+  count: number;
+  legs: string[];
+}
+
+export interface PreSaveBetWarnings {
+  duplicatePlayers: DuplicatePlayerWarning[];
+  sharedBets: SharedBetOverlap[];
+  hasWarning: boolean;
+}
+
+export function analyzePreSaveWarnings(
+  legs: CandidateLeg[],
+  savedBets: SavedBet[],
+  otherBatchSlips?: Array<{ label: string; legs: CandidateLeg[] }>
+): PreSaveBetWarnings {
+  const byPlayer = new Map<string, { name: string; legs: string[] }>();
+  for (const c of legs) {
+    const pKey = c.pid ? `id:${c.pid}` : `nm:${c.name.toLowerCase().trim()}`;
+    const label = `${c.stat} ${c.sel}+`;
+    const prev = byPlayer.get(pKey);
+    if (prev) prev.legs.push(label);
+    else byPlayer.set(pKey, { name: c.name, legs: [label] });
+  }
+  const duplicatePlayers: DuplicatePlayerWarning[] = [];
+  for (const entry of byPlayer.values()) {
+    if (entry.legs.length >= 2) {
+      duplicatePlayers.push({
+        name: entry.name,
+        count: entry.legs.length,
+        legs: entry.legs,
+      });
+    }
+  }
+
+  const sameLeg = (
+    cand: CandidateLeg,
+    other: { pid?: string; name: string; stat: string; line: number; eid?: string }
+  ) => {
+    const playerMatch =
+      cand.pid && other.pid
+        ? cand.pid === other.pid
+        : cand.name.toLowerCase().trim() === other.name.toLowerCase().trim();
+    if (!playerMatch) return false;
+    if (cand.stat !== other.stat || cand.sel !== other.line) return false;
+    if (cand.eid && other.eid && cand.eid !== other.eid) return false;
+    return true;
+  };
+
+  const sharedBets: SharedBetOverlap[] = [];
+  for (const bet of savedBets) {
+    if (bet.del) continue;
+    const sharedLabels: string[] = [];
+    for (const c of legs) {
+      const matched = (bet.legs || []).some((bl) =>
+        sameLeg(c, {
+          pid: bl.pid,
+          name: bl.name,
+          stat: bl.stat,
+          line: bl.line,
+          eid: bl.eid || bet.eid,
+        })
+      );
+      if (matched) {
+        sharedLabels.push(`${c.name} ${c.stat} ${c.sel}+`);
+      }
+    }
+    if (sharedLabels.length >= 2) {
+      sharedBets.push({
+        betId: bet.id,
+        game: bet.game,
+        status: bet.status,
+        sharedLabels,
+      });
+    }
+  }
+
+  for (const other of otherBatchSlips || []) {
+    const sharedLabels: string[] = [];
+    for (const c of legs) {
+      const matched = other.legs.some((ol) =>
+        sameLeg(c, {
+          pid: ol.pid,
+          name: ol.name,
+          stat: ol.stat,
+          line: ol.sel,
+          eid: ol.eid,
+        })
+      );
+      if (matched) {
+        sharedLabels.push(`${c.name} ${c.stat} ${c.sel}+`);
+      }
+    }
+    if (sharedLabels.length >= 2) {
+      sharedBets.push({
+        betId: other.label,
+        game: other.label,
+        status: 'in this slip batch',
+        sharedLabels,
+        isSameBatch: true,
+      });
+    }
+  }
+
+  return {
+    duplicatePlayers,
+    sharedBets,
+    hasWarning: duplicatePlayers.length > 0 || sharedBets.length > 0,
+  };
+}
+
+

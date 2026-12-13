@@ -13,7 +13,7 @@ import {
   type TeamDefenseMap,
   type TeamInfo,
 } from '../types';
-import { auDay } from './dates';
+import { auDay, isScheduleBackToBack } from './dates';
 import {
   fetchBoxscoreDirect,
   fetchGamesForDayDirect,
@@ -340,7 +340,9 @@ export async function fetchApiMetricsSummary(): Promise<ApiMetricsSnapshot> {
   return {
     today,
     days: mergedDays,
+    isAdmin: serverSnapshot?.isAdmin,
     oddsQuota: serverSnapshot?.oddsQuota,
+    dailyOddsBudget: serverSnapshot?.dailyOddsBudget,
     scheduler: serverSnapshot?.scheduler,
   };
 }
@@ -465,15 +467,10 @@ export async function fetchGameContextWithCache(
       teams.map((x) => getScheduleWithCache(x.id, x.abbr).catch(() => null))
     );
     sch.forEach((j, k) => {
-      if (!j?.events) return;
-      const prev = j.events
-        .map((e) => ({
-          d: new Date(e.date).getTime(),
-          done: Boolean(e.completed),
-        }))
-        .filter((e) => e.done && e.d < st)
-        .sort((a, b) => b.d - a.d)[0];
-      if (prev && st - prev.d < 30 * 36e5) c.b2b[teams[k].abbr] = true;
+      if (!j?.events || !teams[k]) return;
+      if (isScheduleBackToBack(j.events, st)) {
+        c.b2b[teams[k].abbr] = true;
+      }
     });
   } catch (e) {
     onLog(`Schedule failed: ${(e as Error).message}`);

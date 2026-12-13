@@ -597,7 +597,7 @@ async function getFirebasePublicJwks(): Promise<GoogleJwk[]> {
 export async function verifyFirebaseIdToken(
   idToken: string,
   expectedProjectId: string
-): Promise<{ uid: string; email?: string; expMs: number }> {
+): Promise<{ uid: string; email?: string; emailVerified: boolean; expMs: number }> {
   const parts = idToken.split('.');
   if (parts.length !== 3) {
     throw new Error('Malformed Firebase ID token');
@@ -614,6 +614,7 @@ export async function verifyFirebaseIdToken(
     exp?: number;
     iat?: number;
     email?: string;
+    email_verified?: boolean;
   };
 
   if (header.alg !== 'RS256' || !header.kid) {
@@ -657,6 +658,7 @@ export async function verifyFirebaseIdToken(
   return {
     uid: payload.sub,
     email: payload.email,
+    emailVerified: payload.email_verified !== false,
     expMs: payload.exp * 1000,
   };
 }

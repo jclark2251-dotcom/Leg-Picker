@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
+import { isAdminEmail } from '../src/lib/admin';
 import { constantTimeEqual, encryptUserSecret } from './crypto';
 import { clearWorkerUserRegistration, upsertWorkerUserRegistration } from './d1';
 import {
@@ -429,6 +430,7 @@ export default {
         return jsonResponse({
           configured: Boolean(resolved.apiKey),
           quota,
+          isAdmin: isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified),
         });
       } catch {
         return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
@@ -560,6 +562,7 @@ export default {
         return jsonResponse({
           today,
           days: {},
+          isAdmin: isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified),
           oddsQuota,
         });
       } catch {

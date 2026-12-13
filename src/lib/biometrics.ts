@@ -5,6 +5,7 @@ export interface StoredBiometricConfig {
   photoURL?: string;
   credentialId: string;
   enabled: boolean;
+  lockOnOpen?: boolean;
   autoLockOnHide: boolean;
   createdAt: number;
 }
@@ -136,12 +137,28 @@ export function getStoredBiometric(uid?: string): StoredBiometricConfig | null {
       photoURL: parsed.photoURL ? String(parsed.photoURL) : undefined,
       credentialId: String(parsed.credentialId),
       enabled: Boolean(parsed.enabled),
+      lockOnOpen: Boolean(parsed.lockOnOpen),
       autoLockOnHide: Boolean(parsed.autoLockOnHide),
       createdAt: Number(parsed.createdAt) || Date.now(),
     };
   } catch {
     return null;
   }
+}
+
+export function setStoredBiometricLockOnOpen(
+  uid: string,
+  lockOnOpen: boolean
+): StoredBiometricConfig | null {
+  const existing = getStoredBiometric(uid);
+  if (!existing) return null;
+  const updated: StoredBiometricConfig = { ...existing, lockOnOpen };
+  try {
+    localStorage.setItem(BIOMETRIC_KEY, JSON.stringify(updated));
+  } catch {
+    // ignore
+  }
+  return updated;
 }
 
 export function setStoredBiometricAutoLock(uid: string, autoLockOnHide: boolean): StoredBiometricConfig | null {
@@ -243,7 +260,8 @@ export async function enrollBiometric(user: {
       photoURL: user.photoURL || undefined,
       credentialId: toBase64Url(credential.rawId),
       enabled: true,
-      autoLockOnHide: true,
+      lockOnOpen: false,
+      autoLockOnHide: false,
       createdAt: Date.now(),
     };
     localStorage.setItem(BIOMETRIC_KEY, JSON.stringify(config));

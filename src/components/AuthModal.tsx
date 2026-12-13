@@ -22,6 +22,7 @@ interface AuthModalProps {
   onImportGuestBets: () => void;
   onEnableBiometric: () => void;
   onDisableBiometric: () => void;
+  onToggleLockOnOpen: (next: boolean) => void;
   onToggleAutoLock: (next: boolean) => void;
   onLockNow: () => void;
 }
@@ -44,6 +45,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onImportGuestBets,
   onEnableBiometric,
   onDisableBiometric,
+  onToggleLockOnOpen,
   onToggleAutoLock,
   onLockNow,
 }) => {
@@ -130,8 +132,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           {!biometricAvailable
                             ? 'Not available in this browser. Open your live site in Safari or Chrome on a biometric device.'
                             : bioEnabled
-                              ? 'Required when opening the app on this device.'
-                              : 'Require device biometrics before showing your bets and bankroll.'}
+                              ? biometricConfig?.lockOnOpen
+                                ? 'Required when opening the app on this device.'
+                                : 'Optional device lock enabled (off by default on launch).'
+                              : 'Optionally lock your bets behind device biometrics.'}
                         </div>
                       </div>
                     </div>
@@ -161,6 +165,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         </button>
                       ) : (
                         <>
+                          <button
+                            type="button"
+                            onClick={() => onToggleLockOnOpen(!biometricConfig?.lockOnOpen)}
+                            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 text-left"
+                          >
+                            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                              Require when opening app
+                            </span>
+                            <span className="text-xs font-bold text-[#ff5a1f]">
+                              {biometricConfig?.lockOnOpen ? 'On' : 'Off'}
+                            </span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => onToggleAutoLock(!biometricConfig?.autoLockOnHide)}
@@ -237,7 +254,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <div className="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-200">
                     <ShieldCheck className="w-4 h-4 text-[#ff5a1f] shrink-0 mt-0.5" />
                     <span>
-                      Each person gets their own private bets, bankroll, and stats synced across devices.
+                      Sign in once to sync your bets across devices, load live odds, and turn on background alerts.
                     </span>
                   </div>
                 </div>
