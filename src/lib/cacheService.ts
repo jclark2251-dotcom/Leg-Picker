@@ -121,6 +121,15 @@ export async function getInjuriesWithCache(eid?: string): Promise<Map<string, st
   }
 }
 
+export function teamDayHasDefensiveStats(doc: TeamDayDoc | null | undefined): boolean {
+  if (!doc || !doc.gamelogs || !doc.roster?.length) return false;
+  const values = Object.values(doc.gamelogs);
+  if (!values.length) return false;
+  const sample = values.find((logs) => Array.isArray(logs) && logs.length > 0);
+  if (!sample || !sample.length) return false;
+  return sample.slice(0, 5).some((g) => g && typeof g.BLK === 'number' && typeof g.STL === 'number');
+}
+
 export async function getTeamDayWithCache(
   day: string,
   team: Pick<TeamInfo, 'id' | 'abbr' | 'name'>,
@@ -134,10 +143,12 @@ export async function getTeamDayWithCache(
 
   // 1. Per-device IndexedDB first (instant load)
   const localDoc = await idbGetTeamDay(docId);
+  const localHasStats = teamDayHasDefensiveStats(localDoc);
   const localValid =
     Boolean(localDoc) &&
     Object.keys(localDoc!.gamelogs || {}).length > 0 &&
-    localDoc!.roster.length > 0;
+    localDoc!.roster.length > 0 &&
+    localHasStats;
 
   if (localDoc && localValid) {
     options.onCached?.(localDoc);
@@ -150,11 +161,13 @@ export async function getTeamDayWithCache(
   // 2. Firestore shared teamDay doc (< 12h old, raw data only)
   if (!options.forceRefresh) {
     const fsDoc = await getFirestoreTeamDay(docId);
+    const fsHasStats = teamDayHasDefensiveStats(fsDoc);
     const fsFresh =
       Boolean(fsDoc) &&
       now - fsDoc!.updatedAt < TWELVE_HOURS_MS &&
       fsDoc!.roster.length > 0 &&
-      Object.keys(fsDoc!.gamelogs || {}).length > 0;
+      Object.keys(fsDoc!.gamelogs || {}).length > 0 &&
+      fsHasStats;
 
     if (fsDoc && fsFresh) {
       void idbIncrementClientCacheHit('espnCached', 1 + fsDoc.roster.length);
@@ -181,8 +194,10 @@ export async function getTeamDayWithCache(
       `/api/cache/team-day?${q.toString()}`
     );
     const serverDoc = serverRes.doc;
-    await idbSaveTeamDay(serverDoc);
-    void saveFirestoreTeamDay(serverDoc);
+    if (teamDayHasDefensiveStats(serverDoc)) {
+      await idbSaveTeamDay(serverDoc);
+      void saveFirestoreTeamDay(serverDoc);
+    }
     return serverDoc;
   } catch {
     // Direct ESPN fallback if server proxy unavailable

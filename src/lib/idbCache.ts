@@ -2,6 +2,7 @@ import type {
   CachedBoxscoreDoc,
   DailyApiMetrics,
   GameEvent,
+  GameLogEntry,
   ScheduleDoc,
   TeamDayDoc,
 } from '../types';
@@ -124,6 +125,10 @@ export async function idbSaveGames(day: string, events: GameEvent[], updatedAt =
 export async function idbGetTeamDay(docId: string): Promise<TeamDayDoc | null> {
   const rec = await idbGet<TeamDayDoc>(STORE_TEAM_DAY, docId);
   if (!rec || Date.now() - rec.updatedAt > DEVICE_TTL_MS) return null;
+  const values = Object.values(rec.gamelogs || {});
+  const sample = values.find((a) => Array.isArray(a) && a.length > 0);
+  const hasDefStats = sample && sample.some((g) => typeof g.BLK === 'number' && typeof g.STL === 'number');
+  if (!hasDefStats) return null;
   return rec;
 }
 
@@ -189,9 +194,16 @@ export async function pruneExpiredDeviceCache(): Promise<void> {
         req.onsuccess = () => {
           const cursor = req.result;
           if (!cursor) return;
-          const val = cursor.value as { updatedAt?: number };
+          const val = cursor.value as { updatedAt?: number; gamelogs?: Record<string, GameLogEntry[]> };
           if (!val?.updatedAt || val.updatedAt < cutoff) {
             cursor.delete();
+          } else if (storeName === STORE_TEAM_DAY) {
+            const values = Object.values(val.gamelogs || {});
+            const sample = values.find((a) => Array.isArray(a) && a.length > 0);
+            const hasDefStats = sample && sample.some((g) => typeof g.BLK === 'number' && typeof g.STL === 'number');
+            if (!hasDefStats) {
+              cursor.delete();
+            }
           }
           cursor.continue();
         };

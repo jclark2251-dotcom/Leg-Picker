@@ -188,7 +188,9 @@ export function applyBookmakerPrices(
 ): { nextCands: CandidateLeg[]; pricedCount: number } {
   let pricedCount = 0;
   const nextCands = cands.map((c) => {
-    const m = bookmaker.markets.find((x) => x.key === MARKET_KEYS[c.stat]);
+    const targetKey = MARKET_KEYS[c.stat];
+    const baseKey = targetKey ? targetKey.replace('_alternate', '') : '';
+    const m = bookmaker.markets.find((x) => x.key === targetKey || (baseKey && x.key === baseKey));
     const prices: Record<number, number> = {};
     if (m) {
       m.outcomes

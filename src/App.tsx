@@ -1176,7 +1176,12 @@ export default function App() {
           teams.map(async (tm) => {
             const docId = `${targetDay}_${tm.id}`;
             let logsMap = teamDayGamelogsRef.current[docId];
-            if (!logsMap || !Object.keys(logsMap).length) {
+            const hasCompleteCoverage =
+              logsMap &&
+              Object.values(logsMap).some(
+                (arr) => Array.isArray(arr) && arr.some((g) => typeof g.BLK === 'number' && typeof g.STL === 'number')
+              );
+            if (!logsMap || !Object.keys(logsMap).length || !hasCompleteCoverage) {
               try {
                 const doc = await getTeamDayWithCache(targetDay, tm);
                 logsMap = doc.gamelogs;
@@ -1223,16 +1228,16 @@ export default function App() {
                   const [lo, hi] = RANGES[s];
                   const lines: number[] = [];
                   for (let t = lo; t <= hi; t++) {
-                    if (n5.every((g) => g[s] >= t) && wo.every((g) => g[s] >= t)) {
+                    if (n5.every((g) => (g[s] ?? 0) >= t) && wo.every((g) => (g[s] ?? 0) >= t)) {
                       lines.push(t);
                     }
                   }
                   if (lines.length) {
                     const selLine = lines[lines.length - 1];
-                    const last5Vals = n5.map((g) => g[s]);
-                    const last10Vals = lg.slice(0, 10).map((g) => g[s]);
-                    const woVals = wo.map((g) => g[s]);
-                    const v20 = lg.slice(0, 20).map((g) => g[s]);
+                    const last5Vals = n5.map((g) => g[s] ?? 0);
+                    const last10Vals = lg.slice(0, 10).map((g) => g[s] ?? 0);
+                    const woVals = wo.map((g) => g[s] ?? 0);
+                    const v20 = lg.slice(0, 20).map((g) => g[s] ?? 0);
                     const cand: CandidateLeg = {
                       pid: p.id,
                       name: p.name,

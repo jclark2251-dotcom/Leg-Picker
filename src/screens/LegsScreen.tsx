@@ -112,6 +112,23 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
 
   const [streakTab, setStreakTab] = useState<'streak7' | 'watch'>('streak7');
 
+  const streak7Count = useMemo(
+    () => cands.filter((c) => c.stat === stat && streakOf(c) >= 7).length,
+    [cands, stat]
+  );
+  const watchCount = useMemo(
+    () => cands.filter((c) => c.stat === stat && streakOf(c) >= 5 && streakOf(c) < 7).length,
+    [cands, stat]
+  );
+
+  useEffect(() => {
+    if (streakTab === 'streak7' && streak7Count === 0 && watchCount > 0) {
+      setStreakTab('watch');
+    } else if (streakTab === 'watch' && watchCount === 0 && streak7Count > 0) {
+      setStreakTab('streak7');
+    }
+  }, [stat, streak7Count, watchCount, streakTab]);
+
   const visibleList = useMemo(
     () =>
       cands
@@ -407,7 +424,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
               : 'text-slate-600 dark:text-slate-400'
           }`}
         >
-          Streak 7+ ({cands.filter((c) => c.stat === stat && streakOf(c) >= 7).length})
+          Streak 7+ ({streak7Count})
         </button>
         <button
           onClick={() => setStreakTab('watch')}
@@ -417,8 +434,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
               : 'text-slate-600 dark:text-slate-400'
           }`}
         >
-          Watch only (5–6) (
-          {cands.filter((c) => c.stat === stat && streakOf(c) >= 5 && streakOf(c) < 7).length})
+          Watch only (5–6) ({watchCount})
         </button>
       </div>
 
@@ -438,11 +454,43 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
 
       {/* Legs Grid */}
       {!visibleList.length ? (
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300 space-y-1.5">
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300 space-y-2">
           {analyzing ? (
             <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400">
               <Loader2 className="w-4 h-4 animate-spin text-[#ff5a1f]" />
               <span>{analyzeProgress || 'Loading team logs and computing legs…'}</span>
+            </div>
+          ) : streakTab === 'streak7' && watchCount > 0 ? (
+            <div className="space-y-2">
+              <p className="font-semibold text-slate-900 dark:text-white">
+                No 7+ game streaks for {stat} in this matchup.
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {watchCount} leg{watchCount > 1 ? 's are' : ' is'} currently on a 5–6 game streak in Watch only.
+              </p>
+              <button
+                type="button"
+                onClick={() => setStreakTab('watch')}
+                className="px-3 py-1.5 rounded-lg bg-[#ff5a1f] text-white text-xs font-bold shadow-xs hover:bg-[#e04810]"
+              >
+                View {watchCount} leg{watchCount > 1 ? 's' : ''} in Watch only (5–6)
+              </button>
+            </div>
+          ) : streakTab === 'watch' && streak7Count > 0 ? (
+            <div className="space-y-2">
+              <p className="font-semibold text-slate-900 dark:text-white">
+                No legs in Watch only for {stat}.
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {streak7Count} leg{streak7Count > 1 ? 's have' : ' has'} a 7+ game streak.
+              </p>
+              <button
+                type="button"
+                onClick={() => setStreakTab('streak7')}
+                className="px-3 py-1.5 rounded-lg bg-[#ff5a1f] text-white text-xs font-bold shadow-xs hover:bg-[#e04810]"
+              >
+                View {streak7Count} leg{streak7Count > 1 ? 's' : ''} in Streak 7+
+              </button>
             </div>
           ) : cands.length ? (
             <p>

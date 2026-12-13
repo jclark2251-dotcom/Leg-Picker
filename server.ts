@@ -290,7 +290,13 @@ function loadPersistedCache(): void {
     if (!fs.existsSync(CACHE_FILE)) return;
     const raw = fs.readFileSync(CACHE_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedCacheState>;
-    if (parsed.teamDay) cacheState.teamDay = parsed.teamDay;
+    if (parsed.teamDay) {
+      for (const [k, v] of Object.entries(parsed.teamDay)) {
+        if (v && teamDayHasDefensiveStats(v)) {
+          cacheState.teamDay[k] = v;
+        }
+      }
+    }
     if (parsed.schedules) cacheState.schedules = parsed.schedules;
     if (parsed.boxscores) cacheState.boxscores = parsed.boxscores;
     if (parsed.games) cacheState.games = parsed.games;
@@ -304,7 +310,15 @@ function loadPersistedCache(): void {
         if (v) cacheState.shadowLogs[k] = sanitizeServerShadowLog(v);
       }
     }
-    if (parsed.seasonLogs) cacheState.seasonLogs = parsed.seasonLogs;
+    if (parsed.seasonLogs) {
+      for (const [k, v] of Object.entries(parsed.seasonLogs)) {
+        const p0 = v?.players?.[0];
+        const g0 = p0?.logs?.[0];
+        if (g0 && typeof g0.BLK === 'number' && typeof g0.STL === 'number') {
+          cacheState.seasonLogs[k] = v;
+        }
+      }
+    }
     if (parsed.researchDoc) cacheState.researchDoc = parsed.researchDoc;
     if (Array.isArray(parsed.researchCandidates)) cacheState.researchCandidates = parsed.researchCandidates;
     if (parsed.metrics) cacheState.metrics = parsed.metrics;
@@ -333,10 +347,19 @@ function loadPersistedCache(): void {
   }
 }
 
+function teamDayHasDefensiveStats(doc: TeamDayDoc | null | undefined): boolean {
+  if (!doc || !doc.gamelogs || !doc.roster?.length) return false;
+  const values = Object.values(doc.gamelogs);
+  if (!values.length) return false;
+  const sample = values.find((logs) => Array.isArray(logs) && logs.length > 0);
+  if (!sample || !sample.length) return false;
+  return sample.slice(0, 5).some((g) => g && typeof g.BLK === 'number' && typeof g.STL === 'number');
+}
+
 function pruneOldEntries(): void {
   const cutoff = Date.now() - 36 * 60 * 60 * 1000;
   for (const [k, v] of Object.entries(cacheState.teamDay)) {
-    if (!v || v.updatedAt < cutoff) delete cacheState.teamDay[k];
+    if (!v || v.updatedAt < cutoff || !teamDayHasDefensiveStats(v)) delete cacheState.teamDay[k];
   }
   for (const [k, v] of Object.entries(cacheState.games)) {
     if (!v || v.updatedAt < cutoff) delete cacheState.games[k];
@@ -774,7 +797,12 @@ async function getTeamDayServer(
 ): Promise<{ doc: TeamDayDoc; cached: boolean }> {
   const docId = `${day}_${teamId}`;
   const existing = cacheState.teamDay[docId];
-  if (!options.forceRefresh && existing && Date.now() - existing.updatedAt < TEAM_DAY_TTL_MS) {
+  if (
+    !options.forceRefresh &&
+    existing &&
+    teamDayHasDefensiveStats(existing) &&
+    Date.now() - existing.updatedAt < TEAM_DAY_TTL_MS
+  ) {
     recordEspnCached(1 + existing.roster.length);
     return { doc: existing, cached: true };
   }
@@ -2603,8 +2631,8 @@ async function startServer(): Promise<void> {
 
   app.post('/api/cache/team-day', requireAuth, (req: AuthedRequest, res: Response) => {
     const body = req.body as Partial<TeamDayDoc> | undefined;
-    if (!body || !isValidDay(body.day) || !isValidTeamId(body.teamId)) {
-      res.status(400).json({ error: 'Invalid teamDay payload' });
+    if (!body || !isValidDay(body.day) || !isValidTeamId(body.teamId) || !teamDayHasDefensiveStats(body as TeamDayDoc)) {
+      res.status(400).json({ error: 'Invalid teamDay payload or missing defensive stats' });
       return;
     }
     const docId = `${body.day}_${body.teamId}`;
