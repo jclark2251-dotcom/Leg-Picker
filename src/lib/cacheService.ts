@@ -404,18 +404,24 @@ async function loadDefenseStatsWithCache(
       const rosterIds = rosterByTeamId.get(String(team.id));
       if (!bx || !rosterIds?.size) continue;
 
-      const selfTotals: GameTotals = { tid: String(team.id), PTS: 0, REB: 0, AST: 0, '3PM': 0 };
-      const oppTotals: GameTotals = { tid: `opp_${team.id}_${eid}`, PTS: 0, REB: 0, AST: 0, '3PM': 0 };
+      const createZeroTotals = (tid: string): GameTotals => {
+        const gt = { tid } as GameTotals;
+        STAT_KEYS.forEach((k) => {
+          gt[k] = 0;
+        });
+        return gt;
+      };
+      const selfTotals = createZeroTotals(String(team.id));
+      const oppTotals = createZeroTotals(`opp_${team.id}_${eid}`);
       let oppCount = 0;
 
       for (const [pid, st] of Object.entries(bx.m || {})) {
         if (st.dnp) continue;
         const target = rosterIds.has(pid) ? selfTotals : oppTotals;
         if (!rosterIds.has(pid)) oppCount++;
-        target.PTS += st.PTS || 0;
-        target.REB += st.REB || 0;
-        target.AST += st.AST || 0;
-        target['3PM'] += st['3PM'] || 0;
+        STAT_KEYS.forEach((k) => {
+          target[k] += (st[k] as number) || 0;
+        });
       }
 
       if (oppCount > 0 && oppTotals.PTS > 0) {

@@ -458,7 +458,7 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
                 {diag.short ? ` ${diag.short} skipped for having fewer than 5 games.` : ''}
                 {diag.mins ? ` ${diag.mins} skipped for averaging under ${minMin} minutes.` : ''}
                 <br />
-                Ranges checked: PTS 10–25, AST 2–8, REB 2–8, 3PM 1–3. Each game has to clear the line, both normally
+                Ranges checked: PTS 10–25, AST 2–8, REB 2–8, 3PM 1–3, BLK 1–3, STL 1–3. Each game has to clear the line, both normally
                 and with your out players missing. Try unticking a player from the out list, since more out players
                 means fewer matching games.
               </p>

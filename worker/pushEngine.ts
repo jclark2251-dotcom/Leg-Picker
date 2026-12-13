@@ -170,6 +170,8 @@ export function parseEspnSummary(j: RawSummary): EventSnapshotData {
         AST: +x[ix('AST')] || 0,
         REB: +x[ix('REB')] || 0,
         '3PM': parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0,
+        BLK: +x[ix('BLK')] || 0,
+        STL: +x[ix('STL')] || 0,
       };
     });
   });

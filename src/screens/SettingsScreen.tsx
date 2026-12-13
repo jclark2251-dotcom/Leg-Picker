@@ -363,7 +363,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <div className="min-w-0 pr-4">
               <div className="text-[15px] text-slate-900 dark:text-white">Player target reached</div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Notify when a player reaches their PTS, REB, AST or 3PM target
+                Notify when a player reaches their PTS, REB, AST, 3PM, BLK or STL target
               </div>
             </div>
             <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">

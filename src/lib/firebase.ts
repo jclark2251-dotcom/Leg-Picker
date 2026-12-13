@@ -552,6 +552,8 @@ function sanitizeGamelogsMap(
       AST: Number(g.AST) || 0,
       REB: Number(g.REB) || 0,
       '3PM': Number(g['3PM']) || 0,
+      BLK: Number(g.BLK) || 0,
+      STL: Number(g.STL) || 0,
     }));
   }
   return out;
@@ -694,6 +696,8 @@ export async function saveFirestoreBoxscore(data: CachedBoxscoreDoc): Promise<vo
         AST: Number(stat.AST) || 0,
         REB: Number(stat.REB) || 0,
         '3PM': Number(stat['3PM']) || 0,
+        BLK: Number(stat.BLK) || 0,
+        STL: Number(stat.STL) || 0,
       };
     }
     const payload: Record<string, unknown> = {

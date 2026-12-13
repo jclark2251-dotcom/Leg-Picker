@@ -17,6 +17,8 @@ export const ALLOWED_ODDS_MARKETS = [
   'player_assists_alternate',
   'player_rebounds_alternate',
   'player_threes_alternate',
+  'player_blocks_alternate',
+  'player_steals_alternate',
 ] as const;
 
 export type AllowedOddsMarket = (typeof ALLOWED_ODDS_MARKETS)[number];

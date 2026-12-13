@@ -1,13 +1,15 @@
-export type StatKey = 'PTS' | 'AST' | 'REB' | '3PM';
+export type StatKey = 'PTS' | 'AST' | 'REB' | '3PM' | 'BLK' | 'STL';
 
 export const RANGES: Record<StatKey, [number, number]> = {
   PTS: [10, 25],
   AST: [2, 8],
   REB: [2, 8],
   '3PM': [1, 3],
+  BLK: [1, 3],
+  STL: [1, 3],
 };
 
-export const STAT_KEYS: StatKey[] = ['PTS', 'AST', 'REB', '3PM'];
+export const STAT_KEYS: StatKey[] = ['PTS', 'AST', 'REB', '3PM', 'BLK', 'STL'];
 
 export type MissReason = 'low_minutes' | 'blowout' | 'foul_trouble' | 'close_miss' | 'just_missed';
 
@@ -41,6 +43,8 @@ export interface GameLogEntry {
   AST: number;
   REB: number;
   '3PM': number;
+  BLK: number;
+  STL: number;
   PF?: number;
   homeAway?: 'home' | 'away';
   oppId?: string;
@@ -120,6 +124,8 @@ export interface BoxPlayerStat {
   AST: number;
   REB: number;
   '3PM': number;
+  BLK: number;
+  STL: number;
 }
 
 export interface BoxScoreResult {

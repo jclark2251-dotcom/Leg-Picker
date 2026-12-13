@@ -678,6 +678,8 @@ function parseGamelogServer(j: RawGameLog, maxCount = 25): SeasonGameEntry[] {
           AST: +s[ix('AST')] || 0,
           REB: +s[ix('REB')] || 0,
           '3PM': parseInt(String(s[ix('3PT')]).split('-')[0], 10) || 0,
+          BLK: +s[ix('BLK')] || 0,
+          STL: +s[ix('STL')] || 0,
         };
         if (pfIdx >= 0) entry.PF = parseInt(String(s[pfIdx] || '0'), 10) || 0;
         if (meta?.atVs === 'vs') entry.homeAway = 'home';
@@ -890,6 +892,8 @@ async function getBoxscoreServer(eid: string): Promise<{ doc: BoxScoreDoc; cache
         AST: +x[ix('AST')] || 0,
         REB: +x[ix('REB')] || 0,
         '3PM': parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0,
+        BLK: +x[ix('BLK')] || 0,
+        STL: +x[ix('STL')] || 0,
       };
     });
   });
@@ -1126,6 +1130,8 @@ const ALLOWED_ODDS_MARKETS = [
   'player_assists_alternate',
   'player_rebounds_alternate',
   'player_threes_alternate',
+  'player_blocks_alternate',
+  'player_steals_alternate',
 ] as const;
 
 type AllowedOddsMarket = (typeof ALLOWED_ODDS_MARKETS)[number];
@@ -1135,6 +1141,8 @@ const MARKET_TO_STAT: Record<string, StatKey> = {
   player_assists_alternate: 'AST',
   player_rebounds_alternate: 'REB',
   player_threes_alternate: '3PM',
+  player_blocks_alternate: 'BLK',
+  player_steals_alternate: 'STL',
 };
 
 const STAT_TO_MARKET: Record<StatKey, AllowedOddsMarket> = {
@@ -1142,6 +1150,8 @@ const STAT_TO_MARKET: Record<StatKey, AllowedOddsMarket> = {
   AST: 'player_assists_alternate',
   REB: 'player_rebounds_alternate',
   '3PM': 'player_threes_alternate',
+  BLK: 'player_blocks_alternate',
+  STL: 'player_steals_alternate',
 };
 
 function cleanServerPrice(v: unknown): number | null {
@@ -2621,6 +2631,8 @@ async function startServer(): Promise<void> {
             AST: Number(g?.AST) || 0,
             REB: Number(g?.REB) || 0,
             '3PM': Number(g?.['3PM']) || 0,
+            BLK: Number(g?.BLK) || 0,
+            STL: Number(g?.STL) || 0,
             PF: g?.PF != null ? Number(g.PF) || 0 : undefined,
             homeAway: g?.homeAway === 'home' || g?.homeAway === 'away' ? g.homeAway : undefined,
             oppId: g?.oppId ? String(g.oppId).slice(0, 20) : undefined,

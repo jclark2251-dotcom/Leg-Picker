@@ -17,6 +17,8 @@ export const MARKET_KEYS: Record<StatKey, string> = {
   AST: 'player_assists_alternate',
   REB: 'player_rebounds_alternate',
   '3PM': 'player_threes_alternate',
+  BLK: 'player_blocks_alternate',
+  STL: 'player_steals_alternate',
 };
 
 export function normalizePlayerName(s: string): string {
@@ -311,6 +313,8 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
       player_assists_alternate: 'AST',
       player_rebounds_alternate: 'REB',
       player_threes_alternate: '3PM',
+      player_blocks_alternate: 'BLK',
+      player_steals_alternate: 'STL',
     };
     for (const [eid, doc] of Object.entries(snaps)) {
       const closing =

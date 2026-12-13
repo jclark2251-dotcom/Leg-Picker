@@ -867,18 +867,17 @@ export default function App() {
             if (!lg) return;
             const m = lg.slice(0, 20);
             if (m.length >= 5 && m.reduce((sum, g) => sum + g.MIN, 0) / m.length >= 12) {
+              const statVals = {} as Record<StatKey, number[]>;
+              STAT_KEYS.forEach((s) => {
+                statVals[s] = m.map((g) => g[s] || 0);
+              });
               players.push({
                 pid: a.id,
                 name: a.name,
                 team: doc.abbr || t[k].abbr,
                 opp: oppAbbr,
                 gi,
-                v: {
-                  PTS: m.map((g) => g.PTS),
-                  AST: m.map((g) => g.AST),
-                  REB: m.map((g) => g.REB),
-                  '3PM': m.map((g) => g['3PM']),
-                },
+                v: statVals,
               });
             }
           });

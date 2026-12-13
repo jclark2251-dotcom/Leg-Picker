@@ -5,6 +5,8 @@ import {
   GameLogEntry,
   PlayerInfo,
   ScheduleEvent,
+  StatKey,
+  STAT_KEYS,
   TeamInfo,
 } from '../types';
 import { auDay } from './dates';
@@ -239,6 +241,8 @@ export function parseGamelog(j: RawGameLog, maxCount = 25): GameLogEntry[] {
           AST: +s[ix('AST')] || 0,
           REB: +s[ix('REB')] || 0,
           '3PM': parseInt(String(s[ix('3PT')]).split('-')[0], 10) || 0,
+          BLK: +s[ix('BLK')] || 0,
+          STL: +s[ix('STL')] || 0,
         };
         if (pfIdx >= 0) entry.PF = parseInt(String(s[pfIdx] || '0'), 10) || 0;
         if (meta?.atVs === 'vs') entry.homeAway = 'home';
@@ -315,6 +319,8 @@ export async function fetchBoxscoreDirect(eid: string): Promise<BoxScoreResult> 
         AST: +x[ix('AST')] || 0,
         REB: +x[ix('REB')] || 0,
         '3PM': parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0,
+        BLK: +x[ix('BLK')] || 0,
+        STL: +x[ix('STL')] || 0,
       };
     });
   });
@@ -362,16 +368,17 @@ export async function fetchScheduleDirect(teamId: string): Promise<ScheduleEvent
 
 export async function fetchEventSummaryTeamTotalsDirect(
   eid: string
-): Promise<Array<{ tid: string; PTS: number; REB: number; AST: number; '3PM': number }> | null> {
+): Promise<Array<{ tid: string } & Record<StatKey, number>> | null> {
   try {
     const j = await fetchJson<RawSummary>(`${ESPN_BASE}/summary?event=${eid}`);
-    const g: Array<{ tid: string; PTS: number; REB: number; AST: number; '3PM': number }> = [];
+    const g: Array<{ tid: string } & Record<StatKey, number>> = [];
     (j.boxscore?.players || []).forEach((tm) => {
       const st = tm.statistics?.[0];
       if (!st) return;
       const L = st.labels || [];
       const ix = (k: string) => L.indexOf(k);
-      const T = { tid: String(tm.team?.id || ''), PTS: 0, REB: 0, AST: 0, '3PM': 0 };
+      const T = { tid: String(tm.team?.id || '') } as { tid: string } & Record<StatKey, number>;
+      STAT_KEYS.forEach((k) => { T[k] = 0; });
       (st.athletes || []).forEach((a) => {
         const x = a.stats || [];
         if (!x.length) return;
@@ -379,6 +386,8 @@ export async function fetchEventSummaryTeamTotalsDirect(
         T.REB += +x[ix('REB')] || 0;
         T.AST += +x[ix('AST')] || 0;
         T['3PM'] += parseInt(String(x[ix('3PT')]).split('-')[0], 10) || 0;
+        T.BLK += +x[ix('BLK')] || 0;
+        T.STL += +x[ix('STL')] || 0;
       });
       g.push(T);
     });

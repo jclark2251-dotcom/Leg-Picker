@@ -40,29 +40,21 @@ export interface SeasonBoxscoreLike {
   m: Record<string, BoxPlayerStat>;
 }
 
-interface ParsedPlayerGame {
+type ParsedPlayerGame = {
   id: string;
   d: string;
   day: string;
   ts: number;
   MIN: number;
-  PTS: number;
-  AST: number;
-  REB: number;
-  '3PM': number;
   homeAway: 'home' | 'away' | 'unknown';
   oppId: string;
   oppAbbr: string;
-}
+} & Record<StatKey, number>;
 
-interface TeamGameTotal {
+type TeamGameTotal = {
   eid: string;
   ts: number;
-  PTS: number;
-  AST: number;
-  REB: number;
-  '3PM': number;
-}
+} & Record<StatKey, number>;
 
 function auDayFromIso(iso: string): string {
   const dt = new Date(iso);
@@ -161,20 +153,19 @@ export function runSeasonBacktest(
       const oppId = g.oppId || meta?.oppId || '';
       const oppAbbr = g.oppAbbr || meta?.oppAbbr || '';
       const homeAway = g.homeAway || meta?.homeAway || 'unknown';
-      const parsed: ParsedPlayerGame = {
+      const parsed = {
         id: String(g.id),
         d: iso,
         day: auDayFromIso(iso),
         ts,
         MIN: Number(g.MIN) || 0,
-        PTS: Number(g.PTS) || 0,
-        AST: Number(g.AST) || 0,
-        REB: Number(g.REB) || 0,
-        '3PM': Number(g['3PM']) || 0,
         homeAway,
         oppId,
         oppAbbr,
-      };
+      } as ParsedPlayerGame;
+      STAT_KEYS.forEach((k) => {
+        parsed[k] = Number((g as Record<string, unknown>)[k]) || 0;
+      });
       byEid.set(parsed.id, parsed);
     }
 
@@ -205,23 +196,25 @@ export function runSeasonBacktest(
       const gameTeamId = rawById.get(g.id)?.teamId || p.teamId;
       if (g.oppId) {
         const key = `${g.id}|${gameTeamId}`;
-        const cur = teamScoredByEvent.get(key) || {
+        const baseZero = {
           eid: g.id,
           teamId: gameTeamId,
           oppId: g.oppId,
           ts: g.ts,
           count: 0,
-          PTS: 0,
-          AST: 0,
-          REB: 0,
-          '3PM': 0,
-        };
+        } as { eid: string; teamId: string; oppId: string; ts: number; count: number } & Record<StatKey, number>;
+        STAT_KEYS.forEach((k) => {
+          baseZero[k] = 0;
+        });
+        const cur = teamScoredByEvent.get(key) || baseZero;
+        if (!teamScoredByEvent.has(key)) {
+          teamScoredByEvent.set(key, cur);
+        }
         cur.count += 1;
-        cur.PTS += g.PTS;
-        cur.AST += g.AST;
-        cur.REB += g.REB;
-        cur['3PM'] += g['3PM'];
-        teamScoredByEvent.set(key, cur);
+        STAT_KEYS.forEach((k) => {
+          const rec = cur as Record<string, unknown>;
+          rec[k] = (Number(rec[k]) || 0) + (Number((g as Record<string, unknown>)[k]) || 0);
+        });
       }
     }
     if (added) {
@@ -237,14 +230,13 @@ export function runSeasonBacktest(
   for (const row of teamScoredByEvent.values()) {
     // Only include games where we have meaningful team totals (>= 40 PTS from team players)
     if (row.PTS < 40) continue;
-    const tot: TeamGameTotal = {
+    const tot = {
       eid: row.eid,
       ts: row.ts,
-      PTS: row.PTS,
-      AST: row.AST,
-      REB: row.REB,
-      '3PM': row['3PM'],
-    };
+    } as TeamGameTotal;
+    STAT_KEYS.forEach((k) => {
+      tot[k] = Number((row as Record<string, unknown>)[k]) || 0;
+    });
     const arr = concededByTeam.get(row.oppId) || [];
     arr.push(tot);
     concededByTeam.set(row.oppId, arr);
@@ -257,18 +249,15 @@ export function runSeasonBacktest(
   allLeagueTeamGames.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.eid.localeCompare(b.eid)));
 
   // Prefix sums for O(log N) causal league averages strictly before targetTs
-  const leaguePrefix = {
-    PTS: new Float64Array(allLeagueTeamGames.length + 1),
-    AST: new Float64Array(allLeagueTeamGames.length + 1),
-    REB: new Float64Array(allLeagueTeamGames.length + 1),
-    '3PM': new Float64Array(allLeagueTeamGames.length + 1),
-  };
+  const leaguePrefix = {} as Record<StatKey, Float64Array>;
+  STAT_KEYS.forEach((k) => {
+    leaguePrefix[k] = new Float64Array(allLeagueTeamGames.length + 1);
+  });
   for (let i = 0; i < allLeagueTeamGames.length; i++) {
     const g = allLeagueTeamGames[i];
-    leaguePrefix.PTS[i + 1] = leaguePrefix.PTS[i] + g.PTS;
-    leaguePrefix.AST[i + 1] = leaguePrefix.AST[i] + g.AST;
-    leaguePrefix.REB[i + 1] = leaguePrefix.REB[i] + g.REB;
-    leaguePrefix['3PM'][i + 1] = leaguePrefix['3PM'][i] + g['3PM'];
+    STAT_KEYS.forEach((k) => {
+      leaguePrefix[k][i + 1] = leaguePrefix[k][i] + g[k];
+    });
   }
 
   function computeCausalOppDef(oppId: string, stat: StatKey, targetTs: number): number | null {
@@ -586,6 +575,8 @@ export function aggregateBacktestResults(
       { key: 'REB', label: 'REB (2-8)' },
       { key: 'AST', label: 'AST (2-8)' },
       { key: '3PM', label: '3PM (1-3)' },
+      { key: 'BLK', label: 'BLK (1-3)' },
+      { key: 'STL', label: 'STL (1-3)' },
     ],
     (c) => c.stat
   );
@@ -593,13 +584,13 @@ export function aggregateBacktestResults(
   const lineSizeBands = groupIntoBands(
     candidates,
     [
-      { key: 'low', label: 'Low line (PTS 10-14, AST/REB 2-3, 3PM 1)' },
-      { key: 'mid', label: 'Mid line (PTS 15-19, AST/REB 4-5, 3PM 2)' },
-      { key: 'high', label: 'High line (PTS 20-25, AST/REB 6-8, 3PM 3)' },
+      { key: 'low', label: 'Low line (PTS 10-14, AST/REB 2-3, 3PM/BLK/STL 1)' },
+      { key: 'mid', label: 'Mid line (PTS 15-19, AST/REB 4-5, 3PM/BLK/STL 2)' },
+      { key: 'high', label: 'High line (PTS 20-25, AST/REB 6-8, 3PM/BLK/STL 3)' },
     ],
     (c) => {
       if (c.stat === 'PTS') return c.line <= 14 ? 'low' : c.line <= 19 ? 'mid' : 'high';
-      if (c.stat === '3PM') return c.line <= 1 ? 'low' : c.line === 2 ? 'mid' : 'high';
+      if (c.stat === '3PM' || c.stat === 'BLK' || c.stat === 'STL') return c.line <= 1 ? 'low' : c.line === 2 ? 'mid' : 'high';
       return c.line <= 3 ? 'low' : c.line <= 5 ? 'mid' : 'high';
     }
   );

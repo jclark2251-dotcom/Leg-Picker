@@ -23,7 +23,7 @@ const GAMELOG = 'https://site.web.api.espn.com/apis/common/v3/sports/basketball/
 const TZ = 'Australia/Sydney';
 const DIGEST_HOUR = 8;
 const STREAK_MIN = 10;
-const RANGES = { PTS: [10, 25], AST: [2, 8], REB: [2, 8], '3PM': [1, 3] };
+const RANGES = { PTS: [10, 25], AST: [2, 8], REB: [2, 8], '3PM': [1, 3], BLK: [1, 3], STL: [1, 3] };
 
 const sh = n => { const s = SpreadsheetApp.getActiveSpreadsheet(); return s.getSheetByName(n) || s.insertSheet(n); };
 const out = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
