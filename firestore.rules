@@ -19,7 +19,7 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -126,7 +126,7 @@ service cloud.firestore {
       && data.endpoint is string
       && data.endpoint.size() >= 10
       && data.endpoint.size() <= 1000
-      && data.endpoint.matches('^https://.+')
+      && data.endpoint.matches('^https://([a-z0-9-]+\\.)*(fcm\\.googleapis\\.com|android\\.apis\\.google\\.com|updates\\.push\\.services\\.mozilla\\.com|push\\.services\\.mozilla\\.com|notify\\.windows\\.com|push\\.apple\\.com|mozaws\\.net|push\\.api\\.opera\\.com|samsungapps\\.com|push\\.samsungosp\\.com)(/.*)?$')
       && data.p256dh is string
       && data.p256dh.size() >= 20
       && data.p256dh.size() <= 200

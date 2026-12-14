@@ -2,6 +2,36 @@ import type { PushMessagePayload, PushSubscriptionDoc } from './types';
 
 const TEXT_ENCODER = new TextEncoder();
 
+const TRUSTED_WEB_PUSH_HOSTS = [
+  'fcm.googleapis.com',
+  'android.apis.google.com',
+  'updates.push.services.mozilla.com',
+  'push.services.mozilla.com',
+  'notify.windows.com',
+  'push.apple.com',
+  'mozaws.net',
+  'push.api.opera.com',
+  'samsungapps.com',
+  'push.samsungosp.com',
+] as const;
+
+export function isAllowedWebPushEndpoint(rawUrl: string): boolean {
+  try {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed || trimmed.length > 1000) return false;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')) return false;
+    return TRUSTED_WEB_PUSH_HOSTS.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function base64UrlEncode(data: Uint8Array | ArrayBuffer): string {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   let bin = '';
@@ -95,10 +125,10 @@ export async function createVapidAuthHeader(
   vapidSubject: string,
   nowSec = Math.floor(Date.now() / 1000)
 ): Promise<string> {
-  const parsedUrl = new URL(endpoint);
-  if (parsedUrl.protocol !== 'https:') {
-    throw new Error('Push endpoint must use HTTPS');
+  if (!isAllowedWebPushEndpoint(endpoint)) {
+    throw new Error('Untrusted or invalid Web Push endpoint');
   }
+  const parsedUrl = new URL(endpoint);
 
   const header = base64UrlEncode(TEXT_ENCODER.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
   const payload = base64UrlEncode(
@@ -218,9 +248,8 @@ export async function sendWebPushNotification(
   ttlSeconds = 3600
 ): Promise<WebPushSendResult> {
   try {
-    const endpointUrl = new URL(sub.endpoint);
-    if (endpointUrl.protocol !== 'https:') {
-      return { ok: false, status: 400, expired: true, error: 'Non-HTTPS endpoint' };
+    if (!isAllowedWebPushEndpoint(sub.endpoint)) {
+      return { ok: false, status: 400, expired: true, error: 'Untrusted or invalid push endpoint' };
     }
 
     const bodyBytes = await encryptWebPushPayload(JSON.stringify(payload), sub.p256dh, sub.auth);

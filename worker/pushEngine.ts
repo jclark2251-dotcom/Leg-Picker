@@ -30,7 +30,7 @@ import type {
   WorkerPendingBet,
   WorkerUserNotificationPrefs,
 } from './types';
-import { sendWebPushNotification } from './webpush';
+import { isAllowedWebPushEndpoint, sendWebPushNotification } from './webpush';
 
 const ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba';
 const LOCK_TTL_MS = 90_000;
@@ -969,7 +969,7 @@ export async function runBackgroundNotificationsCycle(
             p256dh: String(s.data.p256dh || '').trim(),
             auth: String(s.data.auth || '').trim(),
           }))
-          .filter((s) => Boolean(s.endpoint.startsWith('https://') && s.p256dh && s.auth));
+          .filter((s) => Boolean(isAllowedWebPushEndpoint(s.endpoint) && s.p256dh && s.auth));
 
         if (!subs.length) {
           // Safety net: if user deleted all subscriptions in Firestore, clear stored credentials in D1 at flush
@@ -1352,7 +1352,7 @@ function normalizeTestSubscription(
   const endpoint = String(raw.endpoint || '').trim();
   const p256dh = String(raw.p256dh || '').trim();
   const auth = String(raw.auth || '').trim();
-  if (!endpoint.startsWith('https://') || !p256dh || !auth) return null;
+  if (!isAllowedWebPushEndpoint(endpoint) || !p256dh || !auth) return null;
   const subId = String(raw.subId || '').trim() || 'device_current';
   return { subId, ownerId: uid, endpoint, p256dh, auth };
 }
@@ -1384,7 +1384,7 @@ export async function resolveUserTestPushSubscriptions(params: {
       p256dh: String(s.data.p256dh || '').trim(),
       auth: String(s.data.auth || '').trim(),
     };
-    if (sub.endpoint.startsWith('https://') && sub.p256dh && sub.auth) {
+    if (isAllowedWebPushEndpoint(sub.endpoint) && sub.p256dh && sub.auth) {
       byEndpoint.set(sub.endpoint, sub);
     }
   }

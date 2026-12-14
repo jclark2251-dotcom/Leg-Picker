@@ -390,7 +390,7 @@
           "description": "HTTPS Web Push delivery endpoint URL.",
           "minLength": 10,
           "maxLength": 1000,
-          "pattern": "^https://"
+          "pattern": "^https://([a-z0-9-]+\\.)*(fcm\\.googleapis\\.com|android\\.apis\\.google\\.com|updates\\.push\\.services\\.mozilla\\.com|push\\.services\\.mozilla\\.com|notify\\.windows\\.com|push\\.apple\\.com|mozaws\\.net|push\\.api\\.opera\\.com|samsungapps\\.com|push\\.samsungosp\\.com)(/.*)?$"
         },
         "p256dh": {
           "type": "string",

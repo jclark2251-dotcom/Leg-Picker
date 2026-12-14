@@ -268,7 +268,11 @@ interface PushNotificationPayload {
 
 function safeAssetUrl(rawPath: string | undefined, fallbackPath: string): string {
   try {
-    return new URL(rawPath || fallbackPath, swSelf.location.origin).href;
+    const parsed = new URL(rawPath || fallbackPath, swSelf.location.origin);
+    if (parsed.origin !== swSelf.location.origin) {
+      return new URL(fallbackPath, swSelf.location.origin).href;
+    }
+    return parsed.href;
   } catch {
     return new URL(fallbackPath, swSelf.location.origin).href;
   }
@@ -458,7 +462,15 @@ swSelf.addEventListener('notificationclick', (event) => {
 
   const data = event.notification.data || {};
   const rawUrl = typeof data.url === 'string' && data.url ? data.url : '/?tab=bets';
-  const targetUrl = new URL(rawUrl, swSelf.location.origin).href;
+  let targetUrl = new URL('/?tab=bets', swSelf.location.origin).href;
+  try {
+    const parsed = new URL(rawUrl, swSelf.location.origin);
+    if (parsed.origin === swSelf.location.origin) {
+      targetUrl = parsed.href;
+    }
+  } catch {
+    // keep safe fallback
+  }
 
   event.waitUntil(
     (async () => {

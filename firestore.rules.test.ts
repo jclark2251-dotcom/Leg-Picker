@@ -158,4 +158,25 @@ export const DIRTY_DOZEN_PAYLOADS = [
     payload: { sentKeys: {}, playerStatuses: {} },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '16. Unverified email reading own user profile',
+    op: 'get',
+    path: '/users/userA',
+    auth: { uid: 'userA', email_verified: false },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '17. Untrusted arbitrary HTTPS endpoint injection on pushSubscriptions',
+    op: 'create',
+    path: '/users/userA/pushSubscriptions/sub_evil',
+    auth: { uid: 'userA', email_verified: true },
+    payload: {
+      ownerId: 'userA',
+      subId: 'sub_evil',
+      endpoint: 'https://internal.corp.example.com/hook',
+      p256dh: 'BOr7fakeKeyPaddingForUnitTestPayloadValidation123456',
+      auth: 'fakeAuthSecret123456',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

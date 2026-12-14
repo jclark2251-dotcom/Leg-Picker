@@ -8,7 +8,7 @@ const GAMELOG = 'https://site.web.api.espn.com/apis/common/v3/sports/basketball/
 const TZ = 'Australia/Sydney';
 const DIGEST_HOUR = 8;     // morning digest time (24h, Sydney time)
 const STREAK_MIN = 10;     // hot streaks: games in a row to count
-const RANGES = { PTS: [10, 25], AST: [2, 8], REB: [2, 8], '3PM': [1, 3] };
+const RANGES = { PTS: [10, 25], AST: [2, 8], REB: [2, 8], '3PM': [1, 3], BLK: [1, 3], STL: [1, 3] };
 
 const sh = n => { const s = SpreadsheetApp.getActiveSpreadsheet(); return s.getSheetByName(n) || s.insertSheet(n); };
 const out = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
@@ -74,7 +74,7 @@ function box(eid) {
     (st.athletes || []).forEach(a => {
       const x = a.stats || [];
       m[String(a.athlete.id)] = { dnp: !x.length, PTS: +x[ix('PTS')] || 0, AST: +x[ix('AST')] || 0, REB: +x[ix('REB')] || 0,
-        '3PM': parseInt(String(x[ix('3PT')]).split('-')[0]) || 0 };
+        '3PM': parseInt(String(x[ix('3PT')]).split('-')[0]) || 0, BLK: +x[ix('BLK')] || 0, STL: +x[ix('STL')] || 0 };
     });
   });
   return { done: t.completed === true || t.state === 'post', m: m };
@@ -125,7 +125,7 @@ function parseLog(j) {
   (j.seasonTypes || []).forEach(st => (st.categories || []).forEach(c => (c.events || []).forEach(e => {
     const s = e.stats || [], min = parseFloat(s[ix('MIN')]); if (!(min > 0)) return;
     m.push({ d: (ev[e.eventId] || {}).gameDate || '', MIN: min, PTS: +s[ix('PTS')] || 0, AST: +s[ix('AST')] || 0, REB: +s[ix('REB')] || 0,
-      '3PM': parseInt(String(s[ix('3PT')]).split('-')[0]) || 0 });
+      '3PM': parseInt(String(s[ix('3PT')]).split('-')[0]) || 0, BLK: +s[ix('BLK')] || 0, STL: +s[ix('STL')] || 0 });
   })));
   return m.sort((a, b) => b.d.localeCompare(a.d));
 }

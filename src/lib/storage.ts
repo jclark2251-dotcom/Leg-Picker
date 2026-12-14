@@ -60,15 +60,37 @@ export function setOddsApiKey(key: string): void {
   else safeRemove('oak');
 }
 
+export function isValidAppsScriptUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'script.google.com' || host === 'script.googleusercontent.com';
+  } catch {
+    return false;
+  }
+}
+
+export function isValidNtfyTopic(raw: string): boolean {
+  return /^[a-zA-Z0-9_\-]{3,128}$/.test(raw.trim());
+}
+
 export function getSheetConfig(): { u: string; t: string } {
-  return { u: safeGet('shu'), t: safeGet('sht') };
+  const u = safeGet('shu');
+  return { u: u && isValidAppsScriptUrl(u) ? u : '', t: safeGet('sht') };
 }
 
 export function setSheetConfig(url: string, token: string): void {
   const u = url.trim();
   const t = token.trim();
-  if (u) safeSet('shu', u);
-  else safeRemove('shu');
+  if (u) {
+    if (!isValidAppsScriptUrl(u)) {
+      throw new Error('Sheet URL must be an HTTPS script.google.com web app URL.');
+    }
+    safeSet('shu', u);
+  } else {
+    safeRemove('shu');
+  }
   if (t) safeSet('sht', t);
   else safeRemove('sht');
 }
@@ -123,13 +145,20 @@ export function setPhotosOn(on: boolean): void {
 }
 
 export function getNtfyTopic(): string {
-  return safeGet('ntfy');
+  const t = safeGet('ntfy');
+  return t && isValidNtfyTopic(t) ? t : '';
 }
 
 export function setNtfyTopic(topic: string): void {
   const t = topic.trim();
-  if (t) safeSet('ntfy', t);
-  else safeRemove('ntfy');
+  if (t) {
+    if (!isValidNtfyTopic(t)) {
+      throw new Error('ntfy topic must be 3–128 letters, numbers, underscores, or hyphens.');
+    }
+    safeSet('ntfy', t);
+  } else {
+    safeRemove('ntfy');
+  }
 }
 
 export function getThemeMode(): ThemeMode {

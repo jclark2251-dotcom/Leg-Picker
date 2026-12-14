@@ -496,7 +496,7 @@ function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): 
 
 export function buildAutoMultis(
   cands: CandidateLeg[],
-  desiredCount: number,
+  desiredCount: number | null | undefined,
   bets: SavedBet[],
   ins: InsightsResult | null
 ): { multis: MultiSlip[]; skippedCount: number } {
@@ -548,7 +548,10 @@ export function buildAutoMultis(
 
   let pool = strictPool.length >= 3 ? strictPool : fallbackPool;
 
-  const maxCount = Math.min(2, Math.max(1, desiredCount));
+  const maxCount =
+    typeof desiredCount === 'number' && Number.isFinite(desiredCount) && desiredCount > 0
+      ? Math.floor(desiredCount)
+      : Number.POSITIVE_INFINITY;
   const multis: MultiSlip[] = [];
   const batchPids = new Set<string>(usedTodayPids);
 
@@ -636,7 +639,12 @@ export function getWeekData(ws: string, allBets: SavedBet[]): WeekSummary {
 }
 
 export function buildBetsCsv(bets: SavedBet[]): string | null {
-  const q = (v: unknown) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+  const q = (v: unknown) => {
+    const raw = String(v == null ? '' : v);
+    const neutralized =
+      /^[=+\-@\t\r]/.test(raw) && !/^-\d+(\.\d+)?$/.test(raw) ? `'${raw}` : raw;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  };
   const rows: Array<Array<unknown>> = [
     ['Date', 'Game', 'Status', 'Stake', 'Odds', 'Profit', 'Player', 'Stat', 'Line', 'Leg odds', 'Leg result', 'Actual', 'Streak', 'Margin', 'Miss reason', 'Actual min'],
   ];

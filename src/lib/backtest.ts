@@ -679,7 +679,12 @@ export function aggregateBacktestResults(
 }
 
 export function buildBacktestCandidatesCsv(candidates: BacktestCandidate[]): string {
-  const q = (v: unknown) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`;
+  const q = (v: unknown) => {
+    const raw = String(v == null ? '' : v);
+    const neutralized =
+      /^[=+\-@\t\r]/.test(raw) && !/^-\d+(\.\d+)?$/.test(raw) ? `'${raw}` : raw;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  };
   const rows: Array<Array<unknown>> = [
     [
       'Date',

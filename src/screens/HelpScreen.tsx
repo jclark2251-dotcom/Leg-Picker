@@ -37,12 +37,13 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
               Tap <strong>Find legs</strong>. The page checks every player&apos;s recent games.
             </li>
             <li>
-              On <strong>Legs</strong>, tap <strong>Get odds</strong> or type Sportsbet&apos;s odds by hand. Leave
-              odds blank for legs Sportsbet doesn&apos;t offer.
+              On <strong>Legs</strong>, tap <strong>Get odds</strong> or type Sportsbet&apos;s odds by hand. It checks
+              exact lines first and automatically matches a <code>.5</code>-lower line (such as Over 6.5 for 7+) or
+              standard Over/Under player props when needed. Leave odds blank for legs Sportsbet doesn&apos;t offer.
             </li>
             <li>
-              Tap <strong>Build</strong> for automatic multis, or tap <strong>+ Add</strong> on legs and then{' '}
-              <strong>Build from my picks</strong>.
+              Tap <strong>Build</strong> to automatically create as many valid multis as possible, or tap{' '}
+              <strong>+ Add</strong> on legs (including across matchups) and then <strong>Build from my picks</strong>.
             </li>
             <li>
               Enter your stake and Sportsbet&apos;s real price, then tap <strong>Save this bet</strong>. Place the bet
@@ -65,8 +66,15 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
             For every player, the page checks his last 5 games, and his last 5 games with your out players missing. A leg
             only shows if he cleared the line in all of them.
           </p>
-          <p>Lines checked: points 10 to 25, assists 2 to 8, rebounds 2 to 8, threes 1 to 3.</p>
+          <p>
+            Lines checked: points 10 to 25, assists 2 to 8, rebounds 2 to 8, threes 1 to 3, blocks 1 to 3, and steals 1
+            to 3.
+          </p>
           <ul className="list-disc pl-5 space-y-1.5">
+            <li>
+              <strong>Streak 7+ vs Watch only (5–6):</strong> strong 7+ game streaks live on the main tab, while 5–6
+              game streaks sit under <strong>Watch only (5–6)</strong> so the list stays easy to scan.
+            </li>
             <li>
               <strong>Flag when fewer games:</strong> players with fewer games without your out players than this get a
               &quot;small sample&quot; tag instead of being hidden.
@@ -121,8 +129,9 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
             <>
               <p>
                 Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown. Live odds use
-                the free tier (500 credits per month) through the server&apos;s 10-minute shared cache, and prices fill
-                in for matching lines. You can still type or edit odds by hand.
+                the free tier (500 credits per month) through the server&apos;s 10-minute shared cache, checking your exact
+                line first, then any <code>.5</code>-lower line (such as Over 6.5 for 7+) and standard Over/Under player
+                props when alternate lines are unavailable. You can still type or edit odds by hand.
               </p>
               <ul className="list-disc pl-5 space-y-1.5">
                 <li>
@@ -130,8 +139,8 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
                   else&apos;s credits.
                 </li>
                 <li>
-                  Finding the game event list costs 0 credits; each stat market with legs costs 1 credit (up to 4 per
-                  game).
+                  Finding the game event list costs 0 credits; each stat market with legs costs 1 credit (up to 6 stat
+                  categories per game: PTS, AST, REB, 3PM, BLK, STL).
                 </li>
                 <li>
                   The 10-minute cache is still shared—if someone else just checked a game, everyone gets those prices
@@ -143,7 +152,9 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
           ) : (
             <p>
               Tap <strong>Get odds</strong> on the Legs screen and pick a bookmaker from the dropdown to fill in live
-              prices for matching lines. You can also type or edit Sportsbet odds by hand at any time.
+              prices. Exact lines are checked first, followed automatically by any <code>.5</code>-lower line (such as
+              Over 6.5 for 7+) or standard Over/Under player prop markets. You can also type or edit Sportsbet odds by
+              hand at any time.
             </p>
           )}
         </div>
@@ -156,17 +167,18 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
         </summary>
         <div className={bodyCls}>
           <p>
-            <strong>Automatic:</strong> choose 1 to 5 multis next to <strong>Build</strong>. Each gets 3 to 4 legs,
-            none under $1.20, aiming for $2.50 or more combined. The strongest legs go in first, and a longer streak
-            wins a close call.
+            <strong>Automatic:</strong> tap <strong>Build</strong> to automatically generate as many valid 3 to 4 leg
+            multis as possible without repeating players across slips—none under $1.20, aiming for $2.50 or more
+            combined. The strongest legs go in first, and a longer streak wins a close call.
           </p>
           <p>
             Players ruled out are skipped, and so are legs your history says to avoid (you can turn that off in
             Settings). After you have saved 3 bets, the target allows for Sportsbet&apos;s usual price cut.
           </p>
           <p>
-            <strong>Manual:</strong> tap <strong>+ Add</strong> on any legs, from any tab, then{' '}
-            <strong>Build from my picks</strong>. There are no limits, just warnings.
+            <strong>Manual &amp; multi-game slips:</strong> tap <strong>+ Add</strong> on any legs, from any tab, then{' '}
+            <strong>Build from my picks</strong>. Use <strong>Add from another game</strong> on the slip to combine legs
+            across different matchups. There are no limits, just warnings.
           </p>
           <p>
             On the slip, check the stake and type Sportsbet&apos;s actual price, then <strong>Save this bet</strong>.
@@ -212,11 +224,13 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
               hit, ❌ a miss, with the real number.
             </li>
             <li>
-              ⚪ means a player did not play, so Sportsbet usually removes the leg. Tap <strong>Edit</strong> and enter
-              the real odds.
+              ⚪ means a player did not play, or you can tap <strong>Scratch / Out</strong> (and <strong>Unvoid</strong>)
+              on any individual leg to adjust remaining odds automatically. If every leg is scratched/DNP, the bet settles
+              as <strong>Void (Refund)</strong>.
             </li>
             <li>
-              <strong>Won, Lost, Pending, Edit, Delete</strong> let you fix anything by hand.
+              <strong>Won, Lost, Pending, Edit, Share, Delete</strong> let you adjust odds or stake, export a slip image
+              or text summary, or manage saved bets anytime.
             </li>
           </ul>
         </div>
@@ -315,14 +329,20 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
 
       <details className={detailsCls}>
         <summary className={summaryCls}>
-          <span>Sync and export</span>
+          <span>Account, sync and export</span>
           <ChevronRight className="w-4 h-4 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
         </summary>
         <div className={bodyCls}>
           <ul className="list-disc pl-5 space-y-1.5">
             <li>
-              <strong>Cloud sync:</strong> sign in with Google in Settings (or the top-right Sign in button) to keep
-              your bets and preferences synced across devices.
+              <strong>Cloud sync &amp; Keep me signed in:</strong> sign in with Google in Settings (or top-right) to sync
+              your bets and preferences across devices. Keep <strong>Keep me signed in</strong> enabled to stay signed
+              in between visits, or turn it off to sign out when the browser tab closes.
+            </li>
+            <li>
+              <strong>Biometric app lock (optional):</strong> enable Face ID, Touch ID, or device passkey lock in
+              Settings with <strong>Require when opening app</strong>, <strong>Auto-lock after leaving app</strong>, or{' '}
+              <strong>Lock app now</strong>.
             </li>
             <li>
               <strong>Export bets (CSV):</strong> download your saved bets and leg results for a spreadsheet in Settings.

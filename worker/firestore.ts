@@ -288,10 +288,9 @@ export async function updateUserOddsApiKeyWithIdToken(
   });
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
     throw new FirestoreHttpError(
       res.status,
-      `Firestore update oddsApiKey failed (${res.status}): ${errText.slice(0, 200)}`
+      `Firestore update oddsApiKey failed (${res.status})`
     );
   }
 }
@@ -610,10 +609,9 @@ export async function commitBetSettlementsWithIdToken(
   });
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
     throw new FirestoreHttpError(
       res.status,
-      `Firestore commit settlement failed (${res.status}): ${errText.slice(0, 200)}`
+      `Firestore commit settlement failed (${res.status})`
     );
   }
 }
@@ -707,7 +705,7 @@ export async function verifyFirebaseIdToken(
   return {
     uid: payload.sub,
     email: payload.email,
-    emailVerified: payload.email_verified !== false,
+    emailVerified: payload.email_verified === true,
     expMs: payload.exp * 1000,
   };
 }

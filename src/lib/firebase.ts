@@ -773,6 +773,33 @@ export interface PushSubscriptionInput {
   userAgent: string;
 }
 
+const TRUSTED_WEB_PUSH_HOSTS = [
+  'fcm.googleapis.com',
+  'android.apis.google.com',
+  'updates.push.services.mozilla.com',
+  'push.services.mozilla.com',
+  'notify.windows.com',
+  'push.apple.com',
+  'mozaws.net',
+  'push.api.opera.com',
+  'samsungapps.com',
+  'push.samsungosp.com',
+] as const;
+
+function isAllowedPushEndpointClient(rawUrl: string): boolean {
+  try {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed || trimmed.length > 1000) return false;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname.toLowerCase();
+    return TRUSTED_WEB_PUSH_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
 export async function savePushSubscriptionToCloud(
   uid: string,
   input: PushSubscriptionInput
@@ -784,6 +811,9 @@ export async function savePushSubscriptionToCloud(
   const path = `users/${uid}/pushSubscriptions/${subId}`;
   const ref = doc(db, 'users', uid, 'pushSubscriptions', subId);
   const endpoint = String(input.endpoint || '').trim().slice(0, 1000);
+  if (!isAllowedPushEndpointClient(endpoint)) {
+    throw new Error('Untrusted or invalid Web Push endpoint');
+  }
   const p256dh = String(input.p256dh || '').trim().slice(0, 200);
   const authKey = String(input.auth || '').trim().slice(0, 100);
   const platform = String(input.platform || 'web').trim().slice(0, 20) || 'web';

@@ -483,6 +483,34 @@ interface AuthedRequest extends Request {
   idToken?: string;
 }
 
+const rateLimitBuckets = new Map<string, number[]>();
+
+function createRateLimiter(bucket: string, maxRequests: number, windowMs: number) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const key = `${bucket}:${req.uid || req.ip || 'anon'}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const prev = rateLimitBuckets.get(key) || [];
+    const recent = prev.filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      rateLimitBuckets.set(key, recent);
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(windowMs / 1000))));
+      res.status(429).json({ error: 'Too many requests — please wait a moment and try again.' });
+      return;
+    }
+    recent.push(now);
+    rateLimitBuckets.set(key, recent);
+    if (rateLimitBuckets.size > 2000) {
+      for (const [k, list] of rateLimitBuckets.entries()) {
+        if (!list.length || list[list.length - 1] <= cutoff) {
+          rateLimitBuckets.delete(k);
+        }
+      }
+    }
+    next();
+  };
+}
+
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
@@ -499,8 +527,12 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     const decoded = await getAuth().verifyIdToken(token);
     req.uid = decoded.uid;
     req.email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
-    req.emailVerified = decoded.email_verified !== false;
+    req.emailVerified = decoded.email_verified === true;
     req.idToken = token;
+    if (!req.emailVerified) {
+      res.status(403).json({ error: 'Verified email required' });
+      return;
+    }
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired auth token' });
@@ -1201,20 +1233,88 @@ function cleanServerPrice(v: unknown): number | null {
   return v;
 }
 
+const ALLOWED_STAT_KEYS = new Set<StatKey>(['PTS', 'AST', 'REB', '3PM', 'BLK', 'STL']);
+const ALLOWED_MISS_REASONS = new Set<ShadowLegLog['missReason']>([
+  'low_minutes',
+  'blowout',
+  'foul_trouble',
+  'close_miss',
+  'just_missed',
+]);
+
+function sanitizeNumArray(arr: unknown, maxLen: number): number[] {
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .slice(0, maxLen)
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v));
+}
+
 function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
   const odds = cleanServerPrice(raw.odds);
   const priceAtBuild = cleanServerPrice(raw.priceAtBuild) ?? undefined;
   const closingPrice = cleanServerPrice(raw.closingPrice) ?? undefined;
-  let offered = raw.offered;
+  let offered = typeof raw.offered === 'boolean' ? raw.offered : undefined;
   if (odds != null || priceAtBuild != null || closingPrice != null) {
     offered = true;
   }
+  const stat: StatKey = ALLOWED_STAT_KEYS.has(raw.stat) ? raw.stat : 'PTS';
+  const resVal: boolean | 'void' | null | undefined =
+    raw.res === true || raw.res === false || raw.res === 'void' || raw.res === null
+      ? raw.res
+      : undefined;
+  const missReason =
+    raw.missReason && ALLOWED_MISS_REASONS.has(raw.missReason) ? raw.missReason : undefined;
+
   return {
-    ...raw,
+    id: String(raw.id || '').slice(0, 120),
+    pid: String(raw.pid || '').slice(0, 40),
+    name: String(raw.name || '').slice(0, 80),
+    team: String(raw.team || '').slice(0, 16),
+    stat,
+    line: Number.isFinite(Number(raw.line)) ? Math.max(0, Number(raw.line)) : 0,
     odds,
+    offered,
     priceAtBuild,
     closingPrice,
-    offered,
+    bookmaker: typeof raw.bookmaker === 'string' ? raw.bookmaker.slice(0, 40) : undefined,
+    implied: typeof raw.implied === 'number' && Number.isFinite(raw.implied) ? raw.implied : undefined,
+    closingImplied:
+      typeof raw.closingImplied === 'number' && Number.isFinite(raw.closingImplied)
+        ? raw.closingImplied
+        : undefined,
+    edge: typeof raw.edge === 'number' && Number.isFinite(raw.edge) ? raw.edge : undefined,
+    clv: typeof raw.clv === 'number' && Number.isFinite(raw.clv) ? raw.clv : undefined,
+    streak: Number.isFinite(Number(raw.streak)) ? Math.max(0, Math.round(Number(raw.streak))) : 0,
+    last5: sanitizeNumArray(raw.last5, 10),
+    last10: sanitizeNumArray(raw.last10, 15),
+    withoutValues: sanitizeNumArray(raw.withoutValues, 15),
+    avgMin5: Number.isFinite(Number(raw.avgMin5)) ? Number(raw.avgMin5) : 0,
+    spread: typeof raw.spread === 'number' && Number.isFinite(raw.spread) ? raw.spread : null,
+    b2b: Boolean(raw.b2b),
+    oppDef: typeof raw.oppDef === 'number' && Number.isFinite(raw.oppDef) ? raw.oppDef : null,
+    outPlayers: Array.isArray(raw.outPlayers)
+      ? raw.outPlayers.slice(0, 15).map((p) => String(p || '').slice(0, 60))
+      : [],
+    hoursToTip: Number.isFinite(Number(raw.hoursToTip)) ? Number(raw.hoursToTip) : 0,
+    avgDivLine: Number.isFinite(Number(raw.avgDivLine)) ? Number(raw.avgDivLine) : 0,
+    game: String(raw.game || '').slice(0, 80),
+    eid: String(raw.eid || '').slice(0, 40),
+    start: String(raw.start || '').slice(0, 40),
+    res: resVal,
+    act: typeof raw.act === 'number' && Number.isFinite(raw.act) ? raw.act : null,
+    settled: Boolean(raw.settled),
+    missReason,
+    actMin: typeof raw.actMin === 'number' && Number.isFinite(raw.actMin) ? raw.actMin : undefined,
+    fouls: typeof raw.fouls === 'number' && Number.isFinite(raw.fouls) ? raw.fouls : undefined,
+    gameMargin:
+      typeof raw.gameMargin === 'number' && Number.isFinite(raw.gameMargin)
+        ? raw.gameMargin
+        : undefined,
+    createdAt:
+      Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0
+        ? Math.min(Date.now() + 86_400_000, Number(raw.createdAt))
+        : Date.now(),
   };
 }
 
@@ -2091,7 +2191,18 @@ async function startServer(): Promise<void> {
   startSchedulers();
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -2142,7 +2253,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, unregistered: true, previewOnly: true });
   });
 
-  app.post('/api/push/test', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/push/test', requireAuth, createRateLimiter('push-test', 12, 60_000), async (req: AuthedRequest, res: Response) => {
     const uid = req.uid;
     if (!uid) {
       res.status(401).json({ error: 'Authentication required' });
@@ -2246,14 +2357,12 @@ async function startServer(): Promise<void> {
         delaySeconds: 0,
         ...result,
       });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Push test failed',
-      });
+    } catch {
+      res.status(500).json({ error: 'Push test failed' });
     }
   });
 
-  app.post('/api/push/send', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/push/send', requireAuth, createRateLimiter('push-send', 60, 60_000), async (req: AuthedRequest, res: Response) => {
     const uid = req.uid;
     if (!uid) {
       res.status(401).json({ error: 'Authentication required' });
@@ -2381,10 +2490,8 @@ async function startServer(): Promise<void> {
         idToken: req.idToken,
       });
       res.json({ ok: true, deduped: false, ...result });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Push dispatch failed',
-      });
+    } catch {
+      res.status(500).json({ error: 'Push dispatch failed' });
     }
   });
 
@@ -2398,7 +2505,7 @@ async function startServer(): Promise<void> {
     res.json({
       today,
       days: cacheState.metrics,
-      isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified !== false),
+      isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true),
       oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
       dailyOddsBudget: {
         limit,
@@ -2426,7 +2533,7 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/live/odds/budget', requireAuth, (req: AuthedRequest, res: Response) => {
-    if (!isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified !== false)) {
+    if (!isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true)) {
       res.status(403).json({ error: 'Admin access required' });
       return;
     }
@@ -2465,11 +2572,11 @@ async function startServer(): Promise<void> {
     res.json({
       configured: Boolean(resolved.apiKey),
       quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
-      isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified !== false),
+      isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true),
     });
   });
 
-  app.post('/api/live/odds/key', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/live/odds/key', requireAuth, createRateLimiter('odds-key', 10, 60_000), async (req: AuthedRequest, res: Response) => {
     const uid = req.uid;
     const idToken = req.idToken;
     if (!uid || !idToken) {
@@ -2539,12 +2646,12 @@ async function startServer(): Promise<void> {
         configured: true,
         quota: getQuotaForKey(keyId, 'personal', keyLast4),
       });
-    } catch (e) {
-      res.status(500).json({ error: (e as Error).message || 'Failed to save Odds API key' });
+    } catch {
+      res.status(500).json({ error: 'Failed to save Odds API key' });
     }
   });
 
-  app.delete('/api/live/odds/key', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.delete('/api/live/odds/key', requireAuth, createRateLimiter('odds-key-del', 10, 60_000), async (req: AuthedRequest, res: Response) => {
     const uid = req.uid;
     const idToken = req.idToken;
     if (!uid || !idToken) {
@@ -2566,12 +2673,12 @@ async function startServer(): Promise<void> {
         configured: Boolean(fallback.apiKey),
         quota: getQuotaForKey(fallback.keyId, fallback.keyScope, fallback.keyLast4),
       });
-    } catch (e) {
-      res.status(500).json({ error: (e as Error).message || 'Failed to remove Odds API key' });
+    } catch {
+      res.status(500).json({ error: 'Failed to remove Odds API key' });
     }
   });
 
-  app.get('/api/live/odds', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.get('/api/live/odds', requireAuth, createRateLimiter('live-odds', 30, 60_000), async (req: AuthedRequest, res: Response) => {
     const home = typeof req.query.home === 'string' ? req.query.home.trim() : '';
     const away = typeof req.query.away === 'string' ? req.query.away.trim() : '';
     const eid = typeof req.query.eid === 'string' && isValidEid(req.query.eid) ? req.query.eid : undefined;
@@ -2621,7 +2728,7 @@ async function startServer(): Promise<void> {
     res.json({ snapshots });
   });
 
-  app.post('/api/research/sync', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/research/sync', requireAuth, createRateLimiter('research-sync', 30, 60_000), async (req: AuthedRequest, res: Response) => {
     const body = (req.body || {}) as {
       watchedGames?: Array<{
         eid?: string;
@@ -2636,23 +2743,36 @@ async function startServer(): Promise<void> {
       shadowLogs?: ShadowLegLog[];
     };
 
+    const isCallerAdmin = isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true);
     const now = Date.now();
     for (const g of (body.watchedGames || []).slice(0, 40)) {
       if (!g?.eid || !isValidEid(g.eid)) continue;
       const prev = cacheState.watchedGames[g.eid];
       const allowedSet = new Set<string>(ALLOWED_ODDS_MARKETS);
       const markets = (g.markets || []).filter((m): m is AllowedOddsMarket => allowedSet.has(m));
+      const canSetOwner = !prev?.ownerUid || prev.ownerUid === req.uid || isCallerAdmin;
+      const mergedMarkets = prev?.markets?.length
+        ? Array.from(new Set([...prev.markets, ...markets]))
+        : markets.length
+          ? markets
+          : [...ALLOWED_ODDS_MARKETS];
       cacheState.watchedGames[g.eid] = {
         eid: g.eid,
-        game: String(g.game || prev?.game || '').slice(0, 80),
-        start: String(g.start || prev?.start || '').slice(0, 40),
-        home: g.home ? String(g.home).slice(0, 60) : prev?.home,
-        away: g.away ? String(g.away).slice(0, 60) : prev?.away,
-        pendingBetsCount: Math.max(0, Math.round(Number(g.pendingBetsCount) || 0)),
-        shadowLegsCount: Math.max(0, Math.round(Number(g.shadowLegsCount) || 0)),
-        markets: markets.length ? markets : prev?.markets || [...ALLOWED_ODDS_MARKETS],
-        ownerUid: req.uid || prev?.ownerUid,
-        ownerEmail: req.email || prev?.ownerEmail,
+        game: String(prev?.game || g.game || '').slice(0, 80),
+        start: String(prev?.start || g.start || '').slice(0, 40),
+        home: prev?.home || (g.home ? String(g.home).slice(0, 60) : undefined),
+        away: prev?.away || (g.away ? String(g.away).slice(0, 60) : undefined),
+        pendingBetsCount: Math.max(
+          prev?.pendingBetsCount || 0,
+          Math.max(0, Math.min(500, Math.round(Number(g.pendingBetsCount) || 0)))
+        ),
+        shadowLegsCount: Math.max(
+          prev?.shadowLegsCount || 0,
+          Math.max(0, Math.min(2000, Math.round(Number(g.shadowLegsCount) || 0)))
+        ),
+        markets: mergedMarkets,
+        ownerUid: canSetOwner ? req.uid || prev?.ownerUid : prev?.ownerUid,
+        ownerEmail: canSetOwner ? req.email || prev?.ownerEmail : prev?.ownerEmail,
         updatedAt: now,
       };
     }
@@ -2661,16 +2781,21 @@ async function startServer(): Promise<void> {
     const syncedLogIds: string[] = [];
     const overdueCandidateEids = new Set<string>();
     for (const rawLog of (body.shadowLogs || []).slice(-1000)) {
-      if (!rawLog || typeof rawLog.id !== 'string' || !rawLog.id) continue;
+      if (!rawLog || typeof rawLog.id !== 'string' || !rawLog.id.trim() || rawLog.id.length > 120) {
+        continue;
+      }
       const l = sanitizeServerShadowLog(rawLog);
       syncedLogIds.push(l.id);
       const existing = cacheState.shadowLogs[l.id];
+      if (existing && existing.settled && !isCallerAdmin) {
+        // Non-admin clients cannot overwrite already settled server records
+        continue;
+      }
       const merged: ShadowLegLog = existing
         ? {
             ...existing,
-            ...l,
             odds: l.odds ?? existing.odds ?? null,
-            priceAtBuild: cleanServerPrice(l.priceAtBuild) ?? cleanServerPrice(existing.priceAtBuild) ?? undefined,
+            priceAtBuild: cleanServerPrice(existing.priceAtBuild) ?? cleanServerPrice(l.priceAtBuild) ?? undefined,
             closingPrice: cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
             offered:
               existing.offered === true || l.offered === true
@@ -2678,7 +2803,7 @@ async function startServer(): Promise<void> {
                 : existing.offered === false || l.offered === false
                   ? false
                   : undefined,
-            bookmaker: l.bookmaker || existing.bookmaker,
+            bookmaker: existing.bookmaker || l.bookmaker,
             clv: existing.clv ?? l.clv,
             closingImplied: existing.closingImplied ?? l.closingImplied,
           }
@@ -2723,7 +2848,11 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, updatedShadowLogs });
   });
 
-  app.get('/api/research', requireAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/research', requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true)) {
+      res.status(403).json({ error: 'Admin access required' });
+      return;
+    }
     try {
       const today = auDay();
       if (!cacheState.researchDoc || (cacheState.lastResearchDay !== today && Object.keys(cacheState.seasonLogs).length >= 20)) {
@@ -2733,21 +2862,29 @@ async function startServer(): Promise<void> {
       }
       refreshResearchPricesOnly();
       res.json({ doc: cacheState.researchDoc });
-    } catch (e) {
-      res.status(502).json({ error: (e as Error).message || 'Failed to load research aggregate' });
+    } catch {
+      res.status(502).json({ error: 'Failed to load research aggregate' });
     }
   });
 
-  app.post('/api/research/run', requireAuth, async (_req: AuthedRequest, res: Response) => {
+  app.post('/api/research/run', requireAuth, createRateLimiter('research-run', 6, 3600_000), async (req: AuthedRequest, res: Response) => {
+    if (!isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true)) {
+      res.status(403).json({ error: 'Admin access required' });
+      return;
+    }
     try {
       const doc = await runDailyBacktestJob(false);
       res.json({ doc });
-    } catch (e) {
-      res.status(502).json({ error: (e as Error).message || 'Failed to run backtest batch job' });
+    } catch {
+      res.status(502).json({ error: 'Failed to run backtest batch job' });
     }
   });
 
-  app.get('/api/research/export.csv', requireAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/research/export.csv', requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true)) {
+      res.status(403).json({ error: 'Admin access required' });
+      return;
+    }
     try {
       if (!cacheState.researchCandidates.length && !cacheState.researchDoc) {
         await runDailyBacktestJob(false);
@@ -2756,8 +2893,8 @@ async function startServer(): Promise<void> {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="leg-picker-backtest-${auDay()}.csv"`);
       res.send(csv);
-    } catch (e) {
-      res.status(502).json({ error: (e as Error).message || 'Failed to export CSV' });
+    } catch {
+      res.status(502).json({ error: 'Failed to export CSV' });
     }
   });
 
@@ -2771,8 +2908,8 @@ async function startServer(): Promise<void> {
     try {
       const result = await fetchGamesForDayServer(day, forceRefresh);
       res.json(result);
-    } catch (e) {
-      res.status(502).json({ error: (e as Error).message || 'Failed to fetch scoreboard' });
+    } catch {
+      res.status(502).json({ error: 'Failed to fetch scoreboard' });
     }
   });
 
@@ -2790,12 +2927,12 @@ async function startServer(): Promise<void> {
     try {
       const result = await getTeamDayServer(day, teamId, { forceRefresh, abbr, name });
       res.json(result);
-    } catch (e) {
-      res.status(502).json({ error: (e as Error).message || 'Failed to load teamDay' });
+    } catch {
+      res.status(502).json({ error: 'Failed to load teamDay' });
     }
   });
 
-  app.post('/api/cache/team-day', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/cache/team-day', requireAuth, createRateLimiter('team-day-write', 60, 60_000), (req: AuthedRequest, res: Response) => {
     const body = req.body as Partial<TeamDayDoc> | undefined;
     if (!body || !isValidDay(body.day) || !isValidTeamId(body.teamId) || !teamDayHasDefensiveStats(body as TeamDayDoc)) {
       res.status(400).json({ error: 'Invalid teamDay payload or missing defensive stats' });
@@ -2803,31 +2940,39 @@ async function startServer(): Promise<void> {
     }
     const docId = `${body.day}_${body.teamId}`;
     const existing = cacheState.teamDay[docId];
-    const incomingUpdated = Number(body.updatedAt) || Date.now();
+    const now = Date.now();
+    const rawUpdated = Number(body.updatedAt);
+    const incomingUpdated =
+      Number.isFinite(rawUpdated) && rawUpdated > 0
+        ? Math.min(now, Math.max(now - TEAM_DAY_TTL_MS, rawUpdated))
+        : now;
     if (!existing || incomingUpdated > existing.updatedAt) {
       const safeRoster: PlayerInfo[] = Array.isArray(body.roster)
-        ? body.roster.slice(0, 30).map((p) => ({
-            id: String(p?.id || '').slice(0, 30),
-            name: String(p?.name || '').slice(0, 60),
-            st: String(p?.st || '').slice(0, 40),
-          }))
+        ? body.roster
+            .slice(0, 30)
+            .filter((p) => p && /^[a-zA-Z0-9_\-]{1,30}$/.test(String(p.id || '')))
+            .map((p) => ({
+              id: String(p.id).slice(0, 30),
+              name: String(p.name || '').slice(0, 60),
+              st: String(p.st || '').slice(0, 40),
+            }))
         : [];
       const safeGamelogs: Record<string, GameLogEntry[]> = {};
       if (body.gamelogs && typeof body.gamelogs === 'object') {
         for (const [pid, arr] of Object.entries(body.gamelogs).slice(0, 30)) {
-          const cleanPid = String(pid || '').slice(0, 30);
-          if (!cleanPid || !Array.isArray(arr)) continue;
+          const cleanPid = String(pid || '').trim();
+          if (!/^[a-zA-Z0-9_\-]{1,30}$/.test(cleanPid) || !Array.isArray(arr)) continue;
           safeGamelogs[cleanPid] = arr.slice(0, 25).map((g) => ({
             id: String(g?.id || '').slice(0, 30),
             d: String(g?.d || '').slice(0, 40),
-            MIN: Number(g?.MIN) || 0,
-            PTS: Number(g?.PTS) || 0,
-            AST: Number(g?.AST) || 0,
-            REB: Number(g?.REB) || 0,
-            '3PM': Number(g?.['3PM']) || 0,
-            BLK: Number(g?.BLK) || 0,
-            STL: Number(g?.STL) || 0,
-            PF: g?.PF != null ? Number(g.PF) || 0 : undefined,
+            MIN: Number.isFinite(Number(g?.MIN)) ? Number(g?.MIN) : 0,
+            PTS: Number.isFinite(Number(g?.PTS)) ? Number(g?.PTS) : 0,
+            AST: Number.isFinite(Number(g?.AST)) ? Number(g?.AST) : 0,
+            REB: Number.isFinite(Number(g?.REB)) ? Number(g?.REB) : 0,
+            '3PM': Number.isFinite(Number(g?.['3PM'])) ? Number(g?.['3PM']) : 0,
+            BLK: Number.isFinite(Number(g?.BLK)) ? Number(g?.BLK) : 0,
+            STL: Number.isFinite(Number(g?.STL)) ? Number(g?.STL) : 0,
+            PF: g?.PF != null && Number.isFinite(Number(g.PF)) ? Number(g.PF) : undefined,
             homeAway: g?.homeAway === 'home' || g?.homeAway === 'away' ? g.homeAway : undefined,
             oppId: g?.oppId ? String(g.oppId).slice(0, 20) : undefined,
             oppAbbr: g?.oppAbbr ? String(g.oppAbbr).slice(0, 10) : undefined,

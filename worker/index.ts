@@ -30,6 +30,7 @@ import {
   sendTestPushToSubscriptions,
   type TestSubscriptionInput,
 } from './pushEngine';
+import { isAllowedWebPushEndpoint } from './webpush';
 import type {
   PushMessagePayload,
   PushSubscriptionDoc,
@@ -115,6 +116,9 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
     },
   });
 }
@@ -171,6 +175,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         const body = await readJsonBodySafe<{ uid?: unknown; refreshToken?: unknown }>(request);
 
         if (body.uid !== undefined && String(body.uid) !== decoded.uid) {
@@ -209,7 +216,10 @@ export default {
         const status = /token|issuer|audience|expired|signature|malformed/i.test(message)
           ? 401
           : 500;
-        return jsonResponse({ error: status === 401 ? 'Invalid or expired auth token' : message }, status);
+        return jsonResponse(
+          { error: status === 401 ? 'Invalid or expired auth token' : 'Push registration failed' },
+          status
+        );
       }
     }
 
@@ -222,6 +232,9 @@ export default {
         const projectId = getExpectedFirebaseProjectId(env);
         const databaseId = getExpectedFirebaseDatabaseId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         const body = await readJsonBodySafe<{
           uid?: unknown;
           subId?: unknown;
@@ -255,7 +268,7 @@ export default {
             const remaining = subDocs.filter((s) => {
               if (subId && s.id === subId) return false;
               const ep = String(s.data.endpoint || '').trim();
-              return ep.startsWith('https://');
+              return isAllowedWebPushEndpoint(ep);
             });
             if (remaining.length > 0) {
               return jsonResponse({
@@ -276,7 +289,10 @@ export default {
         const status = /token|issuer|audience|expired|signature|malformed/i.test(message)
           ? 401
           : 500;
-        return jsonResponse({ error: status === 401 ? 'Invalid or expired auth token' : message }, status);
+        return jsonResponse(
+          { error: status === 401 ? 'Invalid or expired auth token' : 'Push unregistration failed' },
+          status
+        );
       }
     }
 
@@ -288,6 +304,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         if (!getVapidConfig(env)) {
           return jsonResponse(
             { error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets' },
@@ -381,7 +400,10 @@ export default {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Push test failed';
         const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
-        return jsonResponse({ error: message }, status);
+        return jsonResponse(
+          { error: status === 401 ? 'Invalid or expired auth token' : 'Push test failed' },
+          status
+        );
       }
     }
 
@@ -393,6 +415,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         if (env.PUSH_TEST_SCHEDULER) {
           const doId = env.PUSH_TEST_SCHEDULER.idFromName(decoded.uid);
           const stub = env.PUSH_TEST_SCHEDULER.get(doId);
@@ -402,7 +427,12 @@ export default {
         }
         return jsonResponse({ ok: true, lastResult: null });
       } catch (err) {
-        return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to fetch test status' }, 500);
+        const message = err instanceof Error ? err.message : 'Failed to fetch test status';
+        const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
+        return jsonResponse(
+          { error: status === 401 ? 'Invalid or expired auth token' : 'Failed to fetch test status' },
+          status
+        );
       }
     }
 
@@ -414,6 +444,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         if (!getVapidConfig(env)) {
           return jsonResponse(
             { error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets' },
@@ -536,7 +569,10 @@ export default {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Push dispatch failed';
         const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
-        return jsonResponse({ error: message }, status);
+        return jsonResponse(
+          { error: status === 401 ? 'Invalid or expired auth token' : 'Push dispatch failed' },
+          status
+        );
       }
     }
 
@@ -561,6 +597,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         const resolved = await resolveUserOddsKeyWorker(env, {
           uid: decoded.uid,
           email: decoded.email,
@@ -582,12 +621,15 @@ export default {
       if (!idToken) {
         return jsonResponse({ error: 'Authentication required' }, 401);
       }
-      let decoded: { uid: string; email?: string; expMs: number };
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         decoded = await verifyFirebaseIdToken(idToken, projectId);
       } catch {
         return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
       }
 
       const body = await readJsonBodySafe<{ apiKey?: unknown }>(request);
@@ -603,10 +645,7 @@ export default {
         if (err instanceof OddsWorkerError) {
           return jsonResponse({ error: err.message, quota: err.quota }, err.status);
         }
-        return jsonResponse(
-          { error: err instanceof Error ? err.message : 'Failed to save Odds API key' },
-          500
-        );
+        return jsonResponse({ error: 'Failed to save Odds API key' }, 500);
       }
     }
 
@@ -615,12 +654,15 @@ export default {
       if (!idToken) {
         return jsonResponse({ error: 'Authentication required' }, 401);
       }
-      let decoded: { uid: string; email?: string; expMs: number };
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         decoded = await verifyFirebaseIdToken(idToken, projectId);
       } catch {
         return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
       }
 
       try {
@@ -630,11 +672,8 @@ export default {
           idToken,
         });
         return jsonResponse({ ok: true, ...result });
-      } catch (err) {
-        return jsonResponse(
-          { error: err instanceof Error ? err.message : 'Failed to remove Odds API key' },
-          500
-        );
+      } catch {
+        return jsonResponse({ error: 'Failed to remove Odds API key' }, 500);
       }
     }
 
@@ -643,12 +682,15 @@ export default {
       if (!idToken) {
         return jsonResponse({ error: 'Authentication required' }, 401);
       }
-      let decoded: { uid: string; email?: string; expMs: number };
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         decoded = await verifyFirebaseIdToken(idToken, projectId);
       } catch {
         return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
       }
 
       const home = (url.searchParams.get('home') || '').trim();
@@ -671,10 +713,7 @@ export default {
         if (err instanceof OddsWorkerError) {
           return jsonResponse({ error: err.message, quota: err.quota }, err.status);
         }
-        return jsonResponse(
-          { error: err instanceof Error ? err.message : 'Failed to fetch odds' },
-          502
-        );
+        return jsonResponse({ error: 'Failed to fetch odds' }, 502);
       }
     }
 
@@ -686,6 +725,9 @@ export default {
       try {
         const projectId = getExpectedFirebaseProjectId(env);
         const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!decoded.emailVerified) {
+          return jsonResponse({ error: 'Verified email required' }, 403);
+        }
         const resolved = await resolveUserOddsKeyWorker(env, {
           uid: decoded.uid,
           email: decoded.email,

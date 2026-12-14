@@ -968,7 +968,6 @@ export default function App() {
   const [newOuts, setNewOuts] = useState<string[]>([]);
 
   // Multi Slip Sheet
-  const [numMultis, setNumMultis] = useState<number>(1);
   const [slipOpen, setSlipOpen] = useState<boolean>(false);
   const [slipMultis, setSlipMultis] = useState<MultiSlip[]>([]);
   const [slipReqCount, setSlipReqCount] = useState<number>(1);
@@ -1061,9 +1060,11 @@ export default function App() {
       }
       if (data.url) {
         try {
-          const parsedUrl = new URL(data.url);
-          applyDeepLink(parsedUrl.search);
-          if (parsedUrl.searchParams.get('tab') === 'home') return;
+          const parsedUrl = new URL(data.url, window.location.origin);
+          if (parsedUrl.origin === window.location.origin) {
+            applyDeepLink(parsedUrl.search);
+            if (parsedUrl.searchParams.get('tab') === 'home') return;
+          }
         } catch {
           // ignore invalid url
         }
@@ -1619,9 +1620,9 @@ export default function App() {
   const currentInsights = useMemo(() => computeInsights(activeBets), [activeBets]);
 
   const handleBuildAuto = () => {
-    const { multis, skippedCount } = buildAutoMultis(cands, numMultis, activeBets, currentInsights);
+    const { multis, skippedCount } = buildAutoMultis(cands, null, activeBets, currentInsights);
     setSlipMultis(multis);
-    setSlipReqCount(numMultis);
+    setSlipReqCount(multis.length);
     setSlipSkipped(skippedCount);
     setSlipOpen(true);
   };
@@ -3063,18 +3064,6 @@ export default function App() {
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 font-mono-num">
               {pricedCount} priced
             </span>
-            <select
-              value={numMultis}
-              onChange={(e) => setNumMultis(Number(e.target.value))}
-              aria-label="Number of multis"
-              className="h-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b0e14] px-2.5 text-sm font-medium text-slate-900 dark:text-white"
-            >
-              {[1, 2, 3, 4, 5].map((n) => (
-                <option key={n} value={n}>
-                  {n} multi{n > 1 ? 's' : ''}
-                </option>
-              ))}
-            </select>
             <button
               onClick={handleBuildAuto}
               className="flex-1 max-w-xs min-h-[44px] rounded-xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-base shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98] transition-transform"
@@ -3163,10 +3152,15 @@ export default function App() {
         modal={modal}
         onClose={() => setModal({ type: 'none' })}
         onSaveSheet={(url, token) => {
-          setSheetConfig(url, token);
-          setSheetConnected(Boolean(url.trim()));
-          persistProfilePatch({ sheetUrl: url.trim(), sheetToken: token.trim() });
-          void syncNow(false);
+          try {
+            setSheetConfig(url, token);
+            const cleanUrl = url.trim();
+            setSheetConnected(Boolean(cleanUrl));
+            persistProfilePatch({ sheetUrl: cleanUrl, sheetToken: token.trim() });
+            void syncNow(false);
+          } catch (e) {
+            showToast((e as Error).message || 'Invalid Google Sheet URL');
+          }
         }}
         onSaveBankroll={(amount) => {
           setStartingBankroll(amount);
@@ -3181,16 +3175,21 @@ export default function App() {
           persistProfilePatch({ stakePct: nextPct });
         }}
         onSaveNtfy={async (topic) => {
-          setNtfyTopic(topic);
-          setNtfySaved(Boolean(topic.trim()));
-          persistProfilePatch({ ntfyTopic: topic.trim() });
-          if (topic.trim()) {
-            try {
-              await sendNtfyTest(topic.trim());
-              setSyncMsg('Test alert sent. Check your phone.');
-            } catch (e) {
-              showToast(`Could not send the test: ${(e as Error).message}`);
+          try {
+            setNtfyTopic(topic);
+            const cleanTopic = topic.trim();
+            setNtfySaved(Boolean(cleanTopic));
+            persistProfilePatch({ ntfyTopic: cleanTopic });
+            if (cleanTopic) {
+              try {
+                await sendNtfyTest(cleanTopic);
+                setSyncMsg('Test alert sent. Check your phone.');
+              } catch (e) {
+                showToast(`Could not send the test: ${(e as Error).message}`);
+              }
             }
+          } catch (e) {
+            showToast((e as Error).message || 'Invalid ntfy topic');
           }
         }}
         onSaveEditBet={(id, stake, odds) => {
@@ -3206,10 +3205,89 @@ export default function App() {
         }}
         onRestoreBackup={(json) => {
           try {
-            const parsed = JSON.parse(json) as SavedBet[];
-            if (!Array.isArray(parsed)) throw new Error('Invalid');
-            const merged = mergeBets(parsed, allBets);
-            persistBetsState(merged, parsed);
+            const raw = JSON.parse(json) as unknown;
+            if (!Array.isArray(raw)) throw new Error('Invalid');
+            const allowedStats = new Set<StatKey>(['PTS', 'AST', 'REB', '3PM', 'BLK', 'STL']);
+            const allowedStatuses = new Set<SavedBet['status']>(['pending', 'won', 'lost', 'void']);
+            const validated: SavedBet[] = [];
+            for (const entry of raw.slice(0, 1000)) {
+              if (!entry || typeof entry !== 'object') throw new Error('Invalid');
+              const b = entry as Record<string, unknown>;
+              const idNum = Number(b.id);
+              const stakeNum = Number(b.stake);
+              const oddsNum = Number(b.odds);
+              if (
+                !Number.isFinite(idNum) ||
+                idNum <= 0 ||
+                typeof b.game !== 'string' ||
+                !b.game.trim() ||
+                !Number.isFinite(stakeNum) ||
+                stakeNum < 0 ||
+                stakeNum > 1000000 ||
+                !Number.isFinite(oddsNum) ||
+                oddsNum < 0 ||
+                oddsNum > 100000 ||
+                !allowedStatuses.has(b.status as SavedBet['status']) ||
+                !Array.isArray(b.legs) ||
+                b.legs.length < 1 ||
+                b.legs.length > 12
+              ) {
+                throw new Error('Invalid');
+              }
+              const cleanLegs = b.legs.map((rawLeg) => {
+                if (!rawLeg || typeof rawLeg !== 'object') throw new Error('Invalid');
+                const l = rawLeg as Record<string, unknown>;
+                const lineNum = Number(l.line);
+                const legOddsNum = Number(l.odds);
+                if (
+                  typeof l.pid !== 'string' ||
+                  !l.pid.trim() ||
+                  typeof l.name !== 'string' ||
+                  !l.name.trim() ||
+                  !allowedStats.has(l.stat as StatKey) ||
+                  !Number.isFinite(lineNum) ||
+                  lineNum <= 0 ||
+                  !Number.isFinite(legOddsNum) ||
+                  legOddsNum < 0
+                ) {
+                  throw new Error('Invalid');
+                }
+                return {
+                  pid: l.pid.trim().slice(0, 40),
+                  name: l.name.trim().slice(0, 80),
+                  stat: l.stat as StatKey,
+                  line: lineNum,
+                  odds: legOddsNum,
+                  res: (l.res === true || l.res === false || l.res === 'void' || l.res === null
+                    ? l.res
+                    : null) as SavedBet['legs'][number]['res'],
+                  act: typeof l.act === 'number' && Number.isFinite(l.act) ? l.act : undefined,
+                  k: typeof l.k === 'number' && Number.isFinite(l.k) ? l.k : undefined,
+                  m: typeof l.m === 'number' && Number.isFinite(l.m) ? l.m : undefined,
+                  avgMin:
+                    typeof l.avgMin === 'number' && Number.isFinite(l.avgMin) ? l.avgMin : undefined,
+                  eid: typeof l.eid === 'string' ? l.eid.slice(0, 40) : undefined,
+                  game: typeof l.game === 'string' ? l.game.slice(0, 80) : undefined,
+                  start: typeof l.start === 'string' ? l.start.slice(0, 40) : undefined,
+                };
+              });
+              validated.push({
+                id: Math.round(idNum),
+                upd: typeof b.upd === 'number' && Number.isFinite(b.upd) ? b.upd : Date.now(),
+                game: b.game.trim().slice(0, 80),
+                eid: typeof b.eid === 'string' ? b.eid.slice(0, 40) : undefined,
+                start: typeof b.start === 'string' ? b.start.slice(0, 40) : undefined,
+                stake: stakeNum,
+                odds: oddsNum,
+                status: b.status as SavedBet['status'],
+                calc: typeof b.calc === 'number' && Number.isFinite(b.calc) ? b.calc : undefined,
+                conf: typeof b.conf === 'number' && Number.isFinite(b.conf) ? b.conf : undefined,
+                del: Boolean(b.del),
+                legs: cleanLegs,
+              });
+            }
+            const merged = mergeBets(validated, allBets);
+            persistBetsState(merged, validated);
             void syncNow(true);
             setSyncMsg('Backup restored.');
           } catch {
