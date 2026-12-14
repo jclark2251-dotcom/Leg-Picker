@@ -219,11 +219,11 @@ export const ResearchScreen: React.FC<ResearchScreenProps> = ({ onToast }) => {
           {(doc.prices.avgClv != null || doc.prices.avgEdge != null) && (
             <div className="grid grid-cols-2 gap-2 text-xs font-mono-num">
               <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2">
-                <div className="text-slate-500 dark:text-slate-400">Avg Edge vs Odds</div>
+                <div className="text-slate-500 dark:text-slate-400">Avg Pre-Match Model Edge</div>
                 <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                   {doc.prices.avgEdge != null
-                    ? `${doc.prices.avgEdge >= 0 ? '+' : ''}${(doc.prices.avgEdge * 100).toFixed(1)}% (n=${doc.prices.pricedCount})`
-                    : '—'}
+                    ? `${doc.prices.avgEdge >= 0 ? '+' : ''}${(doc.prices.avgEdge * 100).toFixed(1)}% (n=${doc.prices.preMatchEdgeCount ?? 0})`
+                    : 'Needs pre-match modelProb'}
                 </div>
               </div>
               <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200 dark:border-slate-800 px-3 py-2">

@@ -205,15 +205,26 @@ function snapOutcomePoint(rawPoint: unknown): number | null {
   return Math.abs(n - halfRounded) < 1e-4 ? halfRounded : n;
 }
 
+export function resolveBookmakerLinePriceDetail(
+  rawPointPrices: Map<number, number>,
+  targetLine: number
+): { price: number; rawPoint: number; matchType: 'exact' | 'half_lower' } | undefined {
+  const exact = rawPointPrices.get(targetLine);
+  if (typeof exact === 'number' && exact > 0) {
+    return { price: exact, rawPoint: targetLine, matchType: 'exact' };
+  }
+  const halfLower = rawPointPrices.get(targetLine - 0.5);
+  if (typeof halfLower === 'number' && halfLower > 0) {
+    return { price: halfLower, rawPoint: targetLine - 0.5, matchType: 'half_lower' };
+  }
+  return undefined;
+}
+
 export function resolveBookmakerLinePrice(
   rawPointPrices: Map<number, number>,
   targetLine: number
 ): number | undefined {
-  const exact = rawPointPrices.get(targetLine);
-  if (typeof exact === 'number' && exact > 0) return exact;
-  const halfLower = rawPointPrices.get(targetLine - 0.5);
-  if (typeof halfLower === 'number' && halfLower > 0) return halfLower;
-  return undefined;
+  return resolveBookmakerLinePriceDetail(rawPointPrices, targetLine)?.price;
 }
 
 export function applyBookmakerPrices(
@@ -249,19 +260,31 @@ export function applyBookmakerPrices(
     });
 
     const prices: Record<number, number> = {};
+    const priceDetails: Record<number, { rawPoint: number; matchType: 'exact' | 'half_lower' }> = {};
     candidateLines.forEach((line) => {
       if (!Number.isFinite(line) || line <= 0) return;
-      const resolved = resolveBookmakerLinePrice(rawPointPrices, line);
-      if (typeof resolved === 'number' && resolved > 0) {
-        prices[line] = resolved;
+      const resolved = resolveBookmakerLinePriceDetail(rawPointPrices, line);
+      if (resolved && resolved.price > 0) {
+        prices[line] = resolved.price;
+        priceDetails[line] = { rawPoint: resolved.rawPoint, matchType: resolved.matchType };
       }
     });
 
     const rawPrice = prices[c.sel];
+    const detail = priceDetails[c.sel];
     const offered = typeof rawPrice === 'number' && rawPrice > 0;
     const odds = offered ? rawPrice : null;
     if (offered) pricedCount++;
-    return { ...c, prices, odds, offered };
+    return {
+      ...c,
+      prices,
+      odds,
+      offered,
+      bookmakerKey: bookmaker.key,
+      bookmakerTitle: bookmaker.title,
+      buildMarketLine: detail ? detail.rawPoint : null,
+      pricingLineMatch: detail ? detail.matchType : null,
+    };
   });
   return { nextCands, pricedCount };
 }
@@ -381,31 +404,42 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
       player_steals: 'STL',
     };
     for (const [eid, doc] of Object.entries(snaps)) {
-      const closing =
-        [...(doc.captures || [])].reverse().find((c) => c.kind === 'closing') ||
-        doc.captures?.[doc.captures.length - 1];
+      const closing = [...(doc.captures || [])].reverse().find((c) => c.kind === 'closing');
       if (!closing) continue;
-      // Prefer Sportsbet closing price when present, fallback to first bookmaker for player/stat/line
-      const byKey = new Map<string, { normPlayer: string; stat: StatKey; line: number; closingPrice: number; bookmaker: string }>();
+      // Preserve every bookmaker + raw line separately so CLV strictly matches same bookmaker + same line
+      const byBkLine = new Map<
+        string,
+        {
+          normPlayer: string;
+          stat: StatKey;
+          line: number;
+          rawPoint?: number;
+          lineMatchType?: 'exact' | 'half_lower';
+          closingPrice: number;
+          bookmaker: string;
+          bkKey: string;
+        }
+      >();
       for (const line of closing.lines || []) {
         if (!(line.price > 0)) continue;
-        const k = `${line.normPlayer}|${line.stat}|${line.line}`;
-        const existing = byKey.get(k);
-        const isSb = /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle);
-        if (!existing || isSb) {
-          byKey.set(k, {
+        const k = `${line.bkKey}|${line.normPlayer}|${line.stat}|${line.line}|${line.rawPoint ?? line.line}`;
+        if (!byBkLine.has(k)) {
+          byBkLine.set(k, {
             normPlayer: line.normPlayer,
             stat: line.stat,
             line: line.line,
+            rawPoint: line.rawPoint,
+            lineMatchType: line.lineMatchType,
             closingPrice: line.price,
             bookmaker: line.bkTitle || line.bkKey,
+            bkKey: line.bkKey,
           });
         }
       }
       const capturedStats = (closing.markets || [])
         .map((m) => MARKET_TO_STAT[m])
         .filter((s): s is StatKey => Boolean(s));
-      applyShadowClosingPrices(eid, Array.from(byKey.values()), capturedStats);
+      applyShadowClosingPrices(eid, Array.from(byBkLine.values()), capturedStats, closing.ts);
     }
   } catch {
     // non-fatal

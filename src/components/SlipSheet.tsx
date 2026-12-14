@@ -10,6 +10,7 @@ import {
 } from '../types';
 import {
   analyzePreSaveWarnings,
+  AutoMultiBuildSummary,
   confidenceOf,
   estimateMultiWinProb,
   InsightsResult,
@@ -26,6 +27,7 @@ interface SlipSheetProps {
   multis: MultiSlip[];
   requestedCount: number;
   skippedCount: number;
+  buildSummary?: AutoMultiBuildSummary | null;
   cands: CandidateLeg[];
   bets: SavedBet[];
   teams: TeamInfo[];
@@ -49,6 +51,7 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
   multis,
   requestedCount,
   skippedCount,
+  buildSummary,
   cands,
   bets,
   teams,
@@ -200,9 +203,14 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
         )}
 
         {!multis.length ? (
-          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300">
-            You have {pricedCount} leg{pricedCount === 1 ? '' : 's'} priced at $1.20 or more
-            {underCount > 0 ? ` (${underCount} under $1.20 left out)` : ''}. A multi needs at least 3.
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300 space-y-1.5">
+            <div className="font-semibold text-slate-900 dark:text-white">
+              Could not build a multi
+            </div>
+            <div>
+              {buildSummary?.failureReason ||
+                `You have ${pricedCount} leg${pricedCount === 1 ? '' : 's'} priced at $1.20 or more${underCount > 0 ? ` (${underCount} under $1.20 left out)` : ''}. A multi needs at least 3 eligible legs.`}
+            </div>
           </div>
         ) : (
           <div className="space-y-3">

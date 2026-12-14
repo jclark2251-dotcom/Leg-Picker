@@ -72,6 +72,11 @@ export interface CandidateLeg {
   eid?: string;
   game?: string;
   start?: string;
+  modelProb?: number | null;
+  bookmakerKey?: string | null;
+  bookmakerTitle?: string | null;
+  buildMarketLine?: number | null;
+  pricingLineMatch?: 'exact' | 'half_lower' | 'manual' | null;
 }
 
 export interface MultiSlip {
@@ -79,6 +84,7 @@ export interface MultiSlip {
   total: number;
   same: boolean;
   manual?: boolean;
+  suggestedMultiId?: string;
 }
 
 export interface SavedLeg {
@@ -197,6 +203,20 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type NavTab = 'home' | 'picks' | 'bets' | 'stats' | 'set';
 export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
+export type ShadowOddsStatus =
+  | 'not_checked'
+  | 'not_offered'
+  | 'offered_priced'
+  | 'offered_unpriced'
+  | 'lookup_failed';
+
+export type ShadowClosingMatchType =
+  | 'exact_same_book'
+  | 'half_lower_same_book'
+  | 'bookmaker_mismatch'
+  | 'unavailable'
+  | 'snapshot_missing';
+
 export interface ShadowLegLog {
   id: string;
   pid: string;
@@ -209,10 +229,15 @@ export interface ShadowLegLog {
   priceAtBuild?: number | null;
   closingPrice?: number | null;
   bookmaker?: string;
+  bookmakerKey?: string | null;
+  buildMarketLine?: number | null;
+  pricingSource?: 'bookmaker_exact' | 'bookmaker_half_lower' | 'manual' | null;
   implied?: number | null;
   closingImplied?: number | null;
+  modelProb?: number | null;
   edge?: number | null;
   clv?: number | null;
+  clvProbDiff?: number | null;
   streak: number;
   last5: number[];
   last10: number[];
@@ -230,11 +255,29 @@ export interface ShadowLegLog {
   res?: boolean | 'void' | null;
   act?: number | null;
   settled?: boolean;
+  statsConfirmed?: boolean;
+  settledAt?: number | null;
   missReason?: MissReason;
   actMin?: number;
   fouls?: number;
   gameMargin?: number;
   createdAt: number;
+  selectionTs?: number | null;
+  marketLookupTs?: number | null;
+  marketChecked?: boolean;
+  oddsStatus?: ShadowOddsStatus;
+  eligible?: boolean | null;
+  exclusionReason?: string | null;
+  includedInMulti?: boolean | null;
+  suggestedMultiId?: string | null;
+  placed?: boolean | null;
+  placedBetId?: number | null;
+  closingCapturedAt?: number | null;
+  closingBookmaker?: string | null;
+  closingMarketLine?: number | null;
+  closingMatchType?: ShadowClosingMatchType | null;
+  schemaVersion?: number;
+  legacyLeakedEdgeCleared?: boolean;
 }
 
 export interface TeamDayDoc {
@@ -330,6 +373,8 @@ export interface OddsSnapshotLine {
   normPlayer: string;
   stat: StatKey;
   line: number;
+  rawPoint?: number;
+  lineMatchType?: 'exact' | 'half_lower';
   price: number;
 }
 
@@ -414,6 +459,7 @@ export interface ResearchPricesSummary {
   closingCoveragePct: number;
   avgClv: number | null;
   avgEdge: number | null;
+  preMatchEdgeCount?: number;
   byPriceBand: ResearchPriceBandRow[];
   roiByRule: ResearchRuleRoiRow[];
 }

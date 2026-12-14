@@ -451,22 +451,26 @@ export function computeResearchPricesSummary(shadowLogs: ShadowLegLog[]): Resear
   const settled = shadowLogs.filter((l) => l.res === true || l.res === false);
   const getBuildOrOdds = (l: ShadowLegLog) =>
     l.priceAtBuild && l.priceAtBuild > 1 ? l.priceAtBuild : l.odds && l.odds > 1 ? l.odds : 0;
-  const getRefPrice = (l: ShadowLegLog) => {
-    const p = getBuildOrOdds(l);
-    if (p > 1) return p;
-    return l.closingPrice && l.closingPrice > 1 ? l.closingPrice : 0;
-  };
 
-  const priced = settled.filter((l) => getRefPrice(l) > 1);
+  const priced = settled.filter((l) => getBuildOrOdds(l) > 1);
   const closingLegs = settled.filter((l) => l.closingPrice && l.closingPrice > 1);
-  const clvLegs = settled.filter((l) => getBuildOrOdds(l) > 1 && l.closingPrice && l.closingPrice > 1);
+  const clvLegs = settled.filter(
+    (l) =>
+      getBuildOrOdds(l) > 1 &&
+      l.closingPrice &&
+      l.closingPrice > 1 &&
+      l.closingMatchType !== 'bookmaker_mismatch'
+  );
+  const preMatchEdgeLegs = priced.filter(
+    (l) => typeof l.modelProb === 'number' && l.modelProb > 0 && l.modelProb < 1 && typeof l.edge === 'number' && Number.isFinite(l.edge)
+  );
 
   const avgClv = clvLegs.length
     ? clvLegs.reduce((sum, l) => sum + (getBuildOrOdds(l) / (l.closingPrice as number) - 1), 0) / clvLegs.length
     : null;
 
-  const avgEdge = priced.length
-    ? priced.reduce((sum, l) => sum + ((l.res ? 1 : 0) - 1 / getRefPrice(l)), 0) / priced.length
+  const avgEdge = preMatchEdgeLegs.length
+    ? preMatchEdgeLegs.reduce((sum, l) => sum + (l.edge as number), 0) / preMatchEdgeLegs.length
     : null;
 
   const priceBands: Array<{ key: string; label: string; test: (p: number) => boolean }> = [
@@ -478,12 +482,12 @@ export function computeResearchPricesSummary(shadowLogs: ShadowLegLog[]): Resear
 
   const byPriceBand: ResearchPriceBandRow[] = priceBands
     .map((band) => {
-      const subset = priced.filter((l) => band.test(getRefPrice(l)));
+      const subset = priced.filter((l) => band.test(getBuildOrOdds(l)));
       if (!subset.length) return null;
       const n = subset.length;
       const hits = subset.filter((l) => l.res === true).length;
       const base = makeBandRow(band.key, band.label, hits, n);
-      const avgImplied = subset.reduce((s, l) => s + 1 / getRefPrice(l), 0) / n;
+      const avgImplied = subset.reduce((s, l) => s + 1 / getBuildOrOdds(l), 0) / n;
       return {
         ...base,
         avgImplied,
@@ -506,7 +510,7 @@ export function computeResearchPricesSummary(shadowLogs: ShadowLegLog[]): Resear
       if (!subset.length) return null;
       const n = subset.length;
       const hits = subset.filter((l) => l.res === true).length;
-      const profit = subset.reduce((sum, l) => sum + (l.res === true ? getRefPrice(l) - 1 : -1), 0);
+      const profit = subset.reduce((sum, l) => sum + (l.res === true ? getBuildOrOdds(l) - 1 : -1), 0);
       return {
         key: rule.key,
         label: rule.label,
@@ -530,6 +534,7 @@ export function computeResearchPricesSummary(shadowLogs: ShadowLegLog[]): Resear
     closingCoveragePct: settled.length ? Number(((100 * closingLegs.length) / settled.length).toFixed(1)) : 0,
     avgClv,
     avgEdge,
+    preMatchEdgeCount: preMatchEdgeLegs.length,
     byPriceBand,
     roiByRule,
   };

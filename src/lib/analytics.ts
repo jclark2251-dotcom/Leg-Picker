@@ -26,6 +26,40 @@ export function avgDivLineOf(c: Pick<CandidateLeg, 'n' | 'sel'>): number {
   return avg / c.sel;
 }
 
+/**
+ * Strictly pre-match leg probability estimate using only historical pre-tip logs.
+ * Zero outcome leakage: never reads settlement results, actual boxscores, or closing prices.
+ */
+export function computePreMatchModelProb(input: {
+  v?: number[];
+  last10?: number[];
+  last5?: number[];
+  withoutValues?: number[];
+  woOn?: boolean;
+  line: number;
+}): number {
+  const sample =
+    input.v && input.v.length > 0
+      ? input.v
+      : input.last10 && input.last10.length > 0
+        ? input.last10
+        : input.last5 || [];
+  const total = sample.length;
+  const hits = sample.filter((val) => val >= input.line).length;
+  // Shrink toward empirical 5/5 candidate baseline (~0.76) with prior weight 10
+  let prob = total > 0 ? (hits + 7.6) / (total + 10) : 0.72;
+
+  if (input.woOn && input.withoutValues && input.withoutValues.length >= 3) {
+    const woTotal = input.withoutValues.length;
+    const woHits = input.withoutValues.filter((val) => val >= input.line).length;
+    const woProb = (woHits + 3.8) / (woTotal + 5);
+    prob = 0.75 * prob + 0.25 * woProb;
+  }
+
+  const clamped = Math.max(0.05, Math.min(0.96, prob));
+  return Math.round(clamped * 10000) / 10000;
+}
+
 export type PriceBandKey = '120_139' | '140_169' | '170_plus' | 'under_120' | 'unpriced';
 
 export const PRICE_BAND_META: Array<{ key: PriceBandKey; label: string }> = [
@@ -472,9 +506,10 @@ function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): 
   const used = new Set<string>();
   let p = 1;
   for (const c of pool) {
+    const co = Number(c.odds);
+    if (!Number.isFinite(co) || co < 1.2) continue;
     if (s.length === 4) break;
     if (!relax && used.has(c.name)) continue;
-    const co = c.odds ?? 0;
     s.push(c);
     used.add(c.name);
     p *= co;
@@ -482,104 +517,243 @@ function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): 
   }
   while (p < target && s.length) {
     const lo = s.reduce((a, b) => ((a.odds ?? 0) < (b.odds ?? 0) ? a : b));
-    const rest = pool.filter((c) => !s.includes(c) && (relax || !s.some((x) => x !== lo && x.name === c.name)));
+    const rest = pool.filter(
+      (c) =>
+        Number(c.odds) >= 1.2 &&
+        !s.includes(c) &&
+        (relax || !s.some((x) => x !== lo && x.name === c.name))
+    );
     if (!rest.length) break;
     const hi = rest.reduce((a, b) => ((a.odds ?? 0) > (b.odds ?? 0) ? a : b));
     if ((hi.odds ?? 0) <= (lo.odds ?? 0)) break;
     s[s.indexOf(lo)] = hi;
-    p = s.reduce((a, c) => a * (c.odds ?? 0), 1);
+    p = s.reduce((a, c) => a * (Number(c.odds) || 1), 1);
   }
-  return s.length >= 3
+  return s.length >= 3 && s.every((c) => Number(c.odds) >= 1.2)
     ? { legs: s, total: p, same: new Set(s.map((c) => c.name)).size < s.length }
     : null;
+}
+
+export type CandidateExclusionCode =
+  | 'unpriced'
+  | 'below_min_odds'
+  | 'ruled_out'
+  | 'already_bet'
+  | 'history_excluded';
+
+export interface CandidateEvaluation {
+  cand: CandidateLeg;
+  eligible: boolean;
+  exclusionCode?: CandidateExclusionCode;
+  exclusionReason?: string;
+}
+
+export interface AutoMultiBuildSummary {
+  totalCandidates: number;
+  pricedCount: number;
+  unpricedCount: number;
+  underMinOddsCount: number;
+  ruledOutCount: number;
+  alreadyBetCount: number;
+  historyExcludedCount: number;
+  eligibleCount: number;
+  multisBuilt: number;
+  failureReason: string | null;
+}
+
+export interface AutoMultiBuildResult {
+  multis: MultiSlip[];
+  skippedCount: number;
+  evaluations: CandidateEvaluation[];
+  summary: AutoMultiBuildSummary;
 }
 
 export function buildAutoMultis(
   cands: CandidateLeg[],
   desiredCount: number | null | undefined,
   bets: SavedBet[],
-  ins: InsightsResult | null
-): { multis: MultiSlip[]; skippedCount: number } {
-  const learn = isLearnOn();
+  ins: InsightsResult | null,
+  options?: { learnOverride?: boolean; buildTimestamp?: number }
+): AutoMultiBuildResult {
+  const learn = options?.learnOverride !== undefined ? options.learnOverride : isLearnOn();
   const target = targetPrice(bets);
-  const todayStr = auDay(new Date());
+  const buildTs = options?.buildTimestamp ?? Date.now();
 
-  const usedTodayPids = new Set<string>();
+  const usedByDay = new Map<string, Set<string>>();
+  const usedByEid = new Map<string, Set<string>>();
   bets.forEach((x) => {
     if (x.del || x.status === 'void') return;
     x.legs.forEach((l) => {
       const d = auDay(new Date(l.start || x.start || x.id));
-      if (d === todayStr) {
-        usedTodayPids.add(l.pid);
+      let daySet = usedByDay.get(d);
+      if (!daySet) {
+        daySet = new Set<string>();
+        usedByDay.set(d, daySet);
+      }
+      daySet.add(l.pid);
+      const legEid = l.eid || x.eid;
+      if (legEid) {
+        let eidSet = usedByEid.get(legEid);
+        if (!eidSet) {
+          eidSet = new Set<string>();
+          usedByEid.set(legEid, eidSet);
+        }
+        eidSet.add(l.pid);
       }
     });
   });
 
-  const strictPool = cands
-    .filter(
-      (c) =>
-        (c.odds ?? 0) >= 1.2 &&
-        !usedTodayPids.has(c.pid) &&
-        !/out/i.test(c.inj || '') &&
-        !(learn && getCandidateFlags(c, ins).length)
-    )
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.small)) - Number(Boolean(a.small)) ||
-        Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
-        streakOf(b) - streakOf(a) ||
-        marginOf(b) - marginOf(a)
-    );
+  const evaluations: CandidateEvaluation[] = [];
+  const eligiblePool: CandidateLeg[] = [];
+  let pricedCount = 0;
+  let unpricedCount = 0;
+  let underMinOddsCount = 0;
+  let ruledOutCount = 0;
+  let alreadyBetCount = 0;
+  let historyExcludedCount = 0;
 
-  const fallbackPool = cands
-    .filter(
-      (c) =>
-        (c.odds ?? 0) >= 1.2 &&
-        !usedTodayPids.has(c.pid) &&
-        !/out/i.test(c.inj || '')
-    )
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.small)) - Number(Boolean(a.small)) ||
-        Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
-        streakOf(b) - streakOf(a) ||
-        marginOf(b) - marginOf(a)
-    );
+  for (const c of cands) {
+    const rawOdds = c.odds != null ? Number(c.odds) : NaN;
+    const hasPrice = Number.isFinite(rawOdds) && rawOdds > 0;
+    if (!hasPrice) {
+      unpricedCount++;
+      evaluations.push({
+        cand: c,
+        eligible: false,
+        exclusionCode: 'unpriced',
+        exclusionReason: 'Unpriced (no bookmaker or manual odds)',
+      });
+      continue;
+    }
 
-  let pool = strictPool.length >= 3 ? strictPool : fallbackPool;
+    if (rawOdds < 1.2) {
+      underMinOddsCount++;
+      evaluations.push({
+        cand: c,
+        eligible: false,
+        exclusionCode: 'below_min_odds',
+        exclusionReason: `Odds $${rawOdds.toFixed(2)} below $1.20 minimum`,
+      });
+      continue;
+    }
+
+    pricedCount++;
+
+    if (/\b(out|susp)\b/i.test(c.inj || '')) {
+      ruledOutCount++;
+      evaluations.push({
+        cand: c,
+        eligible: false,
+        exclusionCode: 'ruled_out',
+        exclusionReason: `Player status: ${c.inj || 'Out'}`,
+      });
+      continue;
+    }
+
+    const candDay = auDay(c.start ? new Date(c.start) : new Date());
+    const alreadyInSavedBet =
+      Boolean(usedByDay.get(candDay)?.has(c.pid)) ||
+      Boolean(c.eid && usedByEid.get(c.eid)?.has(c.pid));
+    if (alreadyInSavedBet) {
+      alreadyBetCount++;
+      evaluations.push({
+        cand: c,
+        eligible: false,
+        exclusionCode: 'already_bet',
+        exclusionReason: 'Player already included in a saved bet on this slate',
+      });
+      continue;
+    }
+
+    const flags = learn ? getCandidateFlags(c, ins) : [];
+    if (flags.length > 0) {
+      historyExcludedCount++;
+      evaluations.push({
+        cand: c,
+        eligible: false,
+        exclusionCode: 'history_excluded',
+        exclusionReason: `History filter: ${flags.map((f) => f.lab).join(', ')}`,
+      });
+      continue;
+    }
+
+    evaluations.push({ cand: c, eligible: true });
+    eligiblePool.push(c);
+  }
+
+  eligiblePool.sort(
+    (a, b) =>
+      Number(Boolean(a.small)) - Number(Boolean(b.small)) ||
+      Math.round(marginOf(b) * 20) - Math.round(marginOf(a) * 20) ||
+      streakOf(b) - streakOf(a) ||
+      marginOf(b) - marginOf(a)
+  );
 
   const maxCount =
     typeof desiredCount === 'number' && Number.isFinite(desiredCount) && desiredCount > 0
       ? Math.floor(desiredCount)
       : Number.POSITIVE_INFINITY;
   const multis: MultiSlip[] = [];
-  const batchPids = new Set<string>(usedTodayPids);
+  const batchPids = new Set<string>();
+  let remaining = [...eligiblePool];
 
   while (multis.length < maxCount) {
-    const currentPool = pool.filter((c) => !batchPids.has(c.pid));
-    const m = makeSingleMulti(currentPool, false, target) || makeSingleMulti(currentPool, true, target);
+    const currentPool = remaining.filter((c) => !batchPids.has(c.pid));
+    if (currentPool.length < 3) break;
+    const m =
+      makeSingleMulti(currentPool, false, target) ||
+      makeSingleMulti(currentPool, true, target);
     if (!m) break;
-    multis.push(m);
+    const suggestedMultiId = `sm_${buildTs}_${multis.length + 1}`;
+    multis.push({ ...m, suggestedMultiId });
     m.legs.forEach((l) => batchPids.add(l.pid));
-    pool = pool.filter((c) => !m.legs.includes(c));
+    remaining = remaining.filter((c) => !m.legs.includes(c));
   }
 
-  if (multis.length === 0 && strictPool !== fallbackPool && fallbackPool.length >= 3) {
-    pool = fallbackPool;
-    batchPids.clear();
-    usedTodayPids.forEach((p) => batchPids.add(p));
-    while (multis.length < maxCount) {
-      const currentPool = pool.filter((c) => !batchPids.has(c.pid));
-      const m = makeSingleMulti(currentPool, false, target) || makeSingleMulti(currentPool, true, target);
-      if (!m) break;
-      multis.push(m);
-      m.legs.forEach((l) => batchPids.add(l.pid));
-      pool = pool.filter((c) => !m.legs.includes(c));
+  // Fallback check: if >=3 eligible legs exist and distinct-player deduplication blocked a multi on iteration 1,
+  // build from eligiblePool directly (allowing SGM same-player legs) so 3 eligible legs always produce a 3-leg multi.
+  if (multis.length === 0 && eligiblePool.length >= 3 && maxCount >= 1) {
+    const emergency =
+      makeSingleMulti(eligiblePool, false, target) ||
+      makeSingleMulti(eligiblePool, true, target);
+    if (emergency) {
+      multis.push({ ...emergency, suggestedMultiId: `sm_${buildTs}_1` });
     }
   }
 
-  const skippedCount = learn ? cands.filter((c) => (c.odds ?? 0) >= 1.2 && getCandidateFlags(c, ins).length > 0).length : 0;
-  return { multis, skippedCount };
+  let failureReason: string | null = null;
+  if (multis.length === 0) {
+    const parts: string[] = [];
+    if (pricedCount === 0) {
+      parts.push('No legs are priced at $1.20 or more');
+    } else {
+      parts.push(`${pricedCount} leg${pricedCount === 1 ? '' : 's'} priced at $1.20+`);
+    }
+    if (underMinOddsCount > 0) parts.push(`${underMinOddsCount} under $1.20`);
+    if (historyExcludedCount > 0) parts.push(`${historyExcludedCount} excluded by history filter`);
+    if (alreadyBetCount > 0) parts.push(`${alreadyBetCount} already in a saved bet on this slate`);
+    if (ruledOutCount > 0) parts.push(`${ruledOutCount} ruled out`);
+    if (unpricedCount > 0) parts.push(`${unpricedCount} unpriced`);
+    failureReason = `${parts.join(' · ')}. ${eligiblePool.length} eligible leg${eligiblePool.length === 1 ? '' : 's'} available (a multi needs at least 3).`;
+  }
+
+  return {
+    multis,
+    skippedCount: historyExcludedCount,
+    evaluations,
+    summary: {
+      totalCandidates: cands.length,
+      pricedCount,
+      unpricedCount,
+      underMinOddsCount,
+      ruledOutCount,
+      alreadyBetCount,
+      historyExcludedCount,
+      eligibleCount: eligiblePool.length,
+      multisBuilt: multis.length,
+      failureReason,
+    },
+  };
 }
 
 export interface WeekSummary {

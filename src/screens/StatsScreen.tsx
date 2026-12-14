@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { SavedBet, SavedLeg } from '../types';
+import { Download } from 'lucide-react';
+import { ApiMetricsSnapshot, SavedBet, SavedLeg, ShadowLegLog } from '../types';
 import {
   computeInsights,
   getBankrollTimeline,
@@ -9,12 +10,21 @@ import {
 } from '../lib/analytics';
 import { addDays, auDay } from '../lib/dates';
 import { buildMissSummaryLine } from '../lib/missReview';
+import {
+  AnalyticsDateFilter,
+  computeActualBettingReport,
+  computeShadowPerformanceReport,
+  MIN_RELIABLE_SAMPLE,
+} from '../lib/performanceAnalytics';
 import { getStartingBankroll } from '../lib/storage';
 import { BankrollChart } from '../components/BankrollChart';
 
 interface StatsScreenProps {
   bets: SavedBet[];
+  shadowLogs?: ShadowLegLog[];
+  apiMetrics?: ApiMetricsSnapshot | null;
   isDark?: boolean;
+  onExportShadowLog?: () => void;
 }
 
 interface AggStat {
@@ -27,7 +37,7 @@ interface AggStat {
 function aggregate(arr: SavedLeg[]): AggStat {
   const n = arr.length;
   const w = arr.filter((l) => l.res === true).length;
-  const imp = arr.reduce((t, l) => t + 1 / l.odds, 0) / n;
+  const imp = arr.reduce((t, l) => t + (l.odds > 0 ? 1 / l.odds : 0), 0) / n;
   return { n, w, r: w / n, edge: w / n - imp };
 }
 
@@ -40,12 +50,25 @@ function groupBy(arr: SavedLeg[], keyFn: (l: SavedLeg) => string, labelFn: (l: S
   return Object.values(m).map((v) => ({ l: labelFn(v[0]), a: aggregate(v) }));
 }
 
-export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
-  const [range, setRange] = useState<'all' | '30d' | '7d'>('all');
+export const StatsScreen: React.FC<StatsScreenProps> = ({
+  bets,
+  shadowLogs = [],
+  apiMetrics,
+  isDark,
+  onExportShadowLog,
+}) => {
+  const [viewMode, setViewMode] = useState<'placed' | 'shadow'>('placed');
+  const [range, setRange] = useState<AnalyticsDateFilter>('all');
+
   const settledBets = useMemo(() => getSettledSorted(bets), [bets]);
   const timeline = useMemo(() => getBankrollTimeline(bets), [bets]);
   const runStats = useMemo(() => getRunStats(settledBets), [settledBets]);
   const insights = useMemo(() => computeInsights(bets), [bets]);
+  const actualReport = useMemo(() => computeActualBettingReport(bets, range), [bets, range]);
+  const shadowReport = useMemo(
+    () => computeShadowPerformanceReport(shadowLogs, range),
+    [shadowLogs, range]
+  );
   const bank = getStartingBankroll();
   const resolvedDark =
     isDark ?? (typeof document !== 'undefined' && document.documentElement.classList.contains('dark'));
@@ -104,36 +127,22 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
         const w = a.filter((x) => x.status === 'won').length;
         const st = decided.reduce((t, x) => t + x.stake, 0);
         const pl = a.reduce((t, x) => t + plOf(x), 0);
-        return { name, n: a.length, w, pct: decided.length ? Math.round((100 * w) / decided.length) : 0, st, roi: st ? (pl / st) * 100 : 0 };
+        return {
+          name,
+          n: a.length,
+          w,
+          pct: decided.length ? Math.round((100 * w) / decided.length) : 0,
+          st,
+          roi: st ? (pl / st) * 100 : 0,
+        };
       })
       .filter((v): v is NonNullable<typeof v> => Boolean(v));
   }, [settledBets]);
 
-  const roiMetrics = useMemo(() => {
-    const decided = settledBets.filter((x) => x.status === 'won' || x.status === 'lost');
-    const wonBets = decided.filter((x) => x.status === 'won');
-    const voidedCount = settledBets.length - decided.length;
-    const totalStaked = decided.reduce((sum, x) => sum + x.stake, 0);
-    const totalReturned = wonBets.reduce((sum, x) => sum + x.stake * x.odds, 0);
-    const netProfit = totalReturned - totalStaked;
-    const roiPct = totalStaked > 0 ? (netProfit / totalStaked) * 100 : null;
-    const winRatePct = decided.length > 0 ? (wonBets.length / decided.length) * 100 : null;
-    const avgWinOdds =
-      wonBets.length > 0 ? wonBets.reduce((sum, x) => sum + x.odds, 0) / wonBets.length : null;
-    return {
-      decidedCount: decided.length,
-      wonCount: wonBets.length,
-      voidedCount,
-      totalStaked,
-      totalReturned,
-      netProfit,
-      roiPct,
-      winRatePct,
-      avgWinOdds,
-    };
-  }, [settledBets]);
-
   const fmtMoney = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
+  const fmtPct = (v: number | null, decimals = 1) => (v == null ? '—' : `${v.toFixed(decimals)}%`);
+  const fmtSignedPct = (v: number | null, decimals = 1) =>
+    v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(decimals)}%`;
 
   const renderAggRow = (label: string, a: AggStat, flag?: string) => (
     <div key={label} className="flex items-center justify-between py-2.5 border-t border-slate-100 dark:border-slate-800">
@@ -162,11 +171,65 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     </div>
   );
 
+  const rangeFilterButtons = (
+    <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-lg p-0.5 gap-0.5 border border-slate-200 dark:border-slate-800">
+      {(
+        [
+          { id: 'all', label: 'All' },
+          { id: '30d', label: '30d' },
+          { id: '7d', label: '7d' },
+        ] as const
+      ).map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          onClick={() => setRange(opt.id)}
+          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+            range === opt.id
+              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+          }`}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  const topControlsBar = (
+    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-2.5 flex items-center justify-between gap-2 flex-wrap">
+      <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-xl p-1 gap-1 border border-slate-200 dark:border-slate-800">
+        <button
+          type="button"
+          onClick={() => setViewMode('placed')}
+          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+            viewMode === 'placed'
+              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Placed Bets ({actualReport.multisPlaced})
+        </button>
+        <button
+          type="button"
+          onClick={() => setViewMode('shadow')}
+          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+            viewMode === 'shadow'
+              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Shadow Log ({shadowReport.totalSelections})
+        </button>
+      </div>
+      {rangeFilterButtons}
+    </div>
+  );
+
   const latestVal = timeline[timeline.length - 1]?.v ?? bank;
   const periodEndVal = chartData.length ? chartData[chartData.length - 1].v : latestVal;
   const periodNet = periodEndVal - chartBaseline;
-  const periodGrowthPct =
-    chartBaseline > 0 ? (periodNet / chartBaseline) * 100 : null;
+  const periodGrowthPct = chartBaseline > 0 ? (periodNet / chartBaseline) * 100 : null;
 
   const balanceCard = (
     <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
@@ -174,30 +237,9 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
         <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
           Bankroll growth over time
         </div>
-        {settledBets.length >= 1 && (
-          <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-lg p-0.5 gap-0.5 border border-slate-200 dark:border-slate-800">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: '30d', label: '30d' },
-                { id: '7d', label: '7d' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setRange(opt.id)}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                  range === opt.id
-                    ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
+        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+          Actual placed bets only
+        </span>
       </div>
       {settledBets.length < 1 ? (
         <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
@@ -270,107 +312,150 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     </div>
   );
 
-  const roiCard = (
-    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Return on investment (ROI)
+  const actualBettingCard = (
+    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Actual Betting Performance
+          </div>
+          {actualReport.dateRange.earliest && (
+            <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 mt-0.5">
+              {actualReport.dateRange.earliest} to {actualReport.dateRange.latest}
+            </div>
+          )}
         </div>
-        {roiMetrics.roiPct != null && (
+        {actualReport.roiPct != null && (
           <span
             className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-              roiMetrics.roiPct > 0
+              actualReport.roiPct > 0
                 ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                : roiMetrics.roiPct < 0
+                : actualReport.roiPct < 0
                   ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
                   : 'bg-slate-500/12 text-slate-600 dark:text-slate-300'
             }`}
           >
-            {roiMetrics.roiPct > 0 ? 'Profitable' : roiMetrics.roiPct < 0 ? 'Negative' : 'Break-even'}
+            {actualReport.roiPct > 0 ? 'Profitable' : actualReport.roiPct < 0 ? 'Negative' : 'Break-even'}
           </span>
         )}
       </div>
 
-      {roiMetrics.roiPct == null ? (
-        <div className="text-sm text-slate-500 dark:text-slate-400 mt-2">
-          ROI appears once you have a settled bet with a stake.
+      {actualReport.multisPlaced === 0 ? (
+        <div className="text-sm text-slate-500 dark:text-slate-400">
+          No placed multis in this timeframe. Shadow selections are tracked separately under Shadow Log.
         </div>
       ) : (
-        <div className="mt-2.5">
+        <>
           <div className="flex items-baseline justify-between gap-2 flex-wrap">
             <span
               className={`text-3xl font-extrabold tracking-tight font-mono-num ${
-                roiMetrics.roiPct >= 0
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-rose-600 dark:text-rose-400'
+                actualReport.roiPct == null
+                  ? 'text-slate-900 dark:text-white'
+                  : actualReport.roiPct >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
               }`}
             >
-              {roiMetrics.roiPct >= 0 ? '+' : ''}
-              {roiMetrics.roiPct.toFixed(1)}%
+              {actualReport.roiPct == null
+                ? '—'
+                : `${actualReport.roiPct >= 0 ? '+' : ''}${actualReport.roiPct.toFixed(1)}% ROI`}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-              {roiMetrics.netProfit >= 0 ? '+' : ''}
-              {fmtMoney(roiMetrics.netProfit)} net on {fmtMoney(roiMetrics.totalStaked)} staked
+              {actualReport.netProfit >= 0 ? '+' : ''}
+              {fmtMoney(actualReport.netProfit)} net on {fmtMoney(actualReport.totalStakeSettled)} decided stake
             </span>
           </div>
 
-          <div className="mt-2.5">
-            <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-500 ${
-                  roiMetrics.roiPct >= 0 ? 'bg-emerald-500' : 'bg-rose-500'
-                }`}
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.max(
-                      4,
-                      roiMetrics.totalStaked > 0
-                        ? (roiMetrics.totalReturned / (roiMetrics.totalStaked * 1.5)) * 100
-                        : 0
-                    )
-                  )}%`,
-                }}
-              />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Multis placed</div>
+              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
+                {actualReport.multisPlaced}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                {actualReport.wonCount}W · {actualReport.lostCount}L
+                {actualReport.voidCount > 0 ? ` · ${actualReport.voidCount}V` : ''}
+                {actualReport.pendingCount > 0 ? ` · ${actualReport.pendingCount}P` : ''}
+              </div>
             </div>
-            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-              <span>
-                {roiMetrics.decidedCount} decided bet{roiMetrics.decidedCount === 1 ? '' : 's'}
-                {roiMetrics.voidedCount > 0 ? ` · ${roiMetrics.voidedCount} void excluded` : ''}
-              </span>
-              <span>Profit ÷ total staked</span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-sm">
             <div>
               <div className="text-xs text-slate-500 dark:text-slate-400">Total staked</div>
               <div className="font-bold text-slate-900 dark:text-white font-mono-num">
-                {fmtMoney(roiMetrics.totalStaked)}
+                {fmtMoney(actualReport.totalStakeAllPlaced)}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                {actualReport.pendingRisk > 0
+                  ? `${fmtMoney(actualReport.pendingRisk)} pending`
+                  : `${fmtMoney(actualReport.totalStakeSettled)} settled`}
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">Total returned</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Total returns</div>
               <div className="font-bold text-slate-900 dark:text-white font-mono-num">
-                {fmtMoney(roiMetrics.totalReturned)}
+                {fmtMoney(actualReport.totalReturns)}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                Multi win {fmtPct(actualReport.winRatePct, 0)}
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">Win rate</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Avg multi / legs</div>
               <div className="font-bold text-slate-900 dark:text-white font-mono-num">
-                {roiMetrics.winRatePct != null
-                  ? `${roiMetrics.winRatePct.toFixed(0)}% (${roiMetrics.wonCount}/${roiMetrics.decidedCount})`
-                  : '-'}
+                {actualReport.avgMultiOdds != null ? `$${actualReport.avgMultiOdds.toFixed(2)}` : '—'}
               </div>
-            </div>
-            <div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">Avg win odds</div>
-              <div className="font-bold text-slate-900 dark:text-white font-mono-num">
-                {roiMetrics.avgWinOdds != null ? `$${roiMetrics.avgWinOdds.toFixed(2)}` : '-'}
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                {actualReport.avgLegsPerMulti != null
+                  ? `${actualReport.avgLegsPerMulti.toFixed(1)} legs avg`
+                  : '—'}
               </div>
             </div>
           </div>
-        </div>
+
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between text-xs mb-1.5">
+              <span className="font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Individual Leg Performance (Placed)
+              </span>
+              <span className="font-mono-num font-bold text-slate-900 dark:text-white">
+                {fmtPct(actualReport.legPerformance.hitRatePct)} ({actualReport.legPerformance.hits}/
+                {actualReport.legPerformance.decided})
+              </span>
+            </div>
+            <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 mb-2">
+              {actualReport.legPerformance.totalLegs} legs · {actualReport.legPerformance.hits} Hit ·{' '}
+              {actualReport.legPerformance.misses} Miss · {actualReport.legPerformance.voids} Void ·{' '}
+              {actualReport.legPerformance.pending} Pending (Hit rate excludes Pending & Void)
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {actualReport.byMarket
+                .filter((m) => m.total > 0)
+                .map((m) => (
+                  <div
+                    key={m.stat}
+                    className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] border border-slate-200/80 dark:border-slate-800 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-bold text-slate-900 dark:text-white">{m.stat}</span>
+                      <span className="font-mono-num font-bold text-slate-900 dark:text-white">
+                        {fmtPct(m.hitRatePct)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 mt-0.5">
+                      {m.hits}/{m.decided} decided
+                      {m.smallSample ? ' · small' : ''}
+                    </div>
+                  </div>
+                ))}
+            </div>
+          </div>
+
+          {actualReport.validationIssuesCount > 0 && (
+            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {actualReport.validationIssuesCount} data integrity check(s):{' '}
+              {actualReport.validationSampleMessages.join(' · ')}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -403,14 +488,347 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
     </div>
   );
 
+  const shadowLogSection = (
+    <div className="space-y-3">
+      {/* Header & Overall Shadow Performance */}
+      <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+        <div className="flex items-start justify-between gap-2 flex-wrap">
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Shadow Selection Performance
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              All generated selections tracked independently of actual placed stakes.
+              {shadowReport.dateRange.earliest
+                ? ` ${shadowReport.dateRange.earliest} to ${shadowReport.dateRange.latest}.`
+                : ''}
+            </div>
+          </div>
+          {onExportShadowLog && (
+            <button
+              type="button"
+              onClick={onExportShadowLog}
+              disabled={shadowLogs.length === 0}
+              className="min-h-[34px] px-3 rounded-xl bg-[#ff5a1f] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          )}
+        </div>
+
+        {shadowReport.totalSelections === 0 ? (
+          <div className="text-sm text-slate-500 dark:text-slate-400">
+            No shadow selections recorded in this timeframe yet. Analyse a game to log selections.
+          </div>
+        ) : (
+          <>
+            <div className="flex items-baseline justify-between gap-2 flex-wrap">
+              <div>
+                <span className="text-3xl font-extrabold tracking-tight font-mono-num text-slate-900 dark:text-white">
+                  {fmtPct(shadowReport.hitRatePct)}
+                </span>
+                <span className="ml-2 text-xs text-slate-500 dark:text-slate-400 font-mono-num">
+                  settled hit rate ({shadowReport.hits}/{shadowReport.decided}, excl. Void & Pending)
+                </span>
+              </div>
+              <span className="text-[11px] font-mono-num px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                {shadowReport.totalSelections} total selections
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Outcomes</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {shadowReport.hits}H · {shadowReport.misses}M
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                  {shadowReport.voids} Void · {shadowReport.pending} Pending
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Offer coverage</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {fmtPct(shadowReport.offerCoveragePct)}
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                  {shadowReport.offeredCount} offered / {shadowReport.marketCheckedCount} checked
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Price availability</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {fmtPct(shadowReport.priceAvailabilityPct)}
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                  {shadowReport.pricedCount} priced · {shadowReport.unpricedCount} unpriced
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Build → Placed</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {shadowReport.eligibleCount} elig · {shadowReport.includedInMultiCount} multi
+                </div>
+                <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                  {shadowReport.placedCount} placed ({shadowReport.excludedByHistoryCount} hist excl.)
+                </div>
+              </div>
+            </div>
+
+            {shadowReport.topExclusionReasons.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                  Top filter exclusions ({shadowReport.excludedCount} excluded)
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {shadowReport.topExclusionReasons.map((ex) => (
+                    <span
+                      key={ex.reason}
+                      className="text-[11px] font-mono-num px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                    >
+                      {ex.reason} ({ex.count})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* By Market */}
+      {shadowReport.totalSelections > 0 && (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+          <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              By Market
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Minimum {MIN_RELIABLE_SAMPLE} decided for reliable sample
+            </span>
+          </div>
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {shadowReport.byMarket.map((m) => (
+              <div
+                key={m.stat}
+                className={`py-2.5 flex items-center justify-between gap-2 ${
+                  m.smallSample ? 'opacity-75' : ''
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                    <span>
+                      {m.label} ({m.stat})
+                    </span>
+                    {m.smallSample && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                        Small sample (&lt;{MIN_RELIABLE_SAMPLE})
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                    {m.total} sel · {m.hits}H / {m.misses}M · {m.voids}V · {m.pending}P · {m.pricedCount} priced
+                  </div>
+                </div>
+                <div className="text-right font-mono-num shrink-0">
+                  <div className="text-sm font-bold text-slate-900 dark:text-white">
+                    {fmtPct(m.hitRatePct)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {m.decided} decided
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* By Odds Range + By Independent Edge Range */}
+      {shadowReport.totalSelections > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+              By Build Odds Range
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+              Uses pre-match build price only. Unpriced selections kept separate.
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {shadowReport.byPriceRange.map((b) => (
+                <div key={b.key} className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                      <span>{b.label}</span>
+                      {b.smallSample && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                          &lt;{MIN_RELIABLE_SAMPLE} decided
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                      {b.total} sel · {b.hits}H / {b.misses}M
+                      {b.avgOdds != null ? ` · avg $${b.avgOdds.toFixed(2)}` : ''}
+                      {b.avgImpliedPct != null ? ` (${b.avgImpliedPct.toFixed(0)}% imp)` : ''}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono-num shrink-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">
+                      {fmtPct(b.hitRatePct)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {b.decided} decided
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+              By Pre-Match Model Edge Range
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
+              Only records with independent pre-match modelProb + build price ({shadowReport.preMatchEdgePricedCount} rows).
+              {shadowReport.legacyUnavailableEdgeCount > 0
+                ? ` ${shadowReport.legacyUnavailableEdgeCount} legacy priced rows lack pre-match modelProb.`
+                : ''}
+            </div>
+            {shadowReport.preMatchEdgePricedCount === 0 ? (
+              <div className="text-xs text-slate-500 dark:text-slate-400 py-3">
+                New selections after this update record pre-match modelProb separately from outcomes. Legacy rows remain preserved without invented Edge.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {shadowReport.byEdgeRange.map((eRow) => (
+                  <div key={eRow.key} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                        <span>{eRow.label}</span>
+                        {eRow.smallSample && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                            &lt;{MIN_RELIABLE_SAMPLE} decided
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                        {eRow.total} sel · {eRow.hits}H / {eRow.misses}M
+                        {eRow.avgModelProbPct != null ? ` · model ${eRow.avgModelProbPct.toFixed(1)}%` : ''}
+                        {eRow.avgImpliedPct != null ? ` vs ${eRow.avgImpliedPct.toFixed(1)}% imp` : ''}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono-num shrink-0">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white">
+                        {fmtPct(eRow.hitRatePct)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {eRow.decided} decided
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Closing Price, CLV & Data Quality Diagnostics */}
+      {shadowReport.totalSelections > 0 && (
+        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Closing Prices, CLV & Data Quality
+            </div>
+            <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+              {shadowReport.schemaCounts.completeV2} v2 complete · {shadowReport.schemaCounts.legacyV1} legacy v1
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+              <div className="text-slate-500 dark:text-slate-400">Closing captured</div>
+              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                {shadowReport.closingCapturedCount} ({fmtPct(shadowReport.closingCoverageOfPricedPct)} of priced)
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+              <div className="text-slate-500 dark:text-slate-400">Avg CLV (price)</div>
+              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                {fmtSignedPct(shadowReport.avgClvPct, 2)} ({shadowReport.clvCount})
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+              <div className="text-slate-500 dark:text-slate-400">Avg CLV (implied)</div>
+              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                {fmtSignedPct(shadowReport.avgClvProbDiffPct, 2)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+              <div className="text-slate-500 dark:text-slate-400">Validation checks</div>
+              <div
+                className={`font-bold font-mono-num mt-0.5 ${
+                  shadowReport.validationIssuesCount === 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {shadowReport.validationIssuesCount === 0
+                  ? 'All invariants passed'
+                  : `${shadowReport.validationIssuesCount} issue(s)`}
+              </div>
+            </div>
+          </div>
+
+          <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-1">
+            <span>Exact same book: {shadowReport.closingDiagnostics.exactSameBook}</span>
+            <span>0.5-lower same book: {shadowReport.closingDiagnostics.halfLowerSameBook}</span>
+            <span>Bookmaker mismatch: {shadowReport.closingDiagnostics.bookmakerMismatch}</span>
+            <span>Line unavailable at close: {shadowReport.closingDiagnostics.unavailable}</span>
+            <span>No closing snapshot: {shadowReport.closingDiagnostics.snapshotMissing + shadowReport.closingDiagnostics.pendingOrNoCloseYet}</span>
+            {apiMetrics?.dailyOddsBudget && (
+              <span>
+                Closing polls today: {apiMetrics.dailyOddsBudget.closingSnapshotsToday} ({apiMetrics.dailyOddsBudget.remainingToday}/{apiMetrics.dailyOddsBudget.limit} daily cap left)
+              </span>
+            )}
+          </div>
+
+          {shadowReport.schemaCounts.legacyClearedEdgeCount > 0 && (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Preserved {shadowReport.schemaCounts.legacyV1} historical records; cleared {shadowReport.schemaCounts.legacyClearedEdgeCount} legacy outcome-leaked Edge value(s) rather than fabricating pre-match probabilities.
+            </div>
+          )}
+
+          {shadowReport.validationIssuesCount > 0 && (
+            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {shadowReport.validationSampleMessages.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (viewMode === 'shadow') {
+    return (
+      <div className="space-y-3">
+        {topControlsBar}
+        {shadowLogSection}
+      </div>
+    );
+  }
+
   if (!legs.length) {
     return (
       <div className="space-y-3">
+        {topControlsBar}
         {balanceCard}
-        {roiCard}
+        {actualBettingCard}
         {confidenceCard}
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-500 dark:text-slate-400">
-          Leg stats appear once some of your legs have results. Tap Check results after your games.
+          Detailed leg breakdowns appear once some of your placed legs have settled. Tap Check results after your games.
         </div>
       </div>
     );
@@ -456,15 +874,16 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
 
   return (
     <div className="space-y-3">
+      {topControlsBar}
       {balanceCard}
-      {roiCard}
+      {actualBettingCard}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
           <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-            All legs
+            All placed legs
           </div>
-          {renderAggRow('Every settled leg', aggregate(legs))}
+          {renderAggRow('Every settled placed leg', aggregate(legs))}
           {missSummaryLine && (
             <div className="pt-2.5 mt-1 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 font-mono-num">
               {missSummaryLine}
@@ -530,14 +949,14 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({ bets, isDark }) => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
           <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-            By stat
+            By stat (placed)
           </div>
           {byStat.map((g) => renderAggRow(g.l, g.a))}
         </div>
 
         <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4">
           <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-            By leg odds
+            By leg odds (placed)
           </div>
           {byOdds.map((g) => renderAggRow(g.l, g.a))}
         </div>

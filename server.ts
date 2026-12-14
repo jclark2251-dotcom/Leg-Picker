@@ -913,9 +913,17 @@ interface RawSummaryResponse {
   pickcenter?: Array<{ spread?: number | string; details?: string }>;
 }
 
+function hasConfirmedBoxscoreStatsServer(bx: BoxScoreDoc | null | undefined): boolean {
+  if (!bx || !bx.done || !bx.m) return false;
+  const entries = Object.values(bx.m);
+  if (entries.length < 8) return false;
+  const activeCount = entries.filter((p) => p && !p.dnp && (p.MIN ?? 0) > 0).length;
+  return activeCount >= 6;
+}
+
 async function getBoxscoreServer(eid: string): Promise<{ doc: BoxScoreDoc; cached: boolean; spread: number | null; fav: string }> {
   const existing = cacheState.boxscores[eid];
-  if (existing?.done && existing.margin != null) {
+  if (existing && hasConfirmedBoxscoreStatsServer(existing) && existing.margin != null) {
     recordEspnCached(1);
     return { doc: existing, cached: true, spread: null, fav: '' };
   }
@@ -980,7 +988,7 @@ async function getBoxscoreServer(eid: string): Promise<{ doc: BoxScoreDoc; cache
     updatedAt: Date.now(),
   };
   cacheState.boxscores[eid] = doc;
-  if (done) {
+  if (hasConfirmedBoxscoreStatsServer(doc)) {
     enrichShadowLogsFromBoxscore(eid, doc);
   }
   scheduleSaveCache();
@@ -1250,10 +1258,43 @@ function sanitizeNumArray(arr: unknown, maxLen: number): number[] {
     .filter((v) => Number.isFinite(v));
 }
 
+function normalizeServerBookmakerId(s?: string | null): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .trim();
+}
+
+function serverBookmakersMatch(
+  logBookTitle?: string | null,
+  logBookKey?: string | null,
+  snapBookTitle?: string | null,
+  snapBookKey?: string | null
+): boolean {
+  const a1 = normalizeServerBookmakerId(logBookKey) || normalizeServerBookmakerId(logBookTitle);
+  const a2 = normalizeServerBookmakerId(logBookTitle);
+  const b1 = normalizeServerBookmakerId(snapBookKey) || normalizeServerBookmakerId(snapBookTitle);
+  const b2 = normalizeServerBookmakerId(snapBookTitle);
+  if (!a1 && !a2) return false;
+  if (!b1 && !b2) return false;
+  return (
+    (Boolean(a1) && (a1 === b1 || a1 === b2)) ||
+    (Boolean(a2) && (a2 === b1 || a2 === b2))
+  );
+}
+
+function cleanServerProb(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v >= 1) return null;
+  return v;
+}
+
 function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
   const odds = cleanServerPrice(raw.odds);
   const priceAtBuild = cleanServerPrice(raw.priceAtBuild) ?? undefined;
   const closingPrice = cleanServerPrice(raw.closingPrice) ?? undefined;
+  const buildPrice = priceAtBuild ?? odds ?? null;
+  const modelProb = cleanServerProb(raw.modelProb);
+
   let offered = typeof raw.offered === 'boolean' ? raw.offered : undefined;
   if (odds != null || priceAtBuild != null || closingPrice != null) {
     offered = true;
@@ -1265,6 +1306,40 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
       : undefined;
   const missReason =
     raw.missReason && ALLOWED_MISS_REASONS.has(raw.missReason) ? raw.missReason : undefined;
+
+  const implied = buildPrice != null && buildPrice > 1 ? 1 / buildPrice : null;
+  const closingImplied =
+    closingPrice != null && closingPrice > 1 ? 1 / closingPrice : null;
+
+  // Enforce zero outcome leakage: Edge exists ONLY when pre-match modelProb and build implied exist.
+  let edge: number | null = null;
+  let legacyLeakedEdgeCleared = Boolean(raw.legacyLeakedEdgeCleared);
+  if (modelProb != null) {
+    edge = implied != null ? Math.round((modelProb - implied) * 100000) / 100000 : null;
+  } else if (typeof raw.edge === 'number' && Number.isFinite(raw.edge)) {
+    legacyLeakedEdgeCleared = true;
+  }
+
+  let clv: number | null = null;
+  let clvProbDiff: number | null = null;
+  if (
+    buildPrice != null &&
+    buildPrice > 1 &&
+    closingPrice != null &&
+    closingPrice > 1 &&
+    raw.closingMatchType !== 'bookmaker_mismatch'
+  ) {
+    clv = Math.round((buildPrice / closingPrice - 1) * 100000) / 100000;
+    clvProbDiff =
+      implied != null && closingImplied != null
+        ? Math.round((closingImplied - implied) * 100000) / 100000
+        : null;
+  }
+
+  const createdAt =
+    Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0
+      ? Math.min(Date.now() + 86_400_000, Number(raw.createdAt))
+      : Date.now();
 
   return {
     id: String(raw.id || '').slice(0, 120),
@@ -1278,13 +1353,18 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
     priceAtBuild,
     closingPrice,
     bookmaker: typeof raw.bookmaker === 'string' ? raw.bookmaker.slice(0, 40) : undefined,
-    implied: typeof raw.implied === 'number' && Number.isFinite(raw.implied) ? raw.implied : undefined,
-    closingImplied:
-      typeof raw.closingImplied === 'number' && Number.isFinite(raw.closingImplied)
-        ? raw.closingImplied
-        : undefined,
-    edge: typeof raw.edge === 'number' && Number.isFinite(raw.edge) ? raw.edge : undefined,
-    clv: typeof raw.clv === 'number' && Number.isFinite(raw.clv) ? raw.clv : undefined,
+    bookmakerKey: typeof raw.bookmakerKey === 'string' ? raw.bookmakerKey.slice(0, 40) : null,
+    buildMarketLine:
+      typeof raw.buildMarketLine === 'number' && Number.isFinite(raw.buildMarketLine)
+        ? raw.buildMarketLine
+        : null,
+    pricingSource: raw.pricingSource ?? null,
+    implied,
+    closingImplied,
+    modelProb,
+    edge,
+    clv,
+    clvProbDiff,
     streak: Number.isFinite(Number(raw.streak)) ? Math.max(0, Math.round(Number(raw.streak))) : 0,
     last5: sanitizeNumArray(raw.last5, 10),
     last10: sanitizeNumArray(raw.last10, 15),
@@ -1304,6 +1384,9 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
     res: resVal,
     act: typeof raw.act === 'number' && Number.isFinite(raw.act) ? raw.act : null,
     settled: Boolean(raw.settled),
+    statsConfirmed: Boolean(raw.statsConfirmed),
+    settledAt:
+      typeof raw.settledAt === 'number' && Number.isFinite(raw.settledAt) ? raw.settledAt : null,
     missReason,
     actMin: typeof raw.actMin === 'number' && Number.isFinite(raw.actMin) ? raw.actMin : undefined,
     fouls: typeof raw.fouls === 'number' && Number.isFinite(raw.fouls) ? raw.fouls : undefined,
@@ -1311,10 +1394,43 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
       typeof raw.gameMargin === 'number' && Number.isFinite(raw.gameMargin)
         ? raw.gameMargin
         : undefined,
-    createdAt:
-      Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0
-        ? Math.min(Date.now() + 86_400_000, Number(raw.createdAt))
-        : Date.now(),
+    createdAt,
+    selectionTs:
+      typeof raw.selectionTs === 'number' && Number.isFinite(raw.selectionTs)
+        ? raw.selectionTs
+        : createdAt,
+    marketLookupTs:
+      typeof raw.marketLookupTs === 'number' && Number.isFinite(raw.marketLookupTs)
+        ? raw.marketLookupTs
+        : null,
+    marketChecked: Boolean(
+      raw.marketChecked || raw.marketLookupTs != null || offered !== undefined || buildPrice != null
+    ),
+    oddsStatus: raw.oddsStatus,
+    eligible: typeof raw.eligible === 'boolean' ? raw.eligible : null,
+    exclusionReason:
+      typeof raw.exclusionReason === 'string' ? raw.exclusionReason.slice(0, 160) : null,
+    includedInMulti: typeof raw.includedInMulti === 'boolean' ? raw.includedInMulti : null,
+    suggestedMultiId:
+      typeof raw.suggestedMultiId === 'string' ? raw.suggestedMultiId.slice(0, 80) : null,
+    placed: typeof raw.placed === 'boolean' ? raw.placed : null,
+    placedBetId:
+      typeof raw.placedBetId === 'number' && Number.isFinite(raw.placedBetId)
+        ? raw.placedBetId
+        : null,
+    closingCapturedAt:
+      typeof raw.closingCapturedAt === 'number' && Number.isFinite(raw.closingCapturedAt)
+        ? raw.closingCapturedAt
+        : null,
+    closingBookmaker:
+      typeof raw.closingBookmaker === 'string' ? raw.closingBookmaker.slice(0, 40) : null,
+    closingMarketLine:
+      typeof raw.closingMarketLine === 'number' && Number.isFinite(raw.closingMarketLine)
+        ? raw.closingMarketLine
+        : null,
+    closingMatchType: raw.closingMatchType ?? null,
+    schemaVersion: raw.schemaVersion ?? (modelProb != null ? 2 : 1),
+    legacyLeakedEdgeCleared: legacyLeakedEdgeCleared || undefined,
   };
 }
 
@@ -1375,7 +1491,7 @@ function mergeBookmakerMarkets(
 }
 
 function extractSnapshotLines(bookmakers: CachedBookmaker[]): OddsSnapshotLine[] {
-  const deduped = new Map<string, { item: OddsSnapshotLine; isExact: boolean }>();
+  const deduped = new Map<string, OddsSnapshotLine>();
   for (const bk of bookmakers) {
     for (const m of bk.markets || []) {
       const stat = MARKET_TO_STAT[m.key];
@@ -1390,26 +1506,25 @@ function extractSnapshotLines(bookmakers: CachedBookmaker[]): OddsSnapshotLine[]
         const line = isExact ? Math.round(pt) : Math.ceil(pt);
         if (line <= 0) continue;
         const normPlayer = normalizePlayerNameServer(o.description);
-        const key = `${bk.key}|${normPlayer}|${stat}|${line}`;
-        const prev = deduped.get(key);
-        if (!prev || (!prev.isExact && isExact)) {
+        // Key includes rawPoint so both exact (7) and half-lower (6.5) lines are preserved accurately
+        const key = `${bk.key}|${normPlayer}|${stat}|${line}|${pt}`;
+        if (!deduped.has(key)) {
           deduped.set(key, {
-            isExact,
-            item: {
-              bkKey: bk.key,
-              bkTitle: bk.title || bk.key,
-              player: o.description,
-              normPlayer,
-              stat,
-              line,
-              price: o.price,
-            },
+            bkKey: bk.key,
+            bkTitle: bk.title || bk.key,
+            player: o.description,
+            normPlayer,
+            stat,
+            line,
+            rawPoint: pt,
+            lineMatchType: isExact ? 'exact' : 'half_lower',
+            price: o.price,
           });
         }
       }
     }
   }
-  return Array.from(deduped.values(), (v) => v.item);
+  return Array.from(deduped.values());
 }
 
 function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
@@ -1433,17 +1548,6 @@ function enrichShadowLogsFromClosingCapture(
   capture: OddsSnapshotCapture,
   checkedMarkets?: string[]
 ): void {
-  const bestByKey = new Map<string, { price: number; bookmaker: string }>();
-  for (const line of capture.lines) {
-    if (!(line.price > 0)) continue;
-    const k = `${line.normPlayer}|${line.stat}|${line.line}`;
-    const prev = bestByKey.get(k);
-    const isSb = /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle);
-    if (!prev || isSb) {
-      bestByKey.set(k, { price: line.price, bookmaker: line.bkTitle || line.bkKey });
-    }
-  }
-
   const checkedStatSet = new Set<StatKey>(
     (checkedMarkets || capture.markets || [])
       .map((m) => MARKET_TO_STAT[m])
@@ -1451,39 +1555,88 @@ function enrichShadowLogsFromClosingCapture(
   );
 
   let updated = false;
-  for (const log of Object.values(cacheState.shadowLogs)) {
+  for (const [id, log] of Object.entries(cacheState.shadowLogs)) {
     if (log.eid !== eid) continue;
-    const k = `${normalizePlayerNameServer(log.name)}|${log.stat}|${log.line}`;
-    const hit = bestByKey.get(k);
-    if (!hit) {
-      if (
-        checkedStatSet.has(log.stat) &&
-        log.offered !== true &&
-        !cleanServerPrice(log.priceAtBuild) &&
-        !cleanServerPrice(log.odds) &&
-        !cleanServerPrice(log.closingPrice)
-      ) {
-        log.offered = false;
-        updated = true;
+    const normName = normalizePlayerNameServer(log.name);
+
+    const playerStatMatches = (capture.lines || []).filter((line) => {
+      if (!(line.price > 0) || line.stat !== log.stat || line.normPlayer !== normName) return false;
+      if (log.buildMarketLine != null && line.rawPoint != null) {
+        return Math.abs(line.rawPoint - log.buildMarketLine) < 1e-4;
+      }
+      return line.line === log.line;
+    });
+
+    if (!playerStatMatches.length) {
+      if (checkedStatSet.has(log.stat)) {
+        const next: ShadowLegLog = { ...log };
+        let touched = false;
+        if (
+          next.offered !== true &&
+          !cleanServerPrice(next.priceAtBuild) &&
+          !cleanServerPrice(next.odds) &&
+          !cleanServerPrice(next.closingPrice)
+        ) {
+          next.offered = false;
+          next.oddsStatus = 'not_offered';
+          touched = true;
+        }
+        if (!next.closingMatchType && !cleanServerPrice(next.closingPrice)) {
+          next.closingMatchType = 'unavailable';
+          touched = true;
+        }
+        if (touched) {
+          cacheState.shadowLogs[id] = sanitizeServerShadowLog(next);
+          updated = true;
+        }
       }
       continue;
     }
-    log.closingPrice = hit.price;
-    log.closingImplied = 1 / hit.price;
-    log.offered = true;
-    if (!log.bookmaker) log.bookmaker = hit.bookmaker;
-    const buildPrice = cleanServerPrice(log.priceAtBuild) ?? cleanServerPrice(log.odds) ?? undefined;
-    if (buildPrice && buildPrice > 0) {
-      log.clv = buildPrice / hit.price - 1;
-      log.implied = 1 / buildPrice;
-    }
-    if (log.settled && (log.res === true || log.res === false)) {
-      const refPrice = buildPrice || hit.price;
-      if (refPrice > 0) {
-        log.implied = 1 / refPrice;
-        log.edge = (log.res ? 1 : 0) - log.implied;
+
+    const hasExplicitBook = Boolean(log.bookmaker || log.bookmakerKey);
+    let chosen: OddsSnapshotLine | undefined;
+    if (hasExplicitBook) {
+      chosen = playerStatMatches.find((line) =>
+        serverBookmakersMatch(log.bookmaker, log.bookmakerKey, line.bkTitle, line.bkKey)
+      );
+      if (!chosen) {
+        // Strictly refuse to silently substitute another bookmaker
+        if (log.closingMatchType !== 'bookmaker_mismatch' || log.closingPrice != null) {
+          cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+            ...log,
+            closingPrice: null,
+            closingImplied: null,
+            clv: null,
+            clvProbDiff: null,
+            closingBookmaker: null,
+            closingMatchType: 'bookmaker_mismatch',
+          });
+          updated = true;
+        }
+        continue;
       }
+    } else {
+      chosen =
+        playerStatMatches.find(
+          (line) => /sportsbet/i.test(line.bkKey) || /sportsbet/i.test(line.bkTitle)
+        ) || playerStatMatches[0];
     }
+
+    if (!chosen || !(chosen.price > 0)) continue;
+    const isHalfLower =
+      chosen.lineMatchType === 'half_lower' ||
+      (chosen.rawPoint != null && Math.abs(chosen.rawPoint - (log.line - 0.5)) < 1e-4);
+
+    // Note: sanitizeServerShadowLog handles implied, closingImplied, clv, clvProbDiff and never fabricates edge
+    cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+      ...log,
+      offered: true,
+      closingPrice: chosen.price,
+      closingCapturedAt: log.closingCapturedAt ?? capture.ts,
+      closingBookmaker: chosen.bkTitle || chosen.bkKey || log.bookmaker || null,
+      closingMarketLine: chosen.rawPoint ?? chosen.line,
+      closingMatchType: isHalfLower ? 'half_lower_same_book' : 'exact_same_book',
+    });
     updated = true;
   }
   if (updated) {
@@ -1492,45 +1645,56 @@ function enrichShadowLogsFromClosingCapture(
 }
 
 function enrichShadowLogsFromBoxscore(eid: string, bx: BoxScoreDoc): void {
-  if (!bx.done) return;
+  if (!hasConfirmedBoxscoreStatsServer(bx)) return;
   let updated = false;
-  for (const log of Object.values(cacheState.shadowLogs)) {
+  const now = Date.now();
+  for (const [id, log] of Object.entries(cacheState.shadowLogs)) {
     if (log.eid !== eid) continue;
+    const alreadyConfirmed =
+      log.settled && log.statsConfirmed && log.res != null && (log.res !== false || Boolean(log.missReason));
+    if (alreadyConfirmed) continue;
+
     const a = bx.m[log.pid];
     if (!a || a.dnp) {
-      if (log.res !== 'void') {
-        log.res = 'void';
-        log.act = null;
-        log.settled = true;
-        updated = true;
-      }
+      cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+        ...log,
+        res: 'void',
+        act: null,
+        settled: true,
+        statsConfirmed: true,
+        settledAt: log.settledAt ?? now,
+      });
+      updated = true;
       continue;
     }
+
     const actual = a[log.stat];
+    if (typeof actual !== 'number' || !Number.isFinite(actual)) {
+      continue;
+    }
+
     const hit = actual >= log.line;
-    log.act = actual;
-    log.res = hit;
-    log.settled = true;
+    const next: ShadowLegLog = {
+      ...log,
+      act: actual,
+      res: hit,
+      settled: true,
+      statsConfirmed: true,
+      settledAt: log.settledAt ?? now,
+    };
     if (!hit) {
       const rev = buildLegMissReview(actual, log.line, a, bx, log.avgMin5);
-      log.missReason = rev.missReason;
-      log.actMin = rev.actMin;
-      log.fouls = rev.fouls;
-      log.gameMargin = rev.gameMargin;
+      next.missReason = rev.missReason;
+      next.actMin = rev.actMin;
+      next.fouls = rev.fouls;
+      next.gameMargin = rev.gameMargin;
+    } else {
+      next.missReason = undefined;
+      next.actMin = a.MIN;
+      next.fouls = a.PF;
+      next.gameMargin = bx.margin;
     }
-    const cleanBuild = cleanServerPrice(log.priceAtBuild) ?? cleanServerPrice(log.odds);
-    const cleanClose = cleanServerPrice(log.closingPrice);
-    const refPrice = cleanBuild ?? cleanClose;
-    if (refPrice && refPrice > 0) {
-      log.implied = 1 / refPrice;
-      log.edge = (hit ? 1 : 0) - log.implied;
-    }
-    if (cleanClose && cleanClose > 0) {
-      log.closingImplied = 1 / cleanClose;
-      if (cleanBuild && cleanBuild > 0) {
-        log.clv = cleanBuild / cleanClose - 1;
-      }
-    }
+    cacheState.shadowLogs[id] = sanitizeServerShadowLog(next);
     updated = true;
   }
   if (updated) {
@@ -1562,12 +1726,12 @@ async function settleOverdueShadowLogsServer(targetEids?: string[], minAgeHours 
     for (const eid of Array.from(overdueEids).slice(0, 30)) {
       try {
         const cachedBx = cacheState.boxscores[eid];
-        if (cachedBx?.done) {
+        if (cachedBx && hasConfirmedBoxscoreStatsServer(cachedBx)) {
           enrichShadowLogsFromBoxscore(eid, cachedBx);
           settledEidsCount++;
         } else {
           const { doc } = await getBoxscoreServer(eid);
-          if (doc.done) {
+          if (hasConfirmedBoxscoreStatsServer(doc)) {
             settledEidsCount++;
           }
         }
@@ -1598,13 +1762,8 @@ function recordOddsSnapshot(
   }
 ): OddsSnapshotCapture | null {
   if (!isValidEid(eid)) return null;
-  let lines = bookmakers.length ? extractSnapshotLines(bookmakers) : [];
-  if (kind === 'closing' && meta?.top3Legs?.length) {
-    const allowedKeys = new Set(
-      meta.top3Legs.map((l) => `${normalizePlayerNameServer(l.name)}|${l.stat}|${l.line}`)
-    );
-    lines = lines.filter((line) => allowedKeys.has(`${line.normPlayer}|${line.stat}|${line.line}`));
-  }
+  // Keep all extracted lines for the paid markets so every shadow leg in this game can receive closing prices (0 extra credits)
+  const lines = bookmakers.length ? extractSnapshotLines(bookmakers) : [];
   if (kind === 'manual' && !lines.length) return null;
 
   const now = Date.now();
@@ -2083,19 +2242,23 @@ async function pollClosingOddsSnapshots(): Promise<void> {
       const startMs = Date.parse(startStr);
       if (!Number.isFinite(startMs)) continue;
       const msToTip = startMs - now;
-      // Trigger ~10 min before tip-off (12 min before down to 1 min after tip if delayed)
-      if (msToTip > 12 * 60 * 1000 || msToTip < -60 * 1000) continue;
+      // Trigger ~15 min before tip-off down to 2 min after scheduled tip
+      if (msToTip > 15 * 60 * 1000 || msToTip < -2 * 60 * 1000) continue;
 
-      // Top 3 ranked legs per game (derive only the markets those top 3 legs need)
+      const gameShadowLegs = Object.values(cacheState.shadowLogs).filter((l) => l.eid === w.eid);
       const top3 = selectTop3RankedLegsForGame(w.eid);
+      const allShadowMarkets = Array.from(
+        new Set(gameShadowLegs.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
+      );
       const top3Markets = Array.from(
         new Set(top3.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
       );
-      const markets = top3Markets.length
-        ? top3Markets
-        : w.markets.length
-          ? w.markets
-          : [...ALLOWED_ODDS_MARKETS];
+
+      // Request all game shadow markets when daily budget permits; fall back to top3 markets if tight
+      const fullMarkets = allShadowMarkets.length ? allShadowMarkets : w.markets.length ? w.markets : [...ALLOWED_ODDS_MARKETS];
+      const tightMarkets = top3Markets.length ? top3Markets : fullMarkets;
+      const fullBudgetCheck = canTakeClosingSnapshotToday(fullMarkets.length);
+      const markets = fullBudgetCheck.allowed ? fullMarkets : tightMarkets;
 
       const budgetCheck = canTakeClosingSnapshotToday(markets.length);
       if (!budgetCheck.allowed) {
@@ -2133,14 +2296,15 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         const matchedKeys = new Set(
           (resOdds.capture?.lines || []).map((line) => `${line.normPlayer}|${line.stat}|${line.line}`)
         );
+        const legsEvaluated = gameShadowLegs.length ? gameShadowLegs : top3;
         cacheState.closingCreditLogs.push({
           ts: Date.now(),
           eid: w.eid,
           game: w.game || resolvedTeams?.game || w.eid,
           creditsUsed: resOdds.creditsUsed,
           markets,
-          topLegsCount: top3.length,
-          matchedLegsCount: top3.filter((l) =>
+          topLegsCount: legsEvaluated.length,
+          matchedLegsCount: legsEvaluated.filter((l) =>
             matchedKeys.has(`${normalizePlayerNameServer(l.name)}|${l.stat}|${l.line}`)
           ).length,
         });
@@ -2792,9 +2956,9 @@ async function startServer(): Promise<void> {
         continue;
       }
       const merged: ShadowLegLog = existing
-        ? {
+        ? sanitizeServerShadowLog({
             ...existing,
-            odds: l.odds ?? existing.odds ?? null,
+            odds: cleanServerPrice(existing.odds) ?? l.odds ?? null,
             priceAtBuild: cleanServerPrice(existing.priceAtBuild) ?? cleanServerPrice(l.priceAtBuild) ?? undefined,
             closingPrice: cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
             offered:
@@ -2804,9 +2968,24 @@ async function startServer(): Promise<void> {
                   ? false
                   : undefined,
             bookmaker: existing.bookmaker || l.bookmaker,
-            clv: existing.clv ?? l.clv,
-            closingImplied: existing.closingImplied ?? l.closingImplied,
-          }
+            bookmakerKey: existing.bookmakerKey || l.bookmakerKey,
+            buildMarketLine: existing.buildMarketLine ?? l.buildMarketLine,
+            pricingSource: existing.pricingSource ?? l.pricingSource,
+            modelProb: cleanServerProb(existing.modelProb) ?? cleanServerProb(l.modelProb),
+            marketChecked: Boolean(existing.marketChecked || l.marketChecked),
+            marketLookupTs: existing.marketLookupTs ?? l.marketLookupTs,
+            oddsStatus: l.oddsStatus ?? existing.oddsStatus,
+            eligible: l.eligible ?? existing.eligible,
+            exclusionReason: l.exclusionReason ?? existing.exclusionReason,
+            includedInMulti: existing.includedInMulti || l.includedInMulti || null,
+            suggestedMultiId: existing.suggestedMultiId || l.suggestedMultiId,
+            placed: existing.placed || l.placed || null,
+            placedBetId: existing.placedBetId ?? l.placedBetId,
+            closingCapturedAt: existing.closingCapturedAt ?? l.closingCapturedAt,
+            closingBookmaker: existing.closingBookmaker ?? l.closingBookmaker,
+            closingMarketLine: existing.closingMarketLine ?? l.closingMarketLine,
+            closingMatchType: existing.closingMatchType ?? l.closingMatchType,
+          })
         : l;
       cacheState.shadowLogs[l.id] = merged;
       logsUpdated = true;
@@ -2817,7 +2996,7 @@ async function startServer(): Promise<void> {
           enrichShadowLogsFromClosingCapture(merged.eid, closing);
         }
         const bx = cacheState.boxscores[merged.eid];
-        if (bx?.done && (!merged.settled || (merged.res === false && !merged.missReason))) {
+        if (bx && hasConfirmedBoxscoreStatsServer(bx) && (!merged.settled || !merged.statsConfirmed || (merged.res === false && !merged.missReason))) {
           enrichShadowLogsFromBoxscore(merged.eid, bx);
         } else if (!merged.settled || merged.res == null) {
           overdueCandidateEids.add(merged.eid);
@@ -2829,12 +3008,12 @@ async function startServer(): Promise<void> {
       await settleOverdueShadowLogsServer(Array.from(overdueCandidateEids), 4);
     }
 
-    // Cap stored shadowLogs cleanly
+    // Retain up to 5000 historical shadow logs on server
     const entries = Object.entries(cacheState.shadowLogs);
-    if (entries.length > 2000) {
+    if (entries.length > 5000) {
       entries
         .sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0))
-        .slice(0, entries.length - 2000)
+        .slice(0, entries.length - 5000)
         .forEach(([k]) => delete cacheState.shadowLogs[k]);
     }
 

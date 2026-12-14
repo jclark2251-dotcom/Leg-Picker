@@ -55,9 +55,11 @@ import {
   updateDailyOddsBudgetServer,
 } from './lib/odds';
 import {
+  AutoMultiBuildSummary,
   buildAutoMultis,
   buildBetsCsv,
   computeInsights,
+  computePreMatchModelProb,
   confidenceOf,
   marginOf,
   oppDefRatio,
@@ -66,11 +68,15 @@ import {
 } from './lib/analytics';
 import { buildLegMissReview } from './lib/missReview';
 import {
+  downloadShadowLogCsv,
   getAllShadowLogs,
   getOverduePendingShadowEids,
+  hasConfirmedBoxscoreStats,
+  markShadowEventLookupFailed,
+  recordShadowBetPlaced,
+  recordShadowBuildOutcome,
   recordShadowLogs,
   settleShadowLogs,
-  downloadShadowLogCsv,
   updateShadowLogOdds,
 } from './lib/shadowLog';
 import {
@@ -972,6 +978,11 @@ export default function App() {
   const [slipMultis, setSlipMultis] = useState<MultiSlip[]>([]);
   const [slipReqCount, setSlipReqCount] = useState<number>(1);
   const [slipSkipped, setSlipSkipped] = useState<number>(0);
+  const [slipBuildSummary, setSlipBuildSummary] = useState<AutoMultiBuildSummary | null>(null);
+  const [shadowLogs, setShadowLogs] = useState<ShadowLegLog[]>(() => getAllShadowLogs());
+  const refreshShadowLogs = useCallback(() => {
+    setShadowLogs(getAllShadowLogs());
+  }, []);
 
   // Modal State
   const [modal, setModal] = useState<ModalState>({ type: 'none' });
@@ -1304,6 +1315,14 @@ export default function App() {
                     const last10Vals = lg.slice(0, 10).map((g) => g[s] ?? 0);
                     const woVals = wo.map((g) => g[s] ?? 0);
                     const v20 = lg.slice(0, 20).map((g) => g[s] ?? 0);
+                    const modelProb = computePreMatchModelProb({
+                      v: v20,
+                      last10: last10Vals,
+                      last5: last5Vals,
+                      withoutValues: woVals,
+                      woOn: useWo,
+                      line: selLine,
+                    });
                     const cand: CandidateLeg = {
                       pid: p.id,
                       name: p.name,
@@ -1322,12 +1341,14 @@ export default function App() {
                       eid: curGame.eid,
                       game: curGame.name,
                       start: curGame.start,
+                      modelProb,
                     };
                     allFound.push(cand);
 
                     if (curGame.eid) {
                       const avg5 = last5Vals.reduce((a, b) => a + b, 0) / last5Vals.length;
                       const defR = oppDefRatio(cand, teams, activeCtx);
+                      const nowTs = Date.now();
                       shadowEntries.push({
                         id: `${curGame.eid}|${p.id}|${s}|${selLine}`,
                         pid: p.id,
@@ -1336,6 +1357,9 @@ export default function App() {
                         stat: s,
                         line: selLine,
                         odds: null,
+                        modelProb,
+                        implied: null,
+                        edge: null,
                         streak: streakOf(cand),
                         last5: last5Vals,
                         last10: last10Vals,
@@ -1353,7 +1377,11 @@ export default function App() {
                         res: null,
                         act: null,
                         settled: false,
-                        createdAt: Date.now(),
+                        createdAt: nowTs,
+                        selectionTs: nowTs,
+                        marketChecked: false,
+                        oddsStatus: 'not_checked',
+                        schemaVersion: 2,
                       });
                     }
                   }
@@ -1378,8 +1406,11 @@ export default function App() {
 
         if (shadowEntries.length) {
           recordShadowLogs(shadowEntries);
+          refreshShadowLogs();
           const mergedTeamsMap = curGame.eid ? { ...teamsByGame, [curGame.eid]: teams } : teamsByGame;
-          void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), mergedTeamsMap);
+          void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), mergedTeamsMap).then(() =>
+            refreshShadowLogs()
+          );
         }
         setStatTab(STAT_KEYS.find((s) => allFound.some((c) => c.stat === s)) || 'PTS');
         setAnalyzeProgress('');
@@ -1388,20 +1419,52 @@ export default function App() {
         setAnalyzing(false);
       }
     },
-    [addLog, ctxByGame, curGame, gameCtx, minMin, minWo, navigate, outSet, refreshApiMetrics, showToast, teams, teamsByGame]
+    [
+      addLog,
+      ctxByGame,
+      curGame,
+      gameCtx,
+      minMin,
+      minWo,
+      navigate,
+      outSet,
+      refreshApiMetrics,
+      refreshShadowLogs,
+      showToast,
+      teams,
+      teamsByGame,
+    ]
   );
 
   const syncPickedAndShadowOdds = useCallback(
-    (updatedCands: CandidateLeg[], bkTitle?: string) => {
+    (updatedCands: CandidateLeg[], bkTitle?: string, bkKey?: string) => {
+      const lookupTs = Date.now();
       updatedCands.forEach((c) => {
         const legEid = c.eid || curGame.eid;
         if (!legEid) return;
+        const resolvedTitle = c.bookmakerTitle || bkTitle;
+        const resolvedKey = c.bookmakerKey || bkKey;
         if (c.odds != null && c.odds > 0) {
-          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, c.odds, bkTitle, true);
-        } else if (bkTitle || c.offered === false) {
-          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, null, bkTitle, false);
+          const pricingSource =
+            c.pricingLineMatch === 'half_lower'
+              ? 'bookmaker_half_lower'
+              : c.pricingLineMatch === 'exact'
+                ? 'bookmaker_exact'
+                : 'manual';
+          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, c.odds, resolvedTitle, true, {
+            bookmakerKey: resolvedKey,
+            buildMarketLine: c.buildMarketLine ?? c.sel,
+            pricingSource,
+            lookupTs,
+          });
+        } else if (resolvedTitle || resolvedKey || c.offered === false) {
+          updateShadowLogOdds(legEid, c.pid, c.stat, c.sel, null, resolvedTitle, false, {
+            bookmakerKey: resolvedKey,
+            lookupTs,
+          });
         }
       });
+      refreshShadowLogs();
       setPickedLegs((prev) =>
         prev.map((p) => {
           const match = updatedCands.find(
@@ -1422,11 +1485,22 @@ export default function App() {
                   ? match.odds
                   : p.odds;
           const nextOffered = nextOdds != null && nextOdds > 0 ? true : hasPrices ? false : match.offered ?? p.offered;
-          return { ...p, prices: match.prices || p.prices, odds: nextOdds, offered: nextOffered };
+          return {
+            ...p,
+            prices: match.prices || p.prices,
+            odds: nextOdds,
+            offered: nextOffered,
+            bookmakerKey: match.bookmakerKey ?? p.bookmakerKey,
+            bookmakerTitle: match.bookmakerTitle ?? p.bookmakerTitle,
+            buildMarketLine:
+              match.sel === p.sel ? match.buildMarketLine ?? p.buildMarketLine : p.buildMarketLine,
+            pricingLineMatch:
+              match.sel === p.sel ? match.pricingLineMatch ?? p.pricingLineMatch : p.pricingLineMatch,
+          };
         })
       );
     },
-    [curGame.eid]
+    [curGame.eid, refreshShadowLogs]
   );
 
   // Server-side Odds API actions (10-min shared cache, key stays on server, 500 credits/mo free tier)
@@ -1461,6 +1535,10 @@ export default function App() {
       if (finalQuota) setOddsQuota(finalQuota);
       setBookmakers(bks);
       if (!bks.length) {
+        if (curGame.eid) {
+          markShadowEventLookupFailed(curGame.eid);
+          refreshShadowLogs();
+        }
         setOddsMsg('No bookmakers returned for this game.');
         return;
       }
@@ -1532,8 +1610,10 @@ export default function App() {
       const { nextCands, pricedCount } = applied;
       const activeBk = bks[idx];
       setCands(nextCands);
-      syncPickedAndShadowOdds(nextCands, activeBk.title);
-      void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+      syncPickedAndShadowOdds(nextCands, activeBk.title, activeBk.key);
+      void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+        refreshShadowLogs()
+      );
       const creditNote = !anyFreshFetch
         ? finalStale
           ? 'cached · monthly limit reached'
@@ -1549,6 +1629,10 @@ export default function App() {
       );
       void refreshApiMetrics();
     } catch (e) {
+      if (curGame.eid) {
+        markShadowEventLookupFailed(curGame.eid);
+        refreshShadowLogs();
+      }
       const msg = (e as Error).message || 'Could not load odds';
       if (msg.includes('not configured')) {
         setOddsServerConfigured(false);
@@ -1567,8 +1651,10 @@ export default function App() {
     if (!bookmakers || !bookmakers[idx]) return;
     const { nextCands, pricedCount } = applyBookmakerPrices(cands, bookmakers[idx]);
     setCands(nextCands);
-    syncPickedAndShadowOdds(nextCands, bookmakers[idx].title);
-    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+    syncPickedAndShadowOdds(nextCands, bookmakers[idx].title, bookmakers[idx].key);
+    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+      refreshShadowLogs()
+    );
     setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bookmakers[idx].title}. Type any missing odds by hand.`);
   };
 
@@ -1620,16 +1706,26 @@ export default function App() {
   const currentInsights = useMemo(() => computeInsights(activeBets), [activeBets]);
 
   const handleBuildAuto = () => {
-    const { multis, skippedCount } = buildAutoMultis(cands, null, activeBets, currentInsights);
-    setSlipMultis(multis);
-    setSlipReqCount(multis.length);
-    setSlipSkipped(skippedCount);
+    const buildTs = Date.now();
+    const result = buildAutoMultis(cands, null, activeBets, currentInsights, {
+      buildTimestamp: buildTs,
+    });
+    setSlipMultis(result.multis);
+    setSlipReqCount(result.multis.length);
+    setSlipSkipped(result.skippedCount);
+    setSlipBuildSummary(result.summary);
+    recordShadowBuildOutcome(result.evaluations, result.multis, buildTs);
+    refreshShadowLogs();
+    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+      refreshShadowLogs()
+    );
     setSlipOpen(true);
   };
 
   const handleBuildManual = () => {
     if (!pickedLegs.length) return;
     const total = pickedLegs.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
+    setSlipBuildSummary(null);
     setSlipMultis([
       {
         legs: pickedLegs,
@@ -1706,8 +1802,15 @@ export default function App() {
         currentLeg.sel,
         cleanOdds,
         bookmakers?.[selectedBkIdx]?.title,
-        true
+        true,
+        {
+          bookmakerKey: bookmakers?.[selectedBkIdx]?.key,
+          buildMarketLine: currentLeg.sel,
+          pricingSource: 'manual',
+          lookupTs: Date.now(),
+        }
       );
+      refreshShadowLogs();
     }
 
     const total = nextPicked.reduce((a, c) => a * ((c.odds ?? 0) > 0 ? (c.odds ?? 1) : 1), 1);
@@ -1788,7 +1891,11 @@ export default function App() {
     const bet = makeSavedBet(m, index, stake, actualOdds);
     const updated = [bet, ...allBetsRef.current];
     persistBetsState(updated, [bet]);
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
+    recordShadowBetPlaced(bet, curGame.eid);
+    refreshShadowLogs();
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame).then(() =>
+      refreshShadowLogs()
+    );
     if (m.manual) {
       setPickedLegs([]);
       setCands((prev) => prev.map((c) => ({ ...c, pick: false })));
@@ -1814,7 +1921,11 @@ export default function App() {
     const orderedCreated = [...created].reverse();
     const updated = [...orderedCreated, ...allBetsRef.current];
     persistBetsState(updated, created);
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
+    created.forEach((b) => recordShadowBetPlaced(b, curGame.eid));
+    refreshShadowLogs();
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame).then(() =>
+      refreshShadowLogs()
+    );
     setSlipOpen(false);
     setBetsView('bets');
     navigate(4);
@@ -1831,7 +1942,7 @@ export default function App() {
       for (const eid of overdueEids.slice(0, 25)) {
         try {
           const bx = await getBoxscoreWithCache(eid);
-          if (bx.done) {
+          if (hasConfirmedBoxscoreStats(bx)) {
             const changedCount = settleShadowLogs(eid, bx);
             if (changedCount > 0) {
               settledShadowEids.push(eid);
@@ -1844,11 +1955,13 @@ export default function App() {
 
       if (settledShadowEids.length > 0) {
         await syncClosingPricesForEvents(settledShadowEids).catch(() => {});
+        refreshShadowLogs();
         await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+        refreshShadowLogs();
       }
       return settledShadowEids.length;
     },
-    [addLog, teamsByGame]
+    [addLog, refreshShadowLogs, teamsByGame]
   );
 
   useEffect(() => {
@@ -1924,12 +2037,12 @@ export default function App() {
           if (!cache[eid]) {
             cache[eid] = await getBoxscoreWithCache(eid);
           }
-          if (cache[eid].done) {
+          if (hasConfirmedBoxscoreStats(cache[eid])) {
             settledEids.add(eid);
             settleShadowLogs(eid, cache[eid]);
           }
         }
-        if (uniqueIds.some((eid) => !cache[eid]?.done)) {
+        if (uniqueIds.some((eid) => !hasConfirmedBoxscoreStats(cache[eid]))) {
           notFinal++;
           continue;
         }
@@ -1941,15 +2054,21 @@ export default function App() {
             l.res = 'void';
             l.act = null;
           } else {
-            l.act = a[l.stat];
-            const hit = a[l.stat] >= l.line;
+            const actualVal = a[l.stat];
+            if (typeof actualVal !== 'number' || !Number.isFinite(actualVal)) {
+              l.res = null;
+              l.act = null;
+              return;
+            }
+            l.act = actualVal;
+            const hit = actualVal >= l.line;
             l.res = hit;
             if (!hit) {
               const resolvedAvgMin =
                 l.avgMin ??
                 shadowAvgByEidPid.get(`${legEid}|${l.pid}`) ??
                 shadowAvgByPid.get(l.pid);
-              const rev = buildLegMissReview(a[l.stat], l.line, a, bx, resolvedAvgMin);
+              const rev = buildLegMissReview(actualVal, l.line, a, bx, resolvedAvgMin);
               l.missReason = rev.missReason;
               l.actMin = rev.actMin;
               if (rev.avgMin !== undefined) l.avgMin = rev.avgMin;
@@ -1959,12 +2078,17 @@ export default function App() {
           }
         });
         const liveLegs = x.legs.filter((l) => l.res !== 'void');
+        const hasPendingLeg = liveLegs.some((l) => l.res == null);
         const hasVoid = liveLegs.length < x.legs.length;
         if (!liveLegs.length) {
           x.status = 'void';
           x.odds = 1.0;
         } else if (liveLegs.some((l) => l.res === false)) {
           x.status = 'lost';
+        } else if (hasPendingLeg) {
+          // Never mark a multi won while any live leg remains pending
+          notFinal++;
+          continue;
         } else {
           x.status = 'won';
           if (hasVoid) {
@@ -2064,9 +2188,14 @@ export default function App() {
 
     if (settledEids.size > 0) {
       const eidsArr = Array.from(settledEids);
-      void syncClosingPricesForEvents(eidsArr).then(() =>
-        syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame)
-      );
+      void syncClosingPricesForEvents(eidsArr).then(() => {
+        refreshShadowLogs();
+        return syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame).then(() =>
+          refreshShadowLogs()
+        );
+      });
+    } else {
+      refreshShadowLogs();
     }
 
     const parts: string[] = [];
@@ -2093,6 +2222,7 @@ export default function App() {
     pushServerConfigured,
     pushSubscribed,
     refreshApiMetrics,
+    refreshShadowLogs,
     settleOverduePendingShadowLogs,
     showBanner,
     showToast,
@@ -2211,7 +2341,7 @@ export default function App() {
       }
     });
 
-    const todo = ids.filter((id) => nextBoxes[id]?.done && !triedAutoSettle.current.has(id));
+    const todo = ids.filter((id) => hasConfirmedBoxscoreStats(nextBoxes[id]) && !triedAutoSettle.current.has(id));
     if (todo.length) {
       todo.forEach((id) => triedAutoSettle.current.add(id));
       await handleSettle();
@@ -2332,6 +2462,21 @@ export default function App() {
       navigate(4);
       void syncNow(true);
       void refreshLive();
+      if (t === 'stats') {
+        refreshShadowLogs();
+        void refreshApiMetrics();
+        const recentEids = Array.from(
+          new Set(
+            getAllShadowLogs()
+              .filter((l) => l.eid && l.closingPrice == null)
+              .slice(-150)
+              .map((l) => l.eid)
+          )
+        ).slice(0, 15);
+        if (recentEids.length > 0) {
+          void syncClosingPricesForEvents(recentEids).then(() => refreshShadowLogs());
+        }
+      }
     }
   };
 
@@ -2647,6 +2792,15 @@ export default function App() {
               const nextOffered =
                 nextOdds != null && nextOdds > 0 ? true : hasBookmakerPrices ? false : target.offered;
               const targetEid = target.eid || curGame.eid;
+              const nextModelProb = computePreMatchModelProb({
+                v: target.v,
+                last10: target.v.slice(0, 10),
+                last5: target.n,
+                withoutValues: target.w,
+                woOn: target.woOn,
+                line,
+              });
+              const activeBk = bookmakers?.[selectedBkIdx];
               setCands((prev) =>
                 prev.map((c, i) =>
                   i === idx
@@ -2655,6 +2809,8 @@ export default function App() {
                         sel: line,
                         odds: nextOdds,
                         offered: nextOffered,
+                        modelProb: nextModelProb,
+                        buildMarketLine: nextOdds != null ? line : null,
                       }
                     : c
                 )
@@ -2662,10 +2818,62 @@ export default function App() {
               setPickedLegs((prev) =>
                 prev.map((p) =>
                   p.pid === target.pid && p.stat === target.stat && (p.eid || curGame.eid) === targetEid
-                    ? { ...p, sel: line, odds: nextOdds, offered: nextOffered }
+                    ? {
+                        ...p,
+                        sel: line,
+                        odds: nextOdds,
+                        offered: nextOffered,
+                        modelProb: nextModelProb,
+                        buildMarketLine: nextOdds != null ? line : null,
+                      }
                     : p
                 )
               );
+              if (targetEid && line !== target.sel) {
+                const nowTs = Date.now();
+                const avg5 = target.n.length
+                  ? target.n.reduce((a, b) => a + b, 0) / target.n.length
+                  : 0;
+                const defR = oppDefRatio(target, teams, (targetEid && ctxByGame[targetEid]) || gameCtx, teamsByGame, ctxByGame);
+                recordShadowLogs([
+                  {
+                    id: `${targetEid}|${target.pid}|${target.stat}|${line}`,
+                    pid: target.pid,
+                    name: target.name,
+                    team: target.team,
+                    stat: target.stat,
+                    line,
+                    odds: null,
+                    modelProb: nextModelProb,
+                    implied: null,
+                    edge: null,
+                    streak: streakOf({ ...target, sel: line }),
+                    last5: target.n,
+                    last10: target.v.slice(0, 10),
+                    withoutValues: target.w,
+                    avgMin5: target.avgMin5 ?? 0,
+                    spread: ((targetEid && ctxByGame[targetEid]) || gameCtx)?.spread ?? null,
+                    b2b: Boolean(((targetEid && ctxByGame[targetEid]) || gameCtx)?.b2b?.[target.team]),
+                    oppDef: defR != null ? Math.round((defR - 1) * 10000) / 100 : null,
+                    outPlayers: teams.flatMap((t) => t.players.filter((p) => outSet.has(p.id)).map((p) => p.name)),
+                    hoursToTip: target.start
+                      ? Math.max(0, (new Date(target.start).getTime() - nowTs) / 3600000)
+                      : 0,
+                    avgDivLine: line > 0 ? avg5 / line : 0,
+                    game: target.game || curGame.name,
+                    eid: targetEid,
+                    start: target.start || curGame.start,
+                    res: null,
+                    act: null,
+                    settled: false,
+                    createdAt: nowTs,
+                    selectionTs: nowTs,
+                    marketChecked: false,
+                    oddsStatus: 'not_checked',
+                    schemaVersion: 2,
+                  },
+                ]);
+              }
               if (nextOdds != null && nextOdds > 0) {
                 updateShadowLogOdds(
                   targetEid,
@@ -2673,9 +2881,16 @@ export default function App() {
                   target.stat,
                   line,
                   nextOdds,
-                  bookmakers?.[selectedBkIdx]?.title,
-                  true
+                  activeBk?.title || target.bookmakerTitle || undefined,
+                  true,
+                  {
+                    bookmakerKey: activeBk?.key || target.bookmakerKey,
+                    buildMarketLine: line,
+                    pricingSource: hasBookmakerPrices ? 'bookmaker_exact' : 'manual',
+                    lookupTs: Date.now(),
+                  }
                 );
+                refreshShadowLogs();
               } else if (hasBookmakerPrices) {
                 updateShadowLogOdds(
                   targetEid,
@@ -2683,9 +2898,14 @@ export default function App() {
                   target.stat,
                   line,
                   null,
-                  bookmakers?.[selectedBkIdx]?.title,
-                  false
+                  activeBk?.title || target.bookmakerTitle || undefined,
+                  false,
+                  {
+                    bookmakerKey: activeBk?.key || target.bookmakerKey,
+                    lookupTs: Date.now(),
+                  }
                 );
+                refreshShadowLogs();
               }
             }}
             onUpdateOdds={(idx, odds) => {
@@ -2694,6 +2914,7 @@ export default function App() {
               const cleanOdds = odds != null && odds > 0 ? odds : null;
               const nextOffered = cleanOdds != null ? true : target.offered;
               const targetEid = target.eid || curGame.eid;
+              const activeBk = bookmakers?.[selectedBkIdx];
               setCands((prev) =>
                 prev.map((c, i) => (i === idx ? { ...c, odds: cleanOdds, offered: nextOffered } : c))
               );
@@ -2711,9 +2932,16 @@ export default function App() {
                   target.stat,
                   target.sel,
                   cleanOdds,
-                  bookmakers?.[selectedBkIdx]?.title,
-                  true
+                  activeBk?.title,
+                  true,
+                  {
+                    bookmakerKey: activeBk?.key,
+                    buildMarketLine: target.sel,
+                    pricingSource: 'manual',
+                    lookupTs: Date.now(),
+                  }
                 );
+                refreshShadowLogs();
               }
             }}
             onTogglePick={handleTogglePick}
@@ -2737,15 +2965,22 @@ export default function App() {
             isDark={isDark}
             highlightedBetId={highlightedBetId}
             onSettle={() => void handleSettle()}
-            onMarkStatus={(id, status) =>
+            onMarkStatus={(id, status) => {
+              if (status === 'won') {
+                const targetBet = allBetsRef.current.find((b) => b.id === id);
+                if (targetBet && targetBet.legs.some((l) => l.res !== 'void' && l.res == null)) {
+                  showToast('Cannot mark a multi as won while any leg is still pending.');
+                  return;
+                }
+              }
               updateBet(id, (x) => {
                 x.status = status;
                 if (status === 'void') {
                   x.legs.forEach((l) => (l.res = 'void'));
                   x.odds = 1.0;
                 }
-              })
-            }
+              });
+            }}
             onToggleLegVoid={handleToggleLegVoid}
             onEditBet={(bet) => setModal({ type: 'editBet', bet })}
             onDeleteBet={(bet) => setModal({ type: 'deleteBet', bet })}
@@ -2753,7 +2988,15 @@ export default function App() {
           />
         )}
 
-        {stage === 4 && betsView === 'stats' && <StatsScreen bets={activeBets} isDark={isDark} />}
+        {stage === 4 && betsView === 'stats' && (
+          <StatsScreen
+            bets={activeBets}
+            shadowLogs={shadowLogs}
+            apiMetrics={apiMetrics}
+            isDark={isDark}
+            onExportShadowLog={() => downloadShadowLogCsv()}
+          />
+        )}
 
         {stage === 5 && (() => {
           const pushEnv = getPushEnvironmentState();
@@ -3127,6 +3370,7 @@ export default function App() {
         multis={slipMultis}
         requestedCount={slipReqCount}
         skippedCount={slipSkipped}
+        buildSummary={slipBuildSummary}
         cands={cands}
         bets={activeBets}
         teams={teams}
