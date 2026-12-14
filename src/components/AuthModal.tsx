@@ -16,6 +16,8 @@ interface AuthModalProps {
   biometricConfig: StoredBiometricConfig | null;
   biometricBusy: boolean;
   biometricError: string;
+  rememberMe: boolean;
+  onToggleRememberMe: (next: boolean) => void;
   onClose: () => void;
   onSignInGoogle: () => void;
   onSignOut: () => void;
@@ -39,6 +41,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   biometricConfig,
   biometricBusy,
   biometricError,
+  rememberMe,
+  onToggleRememberMe,
   onClose,
   onSignInGoogle,
   onSignOut,
@@ -118,6 +122,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleRememberMe(!rememberMe)}
+                  className="w-full rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3 text-left"
+                >
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">Keep me signed in</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {rememberMe ? 'Remember this device when closing the app' : 'Sign out when browser closes'}
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-[#ff5a1f] shrink-0">
+                    {rememberMe ? 'On' : 'Off'}
+                  </span>
+                </button>
 
                 {/* Face ID / Biometric App Lock */}
                 <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
@@ -264,6 +284,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     {authError}
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => onToggleRememberMe(!rememberMe)}
+                  className="w-full rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3 text-left"
+                >
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">Keep me signed in</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {rememberMe ? 'Stay signed in across app visits' : 'Sign out when browser closes'}
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-[#ff5a1f] shrink-0">
+                    {rememberMe ? 'On' : 'Off'}
+                  </span>
+                </button>
 
                 <button
                   type="button"

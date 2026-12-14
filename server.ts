@@ -39,10 +39,11 @@ import {
 } from './worker/firestore';
 import {
   resolveUserTestPushSubscriptions,
+  sendCustomPushToSubscriptions,
   sendTestPushToSubscriptions,
   type TestSubscriptionInput,
 } from './worker/pushEngine';
-import type { WorkerEnv } from './worker/types';
+import type { PushMessagePayload, WorkerEnv } from './worker/types';
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
@@ -80,6 +81,7 @@ const FIREBASE_CONFIG = readFirebaseConfigFile();
 const FIREBASE_PROJECT_ID = FIREBASE_CONFIG.projectId || DEFAULT_FIREBASE_PROJECT_ID;
 const FIREBASE_DATABASE_ID = FIREBASE_CONFIG.firestoreDatabaseId || DEFAULT_FIREBASE_DATABASE_ID;
 const pendingTestPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inMemoryPushDedupe = new Map<string, number>();
 const inMemoryPersonalOddsKeys = new Map<string, string>();
 if (!getApps().length && FIREBASE_PROJECT_ID) {
   initializeApp({ projectId: FIREBASE_PROJECT_ID });
@@ -1155,22 +1157,34 @@ async function pollFinishedGamesForPostRefresh(): Promise<void> {
 
 const ALLOWED_ODDS_MARKETS = [
   'player_points_alternate',
+  'player_points',
   'player_assists_alternate',
+  'player_assists',
   'player_rebounds_alternate',
+  'player_rebounds',
   'player_threes_alternate',
+  'player_threes',
   'player_blocks_alternate',
+  'player_blocks',
   'player_steals_alternate',
+  'player_steals',
 ] as const;
 
 type AllowedOddsMarket = (typeof ALLOWED_ODDS_MARKETS)[number];
 
 const MARKET_TO_STAT: Record<string, StatKey> = {
   player_points_alternate: 'PTS',
+  player_points: 'PTS',
   player_assists_alternate: 'AST',
+  player_assists: 'AST',
   player_rebounds_alternate: 'REB',
+  player_rebounds: 'REB',
   player_threes_alternate: '3PM',
+  player_threes: '3PM',
   player_blocks_alternate: 'BLK',
+  player_blocks: 'BLK',
   player_steals_alternate: 'STL',
+  player_steals: 'STL',
 };
 
 const STAT_TO_MARKET: Record<StatKey, AllowedOddsMarket> = {
@@ -1208,7 +1222,9 @@ function normalizePlayerNameServer(s: string): string {
   return String(s || '')
     .toLowerCase()
     .normalize('NFD')
+    .replace(/-/g, ' ')
     .replace(/[^a-z ]/g, '')
+    .replace(/\s+/g, ' ')
     .replace(/ (jr|sr|ii|iii|iv)$/, '')
     .trim();
 }
@@ -1259,26 +1275,41 @@ function mergeBookmakerMarkets(
 }
 
 function extractSnapshotLines(bookmakers: CachedBookmaker[]): OddsSnapshotLine[] {
-  const lines: OddsSnapshotLine[] = [];
+  const deduped = new Map<string, { item: OddsSnapshotLine; isExact: boolean }>();
   for (const bk of bookmakers) {
     for (const m of bk.markets || []) {
       const stat = MARKET_TO_STAT[m.key];
       if (!stat) continue;
       for (const o of m.outcomes || []) {
-        if (o.name !== 'Over' || !o.description || !(o.price > 0)) continue;
-        lines.push({
-          bkKey: bk.key,
-          bkTitle: bk.title || bk.key,
-          player: o.description,
-          normPlayer: normalizePlayerNameServer(o.description),
-          stat,
-          line: Math.round(o.point + 0.5),
-          price: o.price,
-        });
+        if (!/^over$/i.test(String(o.name || '').trim()) || !o.description || !(o.price > 0)) continue;
+        const rawPt = Number(o.point);
+        if (!Number.isFinite(rawPt) || rawPt < 0) continue;
+        const halfRounded = Math.round(rawPt * 2) / 2;
+        const pt = Math.abs(rawPt - halfRounded) < 1e-4 ? halfRounded : rawPt;
+        const isExact = Math.abs(pt - Math.round(pt)) < 1e-4;
+        const line = isExact ? Math.round(pt) : Math.ceil(pt);
+        if (line <= 0) continue;
+        const normPlayer = normalizePlayerNameServer(o.description);
+        const key = `${bk.key}|${normPlayer}|${stat}|${line}`;
+        const prev = deduped.get(key);
+        if (!prev || (!prev.isExact && isExact)) {
+          deduped.set(key, {
+            isExact,
+            item: {
+              bkKey: bk.key,
+              bkTitle: bk.title || bk.key,
+              player: o.description,
+              normPlayer,
+              stat,
+              line,
+              price: o.price,
+            },
+          });
+        }
       }
     }
   }
-  return lines;
+  return Array.from(deduped.values(), (v) => v.item);
 }
 
 function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
@@ -2218,6 +2249,141 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Push test failed',
+      });
+    }
+  });
+
+  app.post('/api/push/send', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const publicKey = String(process.env.VAPID_PUBLIC_KEY || process.env.VITE_VAPID_PUBLIC_KEY || '').trim();
+    const privateKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+    if (!publicKey || !privateKey) {
+      res.status(500).json({ error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured on the server.' });
+      return;
+    }
+
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      type?: unknown;
+      title?: unknown;
+      body?: unknown;
+      url?: unknown;
+      tag?: unknown;
+      dedupeKey?: unknown;
+      betId?: unknown;
+      pid?: unknown;
+      eid?: unknown;
+      renotify?: unknown;
+      ttlSeconds?: unknown;
+      subscription?: TestSubscriptionInput;
+    };
+
+    const allowedTypes = new Set<PushMessagePayload['type']>([
+      'target',
+      'all_hit',
+      'unavailable',
+      'won',
+      'lost',
+      'void',
+      'weekly_review',
+      'test',
+    ]);
+    const rawType = String(rawBody.type || '') as PushMessagePayload['type'];
+    if (!allowedTypes.has(rawType)) {
+      res.status(400).json({ error: 'Invalid notification type' });
+      return;
+    }
+    const title = typeof rawBody.title === 'string' ? rawBody.title.trim().slice(0, 120) : '';
+    const messageBody = typeof rawBody.body === 'string' ? rawBody.body.trim().slice(0, 300) : '';
+    if (!title || !messageBody) {
+      res.status(400).json({ error: 'Notification title and body are required' });
+      return;
+    }
+
+    const dedupeKey =
+      typeof rawBody.dedupeKey === 'string' ? rawBody.dedupeKey.trim().slice(0, 160) : '';
+    const now = Date.now();
+    if (dedupeKey) {
+      const fullKey = `${uid}|${dedupeKey}`;
+      const prevTs = inMemoryPushDedupe.get(fullKey);
+      if (prevTs && now - prevTs <= 14 * 86_400_000) {
+        res.json({ ok: true, deduped: true, sent: 0, failed: 0, removed: 0, totalSubs: 0 });
+        return;
+      }
+      inMemoryPushDedupe.set(fullKey, now);
+    }
+
+    const workerEnv: WorkerEnv = {
+      ASSETS: {
+        fetch: async () => new Response('Not found', { status: 404 }),
+      },
+      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID || FIREBASE_PROJECT_ID,
+      FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID || FIREBASE_DATABASE_ID,
+      FIREBASE_WEB_API_KEY: process.env.FIREBASE_WEB_API_KEY,
+      TOKEN_ENCRYPTION_KEY: process.env.TOKEN_ENCRYPTION_KEY,
+      VAPID_PUBLIC_KEY: publicKey,
+      VAPID_PRIVATE_KEY: privateKey,
+      VAPID_SUBJECT: process.env.VAPID_SUBJECT || 'mailto:alerts@legpicker.app',
+    };
+
+    try {
+      const subs = await resolveUserTestPushSubscriptions({
+        env: workerEnv,
+        uid,
+        idToken: req.idToken,
+        fallbackSub: rawBody.subscription,
+      });
+      if (!subs.length) {
+        res.json({ ok: true, deduped: false, sent: 0, failed: 0, removed: 0, totalSubs: 0 });
+        return;
+      }
+
+      const rawUrl = typeof rawBody.url === 'string' ? rawBody.url.trim() : '';
+      const safeUrl =
+        rawUrl.startsWith('/') && !rawUrl.startsWith('//')
+          ? rawUrl.slice(0, 200)
+          : rawType === 'weekly_review'
+            ? '/?tab=home&type=weekly_review'
+            : '/?tab=bets';
+
+      const betIdNum = Number(rawBody.betId);
+      const ttlRaw = Number(rawBody.ttlSeconds);
+      const ttlSeconds =
+        Number.isFinite(ttlRaw) && ttlRaw >= 60 ? Math.min(86400, Math.round(ttlRaw)) : 3600;
+
+      const payload: PushMessagePayload = {
+        title,
+        body: messageBody,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        tag:
+          typeof rawBody.tag === 'string' && rawBody.tag.trim()
+            ? rawBody.tag.trim().slice(0, 120)
+            : `${rawType}-${uid}-${now}`,
+        url: safeUrl,
+        betId: Number.isFinite(betIdNum) && betIdNum > 0 ? betIdNum : undefined,
+        pid: typeof rawBody.pid === 'string' && rawBody.pid.trim() ? rawBody.pid.trim().slice(0, 40) : undefined,
+        eid: typeof rawBody.eid === 'string' && rawBody.eid.trim() ? rawBody.eid.trim().slice(0, 40) : undefined,
+        type: rawType,
+        renotify: typeof rawBody.renotify === 'boolean' ? rawBody.renotify : undefined,
+      };
+
+      const result = await sendCustomPushToSubscriptions({
+        env: workerEnv,
+        uid,
+        subs,
+        payload,
+        ttlSeconds,
+        idToken: req.idToken,
+      });
+      res.json({ ok: true, deduped: false, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Push dispatch failed',
       });
     }
   });

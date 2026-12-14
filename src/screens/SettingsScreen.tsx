@@ -33,8 +33,12 @@ interface SettingsScreenProps {
   confSizeOn: boolean;
   alertsOn: boolean;
   notifyTargetReached: boolean;
+  notifyAllLegsHit: boolean;
   notifyPlayerUnavailable: boolean;
   notifyBetWon: boolean;
+  notifyBetLost: boolean;
+  notifyBetVoid: boolean;
+  notifyWeeklyReview: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
   pushStatusLabel: string;
@@ -59,8 +63,12 @@ interface SettingsScreenProps {
   onToggleAlerts: () => void;
   onToggleBackgroundPush: () => void;
   onToggleNotifyTargetReached: () => void;
+  onToggleNotifyAllLegsHit: () => void;
   onToggleNotifyPlayerUnavailable: () => void;
   onToggleNotifyBetWon: () => void;
+  onToggleNotifyBetLost: () => void;
+  onToggleNotifyBetVoid: () => void;
+  onToggleNotifyWeeklyReview: () => void;
   onTestBackgroundPush: () => void;
   onTestImmediatePush: () => void;
   onOpenNtfy: () => void;
@@ -92,8 +100,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   confSizeOn,
   alertsOn,
   notifyTargetReached,
+  notifyAllLegsHit,
   notifyPlayerUnavailable,
   notifyBetWon,
+  notifyBetLost,
+  notifyBetVoid,
+  notifyWeeklyReview,
   pushSubscribed,
   pushBusy,
   pushStatusLabel,
@@ -118,8 +130,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onToggleAlerts,
   onToggleBackgroundPush,
   onToggleNotifyTargetReached,
+  onToggleNotifyAllLegsHit,
   onToggleNotifyPlayerUnavailable,
   onToggleNotifyBetWon,
+  onToggleNotifyBetLost,
+  onToggleNotifyBetVoid,
+  onToggleNotifyWeeklyReview,
   onTestBackgroundPush,
   onTestImmediatePush,
   onOpenNtfy,
@@ -371,6 +387,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </button>
 
+          <button onClick={onToggleNotifyAllLegsHit} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Every leg has hit</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify when every leg of a live multi has hit before the final buzzer
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyAllLegsHit ? 'On' : 'Off'}
+            </span>
+          </button>
+
           <button onClick={onToggleNotifyPlayerUnavailable} className={rowBtn}>
             <div className="min-w-0 pr-4">
               <div className="text-[15px] text-slate-900 dark:text-white">Player unavailable</div>
@@ -392,6 +420,42 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
             <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
               {notifyBetWon ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyBetLost} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Bet automatically lost</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify when an existing bet automatically settles as lost
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyBetLost ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyBetVoid} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Bet voided / refunded</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify when a bet is voided because players did not play
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyBetVoid ? 'On' : 'Off'}
+            </span>
+          </button>
+
+          <button onClick={onToggleNotifyWeeklyReview} className={rowBtn}>
+            <div className="min-w-0 pr-4">
+              <div className="text-[15px] text-slate-900 dark:text-white">Weekly review ready</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Notify on Mondays when your weekly performance review is ready
+              </div>
+            </div>
+            <span className="text-sm font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              {notifyWeeklyReview ? 'On' : 'Off'}
             </span>
           </button>
 

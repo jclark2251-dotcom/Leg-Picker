@@ -282,8 +282,9 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
               Settings to get lock-screen notifications even when the app is closed.
             </li>
             <li>
-              <strong>Alert choices:</strong> toggle Player target reached, Player unavailable, and Bet automatically won
-              in Settings.
+              <strong>Alert choices:</strong> toggle Player target reached, Every leg has hit, Player unavailable, Bet
+              automatically won, Bet automatically lost, Bet voided / refunded, and Weekly review ready individually in
+              Settings.
             </li>
             {isAdmin && (
               <li>

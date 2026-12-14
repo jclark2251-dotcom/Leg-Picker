@@ -96,17 +96,46 @@ export async function sendBrowserNotification(title: string, body: string): Prom
   }
 }
 
+export interface TriggerAlertOptions {
+  enabled?: boolean;
+  useWebPush?: boolean;
+  dispatchPush?: () => Promise<{ sent?: number; deduped?: boolean } | void>;
+}
+
 export function triggerAlert(
   dedupeKey: string | null,
   title: string,
   body: string,
   kind: 'ok' | 'bad',
-  onBanner: (title: string, body: string, kind: 'ok' | 'bad') => void
+  onBanner: (title: string, body: string, kind: 'ok' | 'bad') => void,
+  options?: TriggerAlertOptions
 ): void {
+  if (options?.enabled === false) return;
   if (dedupeKey && hasAlerted(dedupeKey)) return;
-  if (!isAlertsOn()) return;
-  onBanner(title, body, kind);
-  playBeep();
-  setAppBadge(1);
-  void sendBrowserNotification(title, body);
+
+  const inAppAlertsOn = isAlertsOn();
+  if (inAppAlertsOn) {
+    onBanner(title, body, kind);
+    playBeep();
+    setAppBadge(1);
+  }
+
+  if (options?.useWebPush && options.dispatchPush) {
+    void Promise.resolve(options.dispatchPush())
+      .then((res) => {
+        if ((!res || (!res.sent && !res.deduped)) && inAppAlertsOn) {
+          void sendBrowserNotification(title, body);
+        }
+      })
+      .catch(() => {
+        if (inAppAlertsOn) {
+          void sendBrowserNotification(title, body);
+        }
+      });
+    return;
+  }
+
+  if (inAppAlertsOn) {
+    void sendBrowserNotification(title, body);
+  }
 }

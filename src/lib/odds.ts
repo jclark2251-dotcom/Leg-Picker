@@ -21,11 +21,22 @@ export const MARKET_KEYS: Record<StatKey, string> = {
   STL: 'player_steals_alternate',
 };
 
+export const BASE_MARKET_KEYS: Record<StatKey, string> = {
+  PTS: 'player_points',
+  AST: 'player_assists',
+  REB: 'player_rebounds',
+  '3PM': 'player_threes',
+  BLK: 'player_blocks',
+  STL: 'player_steals',
+};
+
 export function normalizePlayerName(s: string): string {
   return String(s)
     .toLowerCase()
     .normalize('NFD')
+    .replace(/-/g, ' ')
     .replace(/[^a-z ]/g, '')
+    .replace(/\s+/g, ' ')
     .replace(/ (jr|sr|ii|iii|iv)$/, '')
     .trim();
 }
@@ -118,7 +129,7 @@ export async function removeUserOddsApiKey(): Promise<{
 export async function fetchEventOdds(
   teams: TeamInfo[],
   statsNeeded?: StatKey[],
-  meta?: { eid?: string; game?: string; start?: string }
+  meta?: { eid?: string; game?: string; start?: string; marketKeys?: string[] }
 ): Promise<{
   bookmakers: Bookmaker[];
   cached: boolean;
@@ -144,7 +155,12 @@ export async function fetchEventOdds(
   if (meta?.eid) params.set('eid', meta.eid);
   if (meta?.game) params.set('game', meta.game);
   if (meta?.start) params.set('start', meta.start);
-  if (statsNeeded && statsNeeded.length > 0) {
+  if (meta?.marketKeys && meta.marketKeys.length > 0) {
+    const marketList = Array.from(new Set(meta.marketKeys.filter(Boolean)));
+    if (marketList.length > 0) {
+      params.set('markets', marketList.join(','));
+    }
+  } else if (statsNeeded && statsNeeded.length > 0) {
     const marketList = Array.from(new Set(statsNeeded.map((s) => MARKET_KEYS[s]).filter(Boolean)));
     if (marketList.length > 0) {
       params.set('markets', marketList.join(','));
@@ -182,6 +198,24 @@ export async function fetchEventOdds(
   };
 }
 
+function snapOutcomePoint(rawPoint: unknown): number | null {
+  const n = Number(rawPoint);
+  if (!Number.isFinite(n)) return null;
+  const halfRounded = Math.round(n * 2) / 2;
+  return Math.abs(n - halfRounded) < 1e-4 ? halfRounded : n;
+}
+
+export function resolveBookmakerLinePrice(
+  rawPointPrices: Map<number, number>,
+  targetLine: number
+): number | undefined {
+  const exact = rawPointPrices.get(targetLine);
+  if (typeof exact === 'number' && exact > 0) return exact;
+  const halfLower = rawPointPrices.get(targetLine - 0.5);
+  if (typeof halfLower === 'number' && halfLower > 0) return halfLower;
+  return undefined;
+}
+
 export function applyBookmakerPrices(
   cands: CandidateLeg[],
   bookmaker: Bookmaker
@@ -189,18 +223,40 @@ export function applyBookmakerPrices(
   let pricedCount = 0;
   const nextCands = cands.map((c) => {
     const targetKey = MARKET_KEYS[c.stat];
-    const baseKey = targetKey ? targetKey.replace('_alternate', '') : '';
-    const m = bookmaker.markets.find((x) => x.key === targetKey || (baseKey && x.key === baseKey));
-    const prices: Record<number, number> = {};
-    if (m) {
-      m.outcomes
-        .filter((o) => o.name === 'Over' && normalizePlayerName(o.description) === normalizePlayerName(c.name))
-        .forEach((o) => {
-          if (o.price > 0) {
-            prices[Math.round(o.point + 0.5)] = o.price;
-          }
-        });
+    const baseKey = BASE_MARKET_KEYS[c.stat];
+    const altMarkets = bookmaker.markets.filter((x) => x.key === targetKey);
+    const baseMarkets = bookmaker.markets.filter((x) => baseKey && x.key === baseKey);
+    const orderedMarkets = [...altMarkets, ...baseMarkets];
+
+    const normTargetPlayer = normalizePlayerName(c.name);
+    const rawPointPrices = new Map<number, number>();
+    for (const m of orderedMarkets) {
+      for (const o of m.outcomes || []) {
+        if (!/^over$/i.test(String(o.name || '').trim())) continue;
+        if (normalizePlayerName(o.description) !== normTargetPlayer) continue;
+        if (!(o.price > 0)) continue;
+        const pt = snapOutcomePoint(o.point);
+        if (pt === null || pt < 0) continue;
+        if (!rawPointPrices.has(pt)) {
+          rawPointPrices.set(pt, o.price);
+        }
+      }
     }
+
+    const candidateLines = new Set<number>([...(c.lines || []), c.sel]);
+    rawPointPrices.forEach((_price, pt) => {
+      candidateLines.add(Math.ceil(pt));
+    });
+
+    const prices: Record<number, number> = {};
+    candidateLines.forEach((line) => {
+      if (!Number.isFinite(line) || line <= 0) return;
+      const resolved = resolveBookmakerLinePrice(rawPointPrices, line);
+      if (typeof resolved === 'number' && resolved > 0) {
+        prices[line] = resolved;
+      }
+    });
+
     const rawPrice = prices[c.sel];
     const offered = typeof rawPrice === 'number' && rawPrice > 0;
     const odds = offered ? rawPrice : null;
@@ -312,11 +368,17 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
     const snaps = data.snapshots || {};
     const MARKET_TO_STAT: Record<string, StatKey> = {
       player_points_alternate: 'PTS',
+      player_points: 'PTS',
       player_assists_alternate: 'AST',
+      player_assists: 'AST',
       player_rebounds_alternate: 'REB',
+      player_rebounds: 'REB',
       player_threes_alternate: '3PM',
+      player_threes: '3PM',
       player_blocks_alternate: 'BLK',
+      player_blocks: 'BLK',
       player_steals_alternate: 'STL',
+      player_steals: 'STL',
     };
     for (const [eid, doc] of Object.entries(snaps)) {
       const closing =

@@ -1,4 +1,4 @@
-import { fmtAuDateTime } from '../src/lib/dates';
+import { addDays, auDay, betDay, fmtAuDateTime, weekStart } from '../src/lib/dates';
 import { buildLegMissReview } from '../src/lib/missReview';
 import type { BoxPlayerStat, BoxScoreResult, SavedBet, SavedLeg } from '../src/types';
 import { decryptUserSecret, encryptUserSecret } from './crypto';
@@ -19,6 +19,7 @@ import {
   getFirebaseWebApiKey,
   getUserProfileWithIdToken,
   queryUserPendingBetsWithIdToken,
+  queryUserRecentBetsForWeeklyReviewWithIdToken,
   queryUserSubscriptionsWithIdToken,
 } from './firestore';
 import type {
@@ -275,8 +276,13 @@ export function evaluatePendingBet(params: {
   };
 
   // 1. Check live target reached & pre-game/live player availability per leg
+  let activeLegsCount = 0;
+  let startedLegsCount = 0;
+  let hitLegsCount = 0;
+
   workingBet.legs.forEach((leg, idx) => {
     if (leg.res === 'void') return;
+    activeLegsCount++;
     const legEid = leg.eid || workingBet.eid || '';
     const legGame = leg.game || workingBet.game;
     const legStart = leg.start || workingBet.start;
@@ -336,42 +342,71 @@ export function evaluatePendingBet(params: {
     }
 
     // Live / completed player target reached
-    if (bx && bx.state !== 'pre' && playerStat && !playerStat.dnp) {
-      const currentVal = playerStat[leg.stat];
-      if (currentVal >= leg.line) {
-        const targetDedupeKey = `target|${workingBet.id}|${idx}|${leg.pid}|${leg.stat}|${leg.line}`;
-        if (!state.sentKeys[targetDedupeKey]) {
-          state.sentKeys[targetDedupeKey] = nowMs;
-          stateChanged = true;
-          if (prefs.notifyTargetReached) {
-            notifications.push({
-              ttlSeconds: 3600,
-              payload: {
-                title: 'Target reached ✅',
-                body: `${leg.name} reached ${leg.line}+ ${leg.stat} (now ${currentVal}) in ${legGame}.`,
-                icon: '/pwa-192x192.png',
-                badge: '/pwa-192x192.png',
-                tag: `target-${workingBet.id}-${idx}-${leg.pid}`,
-                url: `/?tab=bets&betId=${workingBet.id}&pid=${encodeURIComponent(leg.pid)}&type=target`,
-                betId: workingBet.id,
-                pid: leg.pid,
-                eid: legEid || undefined,
-                type: 'target',
-              },
-            });
+    if (bx && bx.state !== 'pre') {
+      startedLegsCount++;
+      if (playerStat && !playerStat.dnp) {
+        const currentVal = playerStat[leg.stat];
+        if (currentVal >= leg.line) {
+          hitLegsCount++;
+          const targetDedupeKey = `target|${workingBet.id}|${idx}|${leg.pid}|${leg.stat}|${leg.line}`;
+          if (!state.sentKeys[targetDedupeKey]) {
+            state.sentKeys[targetDedupeKey] = nowMs;
+            stateChanged = true;
+            if (prefs.notifyTargetReached) {
+              notifications.push({
+                ttlSeconds: 3600,
+                payload: {
+                  title: 'Target reached ✅',
+                  body: `${leg.name} reached ${leg.line}+ ${leg.stat} (now ${currentVal}) in ${legGame}.`,
+                  icon: '/pwa-192x192.png',
+                  badge: '/pwa-192x192.png',
+                  tag: `target-${workingBet.id}-${idx}-${leg.pid}`,
+                  url: `/?tab=bets&betId=${workingBet.id}&pid=${encodeURIComponent(leg.pid)}&type=target`,
+                  betId: workingBet.id,
+                  pid: leg.pid,
+                  eid: legEid || undefined,
+                  type: 'target',
+                },
+              });
+            }
           }
         }
       }
     }
   });
 
-  // 2. Automatic settlement when all legs have event IDs and every event is final
+  // 2. Check if all legs have hit while still awaiting final buzzer, or settle when all games are final
   const legEids = workingBet.legs.map((l) => l.eid || workingBet.eid || '');
-  if (legEids.some((id) => !id)) {
-    return { notifications, stateChanged };
+  const hasAllEids = !legEids.some((id) => !id);
+  const uniqueEids = hasAllEids ? Array.from(new Set(legEids)) : [];
+  const allDone = hasAllEids && !uniqueEids.some((eid) => !eventDataByEid.get(eid)?.boxscore.done);
+
+  if (!allDone && startedLegsCount > 0 && activeLegsCount > 0 && hitLegsCount === activeLegsCount) {
+    const allHitDedupeKey = `allhit|${workingBet.id}`;
+    if (!state.sentKeys[allHitDedupeKey]) {
+      state.sentKeys[allHitDedupeKey] = nowMs;
+      stateChanged = true;
+      if (prefs.notifyAllLegsHit) {
+        notifications.push({
+          ttlSeconds: 3600,
+          payload: {
+            title: 'Every leg has hit 🎉',
+            body: `${workingBet.game} is looking good. Waiting for the final buzzer.`,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: `allhit-${workingBet.id}`,
+            url: `/?tab=bets&betId=${workingBet.id}&type=all_hit`,
+            betId: workingBet.id,
+            eid: workingBet.eid,
+            type: 'all_hit',
+            renotify: true,
+          },
+        });
+      }
+    }
   }
-  const uniqueEids = Array.from(new Set(legEids));
-  if (uniqueEids.some((eid) => !eventDataByEid.get(eid)?.boxscore.done)) {
+
+  if (!allDone) {
     return { notifications, stateChanged };
   }
 
@@ -440,6 +475,58 @@ export function evaluatePendingBet(params: {
             betId: settledBet.id,
             eid: settledBet.eid,
             type: 'won',
+            renotify: true,
+          },
+        });
+      }
+    }
+  } else if (settledBet.status === 'lost') {
+    const lostDedupeKey = `lost|${settledBet.id}`;
+    if (!state.sentKeys[lostDedupeKey]) {
+      state.sentKeys[lostDedupeKey] = nowMs;
+      stateChanged = true;
+      if (prefs.notifyBetLost) {
+        const miss = settledBet.legs
+          .filter((l) => l.res === false)
+          .map((l) => `${l.name} ${l.stat} ${l.line}+ (got ${l.act})`);
+        const body = `${settledBet.game}${miss.length ? `: ${miss.join(', ')}` : ': missed target'}`;
+        notifications.push({
+          ttlSeconds: 86400,
+          payload: {
+            title: 'Bet lost ❌',
+            body,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: `lost-${settledBet.id}`,
+            url: `/?tab=bets&betId=${settledBet.id}&type=lost`,
+            betId: settledBet.id,
+            eid: settledBet.eid,
+            type: 'lost',
+            renotify: true,
+          },
+        });
+      }
+    }
+  } else if (settledBet.status === 'void') {
+    const voidDedupeKey = `void|${settledBet.id}`;
+    if (!state.sentKeys[voidDedupeKey]) {
+      state.sentKeys[voidDedupeKey] = nowMs;
+      stateChanged = true;
+      if (prefs.notifyBetVoid) {
+        const voidedNames = settledBet.legs.filter((l) => l.res === 'void').map((l) => l.name);
+        const body = `${settledBet.game}: ${voidedNames.length ? voidedNames.join(', ') : 'Player'} did not play. Stake refunded.`;
+        notifications.push({
+          ttlSeconds: 86400,
+          payload: {
+            title: 'Bet voided (Refund) ⚪',
+            body,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: `void-${settledBet.id}`,
+            url: `/?tab=bets&betId=${settledBet.id}&type=void`,
+            betId: settledBet.id,
+            eid: settledBet.eid,
+            type: 'void',
             renotify: true,
           },
         });
@@ -689,7 +776,22 @@ export async function runBackgroundNotificationsCycle(
       prefs: WorkerUserNotificationPrefs;
       bets: WorkerPendingBet[];
       subs: PushSubscriptionDoc[];
+      needsWeeklyReview: boolean;
     }> = [];
+
+    const sydneyDay = auDay(new Date(nowMs));
+    const sydneyDow = new Date(`${sydneyDay}T12:00:00Z`).getUTCDay();
+    const sydneyHourRaw = Number(
+      new Intl.DateTimeFormat('en-AU', {
+        timeZone: 'Australia/Sydney',
+        hour: '2-digit',
+        hour12: false,
+      }).format(new Date(nowMs))
+    );
+    const sydneyHour = Number.isFinite(sydneyHourRaw) ? (sydneyHourRaw === 24 ? 0 : sydneyHourRaw) : 0;
+    const currentWeekStart = weekStart(sydneyDay);
+    const wkDedupeKey = `wk|${currentWeekStart}`;
+    const isMondayWindow = sydneyDow === 1 && sydneyHour >= 8;
 
     const neededEids = new Set<string>();
     const eventEarliestStartMs = new Map<string, number>();
@@ -830,7 +932,22 @@ export async function runBackgroundNotificationsCycle(
           pendingBets.push(bet);
         }
 
-        if (!pendingBets.length) {
+        const uData = userReads.profileDoc?.data || {};
+        const prefs: WorkerUserNotificationPrefs = {
+          uid,
+          notifyTargetReached: uData.notifyTargetReached !== false,
+          notifyAllLegsHit: uData.notifyAllLegsHit !== false,
+          notifyPlayerUnavailable: uData.notifyPlayerUnavailable !== false,
+          notifyBetWon: uData.notifyBetWon !== false,
+          notifyBetLost: uData.notifyBetLost !== false,
+          notifyBetVoid: uData.notifyBetVoid !== false,
+          notifyWeeklyReview: uData.notifyWeeklyReview !== false,
+        };
+        const userState = batch.statesByUid.get(uid) || { sentKeys: {}, playerStatuses: {} };
+        const needsWeeklyReview =
+          isMondayWindow && prefs.notifyWeeklyReview && !userState.sentKeys[wkDedupeKey];
+
+        if (!pendingBets.length && !needsWeeklyReview) {
           usersChecked++;
           mut.advanceCheckedAt = nowMs;
           continue;
@@ -880,18 +997,13 @@ export async function runBackgroundNotificationsCycle(
           }
         }
 
-        const uData = userReads.profileDoc?.data || {};
         pendingByUser.push({
           uid,
           idToken,
-          prefs: {
-            uid,
-            notifyTargetReached: uData.notifyTargetReached !== false,
-            notifyPlayerUnavailable: uData.notifyPlayerUnavailable !== false,
-            notifyBetWon: uData.notifyBetWon !== false,
-          },
+          prefs,
           bets: pendingBets,
           subs,
+          needsWeeklyReview,
         });
       } catch (err) {
         if (err instanceof FirestoreHttpError && err.status === 401) {
@@ -930,11 +1042,11 @@ export async function runBackgroundNotificationsCycle(
       };
     }
 
-    // Reserve subrequests for Phase 3 (settlement commits + pushes)
-    const phase3Reserved = Math.min(12, Math.max(3, pendingByUser.length * 2));
+    // Reserve subrequests for Phase 3 (settlement commits + weekly review checks + pushes)
+    const phase3Reserved = Math.min(14, Math.max(3, pendingByUser.length * 2));
 
     let leagueInjuries = new Map<string, string>();
-    if (remainingSubrequests() > phase3Reserved) {
+    if (neededEids.size > 0 && remainingSubrequests() > phase3Reserved) {
       consumeSubrequest(1);
       leagueInjuries = await fetchLeagueInjuries();
     }
@@ -1075,6 +1187,66 @@ export async function runBackgroundNotificationsCycle(
           for (const s of settlementCommits) {
             stillPendingBetIds.add(betIdByDocId.get(s.betDocId) ?? (Number(s.betDocId) || 0));
           }
+        }
+      }
+
+      if (userEntry.needsWeeklyReview && !state.sentKeys[wkDedupeKey]) {
+        if (remainingSubrequests() >= 1) {
+          consumeSubrequest(1);
+          try {
+            const recentDocs = await queryUserRecentBetsForWeeklyReviewWithIdToken(
+              projectId,
+              databaseId,
+              uid,
+              idToken
+            );
+            const prevWs = addDays(currentWeekStart, -7);
+            const prevWe = addDays(prevWs, 6);
+            const lastWeekBets: Array<{ status: string; stake: number; odds: number }> = [];
+            for (const bDoc of recentDocs) {
+              const d = bDoc.data;
+              if (d.del === true) continue;
+              const startStr = typeof d.start === 'string' ? d.start : undefined;
+              const betNumId = Number(d.betId) || Number(bDoc.id) || 0;
+              const bd = betDay(startStr, betNumId);
+              if (bd >= prevWs && bd <= prevWe) {
+                lastWeekBets.push({
+                  status: String(d.status || 'pending'),
+                  stake: Number(d.stake) || 0,
+                  odds: Number(d.odds) || 1,
+                });
+              }
+            }
+            state.sentKeys[wkDedupeKey] = nowMs;
+            userStateChanged = true;
+            if (lastWeekBets.length > 0 && prefs.notifyWeeklyReview) {
+              const settledWeekBets = lastWeekBets.filter(
+                (b) => b.status === 'won' || b.status === 'lost'
+              );
+              const pl = settledWeekBets.reduce(
+                (sum, b) => sum + (b.status === 'won' ? b.stake * (b.odds - 1) : -b.stake),
+                0
+              );
+              const plStr = `${pl < 0 ? '-' : ''}$${Math.abs(pl).toFixed(2)}`;
+              queuedNotifications.push({
+                ttlSeconds: 86400,
+                payload: {
+                  title: 'Your weekly review is ready',
+                  body: `Last week: ${plStr} from ${settledWeekBets.length} settled bets.`,
+                  icon: '/pwa-192x192.png',
+                  badge: '/pwa-192x192.png',
+                  tag: `wk-${currentWeekStart}`,
+                  url: '/?tab=home&type=weekly_review',
+                  type: 'weekly_review',
+                  renotify: true,
+                },
+              });
+            }
+          } catch (err) {
+            console.error(`Weekly review check failed for user ${uid}:`, err);
+          }
+        } else {
+          userHadDeferredWork = true;
         }
       }
 
@@ -1261,14 +1433,15 @@ export interface TestPushExecutionResult {
   attempts: PushTestAttemptDetail[];
 }
 
-export async function sendTestPushToSubscriptions(params: {
+export async function sendCustomPushToSubscriptions(params: {
   env: WorkerEnv;
   uid: string;
   subs: PushSubscriptionDoc[];
+  payload: PushMessagePayload;
+  ttlSeconds?: number;
   idToken?: string;
-  delaySeconds?: number;
 }): Promise<TestPushExecutionResult> {
-  const { env, uid, subs, idToken, delaySeconds = 0 } = params;
+  const { env, uid, subs, payload, ttlSeconds = 3600, idToken } = params;
   const vapid = getVapidConfig(env);
   if (!vapid) {
     throw new Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets');
@@ -1277,7 +1450,6 @@ export async function sendTestPushToSubscriptions(params: {
     return { sent: 0, failed: 0, removed: 0, totalSubs: 0, attempts: [] };
   }
 
-  const payload = buildTestPushPayload(uid, delaySeconds);
   let sent = 0;
   let failed = 0;
   const expiredSubIds = new Set<string>();
@@ -1285,7 +1457,7 @@ export async function sendTestPushToSubscriptions(params: {
 
   await Promise.all(
     subs.map(async (sub) => {
-      const result = await sendWebPushNotification(sub, payload, vapid, 300);
+      const result = await sendWebPushNotification(sub, payload, vapid, ttlSeconds);
       attempts.push({
         subId: sub.subId,
         status: result.status,
@@ -1315,6 +1487,25 @@ export async function sendTestPushToSubscriptions(params: {
   }
 
   return { sent, failed, removed: expiredSubIds.size, totalSubs: subs.length, attempts };
+}
+
+export async function sendTestPushToSubscriptions(params: {
+  env: WorkerEnv;
+  uid: string;
+  subs: PushSubscriptionDoc[];
+  idToken?: string;
+  delaySeconds?: number;
+}): Promise<TestPushExecutionResult> {
+  const { env, uid, subs, idToken, delaySeconds = 0 } = params;
+  const payload = buildTestPushPayload(uid, delaySeconds);
+  return sendCustomPushToSubscriptions({
+    env,
+    uid,
+    subs,
+    payload,
+    ttlSeconds: 300,
+    idToken,
+  });
 }
 
 export async function sendTestPushToUser(

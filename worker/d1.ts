@@ -369,3 +369,51 @@ export async function flushCronCycleMutations(
 
   await db.batch(stmts);
 }
+
+const DEDUPE_RETENTION_MS = 14 * 86_400_000;
+
+export async function claimAndRecordNotificationDedupeKey(
+  db: WorkerD1Database,
+  uid: string,
+  dedupeKey: string,
+  nowMs = Date.now()
+): Promise<{ alreadySent: boolean }> {
+  const cleanKey = String(dedupeKey || '').trim().slice(0, 160);
+  if (!cleanKey) return { alreadySent: false };
+
+  const row = await db
+    .prepare(
+      `SELECT sent_keys_json, player_statuses_json
+       FROM notification_state
+       WHERE uid = ?`
+    )
+    .bind(uid)
+    .first<{ sent_keys_json?: string; player_statuses_json?: string }>();
+
+  const sentKeys = safeParseJsonRecord<Record<string, number>>(row?.sent_keys_json);
+  const existingTs = sentKeys[cleanKey];
+  if (typeof existingTs === 'number' && nowMs - existingTs <= DEDUPE_RETENTION_MS) {
+    return { alreadySent: true };
+  }
+
+  for (const [k, ts] of Object.entries(sentKeys)) {
+    if (typeof ts !== 'number' || nowMs - ts > DEDUPE_RETENTION_MS) {
+      delete sentKeys[k];
+    }
+  }
+  sentKeys[cleanKey] = nowMs;
+
+  const playerStatuses = safeParseJsonRecord<Record<string, string>>(row?.player_statuses_json);
+  await db
+    .prepare(
+      `INSERT INTO notification_state (uid, sent_keys_json, player_statuses_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(uid) DO UPDATE SET
+         sent_keys_json = excluded.sent_keys_json,
+         updated_at = excluded.updated_at`
+    )
+    .bind(uid, JSON.stringify(sentKeys), JSON.stringify(playerStatuses), nowMs)
+    .run();
+
+  return { alreadySent: false };
+}

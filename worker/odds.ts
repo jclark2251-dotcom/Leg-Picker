@@ -14,11 +14,17 @@ const QUOTA_TTL_SECONDS = 60 * 60 * 24 * 31;
 
 export const ALLOWED_ODDS_MARKETS = [
   'player_points_alternate',
+  'player_points',
   'player_assists_alternate',
+  'player_assists',
   'player_rebounds_alternate',
+  'player_rebounds',
   'player_threes_alternate',
+  'player_threes',
   'player_blocks_alternate',
+  'player_blocks',
   'player_steals_alternate',
+  'player_steals',
 ] as const;
 
 export type AllowedOddsMarket = (typeof ALLOWED_ODDS_MARKETS)[number];

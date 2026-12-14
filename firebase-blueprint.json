@@ -46,6 +46,10 @@
           "type": "boolean",
           "description": "Whether background push notifications are sent when a bet leg player reaches their stat target."
         },
+        "notifyAllLegsHit": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when every leg in a bet hits before the final buzzer."
+        },
         "notifyPlayerUnavailable": {
           "type": "boolean",
           "description": "Whether background push notifications are sent when a bet leg player becomes Out or injured."
@@ -53,6 +57,18 @@
         "notifyBetWon": {
           "type": "boolean",
           "description": "Whether background push notifications are sent when a bet is automatically settled as won."
+        },
+        "notifyBetLost": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when a bet is automatically settled as lost."
+        },
+        "notifyBetVoid": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent when a bet is voided and refunded."
+        },
+        "notifyWeeklyReview": {
+          "type": "boolean",
+          "description": "Whether background push notifications are sent on Mondays when the weekly performance review is ready."
         },
         "photosOn": {
           "type": "boolean",

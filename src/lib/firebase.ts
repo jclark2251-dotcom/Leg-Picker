@@ -1,9 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
   setPersistence,
   signInWithPopup,
@@ -43,7 +46,16 @@ import type {
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+export const auth = (() => {
+  try {
+    return initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(app);
+  }
+})();
 
 export async function getFirebaseIdToken(): Promise<string | null> {
   const user = auth.currentUser;
@@ -134,8 +146,12 @@ export interface UserProfileSettings {
   confSizeOn: boolean;
   alertsOn: boolean;
   notifyTargetReached?: boolean;
+  notifyAllLegsHit?: boolean;
   notifyPlayerUnavailable?: boolean;
   notifyBetWon?: boolean;
+  notifyBetLost?: boolean;
+  notifyBetVoid?: boolean;
+  notifyWeeklyReview?: boolean;
   photosOn: boolean;
   themeMode: ThemeMode;
   sheetUrl?: string;
@@ -164,8 +180,12 @@ function sanitizeProfileFields(input: UserProfileSettings, uid: string): Record<
     confSizeOn: Boolean(input.confSizeOn),
     alertsOn: Boolean(input.alertsOn),
     notifyTargetReached: input.notifyTargetReached !== false,
+    notifyAllLegsHit: input.notifyAllLegsHit !== false,
     notifyPlayerUnavailable: input.notifyPlayerUnavailable !== false,
     notifyBetWon: input.notifyBetWon !== false,
+    notifyBetLost: input.notifyBetLost !== false,
+    notifyBetVoid: input.notifyBetVoid !== false,
+    notifyWeeklyReview: input.notifyWeeklyReview !== false,
     photosOn: Boolean(input.photosOn),
     themeMode: input.themeMode === 'light' || input.themeMode === 'dark' ? input.themeMode : 'system',
   };
@@ -260,8 +280,22 @@ function sanitizeBetPayload(bet: SavedBet, uid: string): Record<string, unknown>
 }
 
 export async function setAuthPersistence(rememberMe: boolean): Promise<void> {
+  if (rememberMe) {
+    try {
+      await setPersistence(auth, indexedDBLocalPersistence);
+      return;
+    } catch {
+      // Fall back to localStorage persistence if IndexedDB is unavailable
+    }
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+    } catch {
+      // ignore storage persistence fallback
+    }
+    return;
+  }
   try {
-    await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+    await setPersistence(auth, browserSessionPersistence);
   } catch {
     // ignore storage persistence fallback
   }
@@ -332,10 +366,18 @@ export async function updateUserProfilePatch(
   if (patch.notifyTargetReached !== undefined) {
     safePatch.notifyTargetReached = Boolean(patch.notifyTargetReached);
   }
+  if (patch.notifyAllLegsHit !== undefined) {
+    safePatch.notifyAllLegsHit = Boolean(patch.notifyAllLegsHit);
+  }
   if (patch.notifyPlayerUnavailable !== undefined) {
     safePatch.notifyPlayerUnavailable = Boolean(patch.notifyPlayerUnavailable);
   }
   if (patch.notifyBetWon !== undefined) safePatch.notifyBetWon = Boolean(patch.notifyBetWon);
+  if (patch.notifyBetLost !== undefined) safePatch.notifyBetLost = Boolean(patch.notifyBetLost);
+  if (patch.notifyBetVoid !== undefined) safePatch.notifyBetVoid = Boolean(patch.notifyBetVoid);
+  if (patch.notifyWeeklyReview !== undefined) {
+    safePatch.notifyWeeklyReview = Boolean(patch.notifyWeeklyReview);
+  }
   if (patch.photosOn !== undefined) safePatch.photosOn = Boolean(patch.photosOn);
   if (patch.themeMode !== undefined) {
     safePatch.themeMode =
@@ -373,8 +415,12 @@ export function subscribeToUserProfile(
         confSizeOn: d.confSizeOn !== false,
         alertsOn: d.alertsOn !== false,
         notifyTargetReached: d.notifyTargetReached !== false,
+        notifyAllLegsHit: d.notifyAllLegsHit !== false,
         notifyPlayerUnavailable: d.notifyPlayerUnavailable !== false,
         notifyBetWon: d.notifyBetWon !== false,
+        notifyBetLost: d.notifyBetLost !== false,
+        notifyBetVoid: d.notifyBetVoid !== false,
+        notifyWeeklyReview: d.notifyWeeklyReview !== false,
         photosOn: d.photosOn !== false,
         themeMode: d.themeMode === 'light' || d.themeMode === 'dark' ? d.themeMode : 'system',
         sheetUrl: typeof d.sheetUrl === 'string' ? d.sheetUrl : '',

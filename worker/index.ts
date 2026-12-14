@@ -1,7 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
 import { isAdminEmail } from '../src/lib/admin';
 import { constantTimeEqual, encryptUserSecret } from './crypto';
-import { clearWorkerUserRegistration, upsertWorkerUserRegistration } from './d1';
+import {
+  claimAndRecordNotificationDedupeKey,
+  clearWorkerUserRegistration,
+  upsertWorkerUserRegistration,
+} from './d1';
 import {
   getExpectedFirebaseDatabaseId,
   getExpectedFirebaseProjectId,
@@ -22,10 +26,12 @@ import {
   getVapidConfig,
   resolveUserTestPushSubscriptions,
   runBackgroundNotificationsCycle,
+  sendCustomPushToSubscriptions,
   sendTestPushToSubscriptions,
   type TestSubscriptionInput,
 } from './pushEngine';
 import type {
+  PushMessagePayload,
   PushSubscriptionDoc,
   WorkerDurableObjectState,
   WorkerEnv,
@@ -397,6 +403,140 @@ export default {
         return jsonResponse({ ok: true, lastResult: null });
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : 'Failed to fetch test status' }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/push/send' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        const decoded = await verifyFirebaseIdToken(idToken, projectId);
+        if (!getVapidConfig(env)) {
+          return jsonResponse(
+            { error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in Cloudflare Secrets' },
+            500
+          );
+        }
+
+        const body = await readJsonBodySafe<{
+          type?: unknown;
+          title?: unknown;
+          body?: unknown;
+          url?: unknown;
+          tag?: unknown;
+          dedupeKey?: unknown;
+          betId?: unknown;
+          pid?: unknown;
+          eid?: unknown;
+          renotify?: unknown;
+          ttlSeconds?: unknown;
+          subscription?: TestSubscriptionInput;
+        }>(request);
+
+        const allowedTypes = new Set<PushMessagePayload['type']>([
+          'target',
+          'all_hit',
+          'unavailable',
+          'won',
+          'lost',
+          'void',
+          'weekly_review',
+          'test',
+        ]);
+        const rawType = String(body.type || '') as PushMessagePayload['type'];
+        if (!allowedTypes.has(rawType)) {
+          return jsonResponse({ error: 'Invalid notification type' }, 400);
+        }
+        const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+        const messageBody = typeof body.body === 'string' ? body.body.trim().slice(0, 300) : '';
+        if (!title || !messageBody) {
+          return jsonResponse({ error: 'Notification title and body are required' }, 400);
+        }
+
+        const dedupeKey =
+          typeof body.dedupeKey === 'string' ? body.dedupeKey.trim().slice(0, 160) : '';
+        if (dedupeKey && env.DB) {
+          const claim = await claimAndRecordNotificationDedupeKey(
+            env.DB,
+            decoded.uid,
+            dedupeKey,
+            Date.now()
+          );
+          if (claim.alreadySent) {
+            return jsonResponse({
+              ok: true,
+              deduped: true,
+              sent: 0,
+              failed: 0,
+              removed: 0,
+              totalSubs: 0,
+            });
+          }
+        }
+
+        const subs = await resolveUserTestPushSubscriptions({
+          env,
+          uid: decoded.uid,
+          idToken,
+          fallbackSub: body.subscription,
+        });
+        if (!subs.length) {
+          return jsonResponse({
+            ok: true,
+            deduped: false,
+            sent: 0,
+            failed: 0,
+            removed: 0,
+            totalSubs: 0,
+          });
+        }
+
+        const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+        const safeUrl =
+          rawUrl.startsWith('/') && !rawUrl.startsWith('//')
+            ? rawUrl.slice(0, 200)
+            : rawType === 'weekly_review'
+              ? '/?tab=home&type=weekly_review'
+              : '/?tab=bets';
+
+        const betIdNum = Number(body.betId);
+        const ttlRaw = Number(body.ttlSeconds);
+        const ttlSeconds =
+          Number.isFinite(ttlRaw) && ttlRaw >= 60 ? Math.min(86400, Math.round(ttlRaw)) : 3600;
+
+        const payload: PushMessagePayload = {
+          title,
+          body: messageBody,
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          tag:
+            typeof body.tag === 'string' && body.tag.trim()
+              ? body.tag.trim().slice(0, 120)
+              : `${rawType}-${decoded.uid}-${Date.now()}`,
+          url: safeUrl,
+          betId: Number.isFinite(betIdNum) && betIdNum > 0 ? betIdNum : undefined,
+          pid: typeof body.pid === 'string' && body.pid.trim() ? body.pid.trim().slice(0, 40) : undefined,
+          eid: typeof body.eid === 'string' && body.eid.trim() ? body.eid.trim().slice(0, 40) : undefined,
+          type: rawType,
+          renotify: typeof body.renotify === 'boolean' ? body.renotify : undefined,
+        };
+
+        const result = await sendCustomPushToSubscriptions({
+          env,
+          uid: decoded.uid,
+          subs,
+          payload,
+          ttlSeconds,
+          idToken,
+        });
+        return jsonResponse({ ok: true, deduped: false, ...result });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Push dispatch failed';
+        const status = /token|issuer|audience|expired|signature|malformed/i.test(message) ? 401 : 500;
+        return jsonResponse({ error: message }, status);
       }
     }
 

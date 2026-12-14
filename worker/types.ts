@@ -89,8 +89,12 @@ export interface PushSubscriptionDoc {
 export interface WorkerUserNotificationPrefs {
   uid: string;
   notifyTargetReached: boolean;
+  notifyAllLegsHit: boolean;
   notifyPlayerUnavailable: boolean;
   notifyBetWon: boolean;
+  notifyBetLost: boolean;
+  notifyBetVoid: boolean;
+  notifyWeeklyReview: boolean;
 }
 
 export interface WorkerNotificationStateDoc {
@@ -109,7 +113,7 @@ export interface PushMessagePayload {
   betId?: number;
   pid?: string;
   eid?: string;
-  type: 'target' | 'unavailable' | 'won' | 'test';
+  type: 'target' | 'all_hit' | 'unavailable' | 'won' | 'lost' | 'void' | 'weekly_review' | 'test';
   renotify?: boolean;
 }
 

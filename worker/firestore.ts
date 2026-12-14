@@ -430,6 +430,55 @@ export async function queryUserPendingBetsWithIdToken(
   return { docs, subrequestsUsed };
 }
 
+export async function queryUserRecentBetsForWeeklyReviewWithIdToken(
+  projectId: string,
+  databaseId: string,
+  uid: string,
+  idToken: string
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  if (!VALID_DOC_ID_RE.test(uid)) {
+    throw new Error('Invalid UID');
+  }
+  const baseUrl = firestoreDocumentsBaseUrl(projectId, databaseId);
+  const res = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'bets' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerId' },
+            op: 'EQUAL',
+            value: { stringValue: uid },
+          },
+        },
+        orderBy: [{ field: { fieldPath: '__name__' }, direction: 'DESCENDING' }],
+        limit: 200,
+      },
+    }),
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    throw new FirestoreHttpError(
+      res.status,
+      `Firestore recent bets query failed (${res.status})`
+    );
+  }
+  const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
+  const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (const row of rows) {
+    if (row.document) {
+      const parsed = fromFirestoreDoc<Record<string, unknown>>(row.document);
+      docs.push({ id: parsed.id, data: parsed.data });
+    }
+  }
+  return docs;
+}
+
 export async function queryUserSubscriptionsWithIdToken(
   projectId: string,
   databaseId: string,

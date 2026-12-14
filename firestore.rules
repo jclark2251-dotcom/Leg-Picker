@@ -48,8 +48,12 @@ service cloud.firestore {
         'confSizeOn',
         'alertsOn',
         'notifyTargetReached',
+        'notifyAllLegsHit',
         'notifyPlayerUnavailable',
         'notifyBetWon',
+        'notifyBetLost',
+        'notifyBetVoid',
+        'notifyWeeklyReview',
         'photosOn',
         'themeMode',
         'oddsApiKey',
@@ -72,8 +76,12 @@ service cloud.firestore {
       && data.confSizeOn is bool
       && data.alertsOn is bool
       && (!('notifyTargetReached' in data) || data.notifyTargetReached is bool)
+      && (!('notifyAllLegsHit' in data) || data.notifyAllLegsHit is bool)
       && (!('notifyPlayerUnavailable' in data) || data.notifyPlayerUnavailable is bool)
       && (!('notifyBetWon' in data) || data.notifyBetWon is bool)
+      && (!('notifyBetLost' in data) || data.notifyBetLost is bool)
+      && (!('notifyBetVoid' in data) || data.notifyBetVoid is bool)
+      && (!('notifyWeeklyReview' in data) || data.notifyWeeklyReview is bool)
       && data.photosOn is bool
       && data.themeMode is string
       && data.themeMode.size() <= 10
@@ -313,8 +321,12 @@ service cloud.firestore {
           'confSizeOn',
           'alertsOn',
           'notifyTargetReached',
+          'notifyAllLegsHit',
           'notifyPlayerUnavailable',
           'notifyBetWon',
+          'notifyBetLost',
+          'notifyBetVoid',
+          'notifyWeeklyReview',
           'photosOn',
           'themeMode',
           'oddsApiKey',

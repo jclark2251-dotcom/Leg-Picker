@@ -45,6 +45,7 @@ import {
 } from './lib/cacheService';
 import {
   applyBookmakerPrices,
+  BASE_MARKET_KEYS,
   fetchEventOdds,
   fetchOddsServerStatus,
   removeUserOddsApiKey,
@@ -106,6 +107,7 @@ import {
   flushPendingPushUnregister,
   getCurrentPushSubscription,
   getPushEnvironmentState,
+  sendAppPushNotification,
   sendBackgroundPushTest,
   syncExistingPushSubscription,
   unregisterBackgroundOnSignOut,
@@ -201,6 +203,8 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string>('');
   const [rememberMe, setRememberMe] = useState<boolean>(() => getRememberMePref());
+  const rememberMeRef = useRef<boolean>(rememberMe);
+  rememberMeRef.current = rememberMe;
   const [lastAccount, setLastAccount] = useState<LastAccountInfo | null>(() => getLastAccount());
   const [biometricAvailable, setBiometricAvailable] = useState<boolean>(false);
   const biometricLabel = useMemo(() => getBiometricLabel(), []);
@@ -216,6 +220,10 @@ export default function App() {
   // Persistent bets & settings state
   const [allBets, setAllBets] = useState<SavedBet[]>(() => getAllBetsRaw());
   const allBetsRef = useRef<SavedBet[]>(allBets);
+  const setBetsAndRef = useCallback((next: SavedBet[]) => {
+    allBetsRef.current = next;
+    setAllBets(next);
+  }, []);
   useEffect(() => {
     allBetsRef.current = allBets;
   }, [allBets]);
@@ -244,8 +252,12 @@ export default function App() {
   const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
   const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
   const [notifyTargetReachedState, setNotifyTargetReachedState] = useState<boolean>(true);
+  const [notifyAllLegsHitState, setNotifyAllLegsHitState] = useState<boolean>(true);
   const [notifyPlayerUnavailableState, setNotifyPlayerUnavailableState] = useState<boolean>(true);
   const [notifyBetWonState, setNotifyBetWonState] = useState<boolean>(true);
+  const [notifyBetLostState, setNotifyBetLostState] = useState<boolean>(true);
+  const [notifyBetVoidState, setNotifyBetVoidState] = useState<boolean>(true);
+  const [notifyWeeklyReviewState, setNotifyWeeklyReviewState] = useState<boolean>(true);
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
   const [pushBusy, setPushBusy] = useState<boolean>(false);
   const [pushServerConfigured, setPushServerConfigured] = useState<boolean>(false);
@@ -303,8 +315,12 @@ export default function App() {
       confSizeOn: isConfSizeOn(),
       alertsOn: isAlertsOn(),
       notifyTargetReached: true,
+      notifyAllLegsHit: true,
       notifyPlayerUnavailable: true,
       notifyBetWon: true,
+      notifyBetLost: true,
+      notifyBetVoid: true,
+      notifyWeeklyReview: true,
       photosOn: isPhotosOn(),
       themeMode: getThemeMode(),
       sheetUrl: cfg.u,
@@ -338,7 +354,7 @@ export default function App() {
         }
       } else {
         const last = getLastAccount();
-        if (last && !rememberMe) {
+        if (last && !rememberMeRef.current) {
           clearLastAccount();
           setLastAccount(null);
         }
@@ -348,7 +364,7 @@ export default function App() {
       }
       setAuthReady(true);
     });
-  }, [rememberMe]);
+  }, []);
 
   useEffect(() => {
     const onVisLock = () => {
@@ -372,7 +388,7 @@ export default function App() {
     if (!authUser || appLocked) {
       cloudBetIdsRef.current = new Set();
       if (!authUser) {
-        setAllBets(getAllBetsRaw());
+        setBetsAndRef(getAllBetsRaw());
         setOddsSetupOpen(false);
         setOddsQuota(null);
         setServerIsAdmin(false);
@@ -405,8 +421,12 @@ export default function App() {
             setAlertsOn(prof.alertsOn);
             setAlertsOnState(prof.alertsOn);
             setNotifyTargetReachedState(prof.notifyTargetReached !== false);
+            setNotifyAllLegsHitState(prof.notifyAllLegsHit !== false);
             setNotifyPlayerUnavailableState(prof.notifyPlayerUnavailable !== false);
             setNotifyBetWonState(prof.notifyBetWon !== false);
+            setNotifyBetLostState(prof.notifyBetLost !== false);
+            setNotifyBetVoidState(prof.notifyBetVoid !== false);
+            setNotifyWeeklyReviewState(prof.notifyWeeklyReview !== false);
             setPhotosOn(prof.photosOn);
             setPhotosOnState(prof.photosOn);
             setThemeMode(prof.themeMode);
@@ -477,15 +497,24 @@ export default function App() {
               const migratedOwner = localStorage.getItem('lp_migrated_owner');
               if (!cloudBets.length && guestLocal.length > 0 && !migratedOwner) {
                 localStorage.setItem('lp_migrated_owner', uid);
-                setAllBets(guestLocal);
+                setBetsAndRef(guestLocal);
                 void batchUpsertUserBetsToCloud(uid, guestLocal, new Set()).catch((err: Error) =>
                   setCloudError(err)
                 );
                 return;
               }
             }
-            setAllBets(cloudBets);
-            void syncWatchGamesAndShadowLogs(cloudBets, getAllShadowLogs(), teamsByGame);
+            const now = Date.now();
+            const localById = new Map(allBetsRef.current.map((b) => [b.id, b]));
+            const reconciled = cloudBets.map((cb) => {
+              const lb = localById.get(cb.id);
+              if (lb && (lb.upd || 0) > (cb.upd || 0) && now - (lb.upd || 0) < 15000) {
+                return lb;
+              }
+              return cb;
+            });
+            setBetsAndRef(reconciled);
+            void syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGame);
           },
           (err) => setCloudError(err)
         );
@@ -512,7 +541,7 @@ export default function App() {
 
   const persistBetsState = useCallback(
     (next: SavedBet[], changedBets?: SavedBet[]) => {
-      setAllBets(next);
+      setBetsAndRef(next);
       if (authUser) {
         const list = changedBets || next;
         if (list.length === 1) {
@@ -533,7 +562,7 @@ export default function App() {
         saveAllBetsRaw(next);
       }
     },
-    [authUser]
+    [authUser, setBetsAndRef]
   );
 
   const guestBetsToImport = useMemo(() => {
@@ -951,6 +980,7 @@ export default function App() {
 
   // Live Boxscores & Settlement
   const [liveBoxes, setLiveBoxes] = useState<Record<string, BoxScoreResult>>({});
+  const liveBoxesRef = useRef<Record<string, BoxScoreResult>>({});
   const [settling, setSettling] = useState<boolean>(false);
   const triedAutoSettle = useRef<Set<string>>(new Set());
 
@@ -991,8 +1021,18 @@ export default function App() {
     const applyDeepLink = (searchStr: string) => {
       const params = new URLSearchParams(searchStr);
       const tab = params.get('tab');
+      const notifType = params.get('type');
       const betIdParam = Number(params.get('betId'));
-      if (tab === 'bets' || Number.isFinite(betIdParam) && betIdParam > 0) {
+      if (tab === 'home' || notifType === 'weekly_review') {
+        setStage(0);
+        try {
+          window.history.replaceState({}, '', window.location.pathname);
+        } catch {
+          // ignore history errors
+        }
+        return;
+      }
+      if (tab === 'bets' || (Number.isFinite(betIdParam) && betIdParam > 0)) {
         setBetsView('bets');
         setStage(4);
         if (Number.isFinite(betIdParam) && betIdParam > 0) {
@@ -1010,20 +1050,29 @@ export default function App() {
 
     if (!('serviceWorker' in navigator)) return;
     const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; betId?: number | string; url?: string } | undefined;
+      const data = event.data as
+        | { type?: string; betId?: number | string; url?: string; notifType?: string }
+        | undefined;
       if (!data || data.type !== 'NOTIFICATION_CLICK') return;
       clearAppBadge();
+      if (data.notifType === 'weekly_review') {
+        setStage(0);
+        return;
+      }
+      if (data.url) {
+        try {
+          const parsedUrl = new URL(data.url);
+          applyDeepLink(parsedUrl.search);
+          if (parsedUrl.searchParams.get('tab') === 'home') return;
+        } catch {
+          // ignore invalid url
+        }
+      }
       setBetsView('bets');
       setStage(4);
       const parsedId = Number(data.betId);
       if (Number.isFinite(parsedId) && parsedId > 0) {
         setHighlightedBetId(parsedId);
-      } else if (data.url) {
-        try {
-          applyDeepLink(new URL(data.url).search);
-        } catch {
-          // ignore invalid url
-        }
       }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
@@ -1050,7 +1099,23 @@ export default function App() {
       try {
         const result = await syncWithSheet(silent, allBetsRef.current, Boolean(authUser));
         if (result) {
-          persistBetsState(result.merged);
+          const currentLatest = allBetsRef.current;
+          const prevById = new Map(currentLatest.map((b) => [b.id, b]));
+          const latest = mergeBets(currentLatest, result.merged);
+          const changedBets = latest.filter((b) => {
+            const prev = prevById.get(b.id);
+            if (!prev) return true;
+            return (
+              (b.upd || 0) > (prev.upd || 0) ||
+              b.stake !== prev.stake ||
+              b.odds !== prev.odds ||
+              b.status !== prev.status ||
+              Boolean(b.del) !== Boolean(prev.del)
+            );
+          });
+          if (changedBets.length > 0 || latest.length !== currentLatest.length) {
+            persistBetsState(latest, changedBets);
+          }
           if (!silent) setSyncMsg(`Synced at ${result.syncedAt}`);
         }
       } catch (e) {
@@ -1379,13 +1444,20 @@ export default function App() {
     setOddsMsg('');
     try {
       const neededStats = Array.from(new Set(cands.map((c) => c.stat)));
-      const { bookmakers: bks, cached, stale, creditsUsed, quota, warning } = await fetchEventOdds(
-        teams,
-        neededStats,
-        { eid: curGame.eid, game: curGame.name, start: curGame.start }
-      );
+      const primaryRes = await fetchEventOdds(teams, neededStats, {
+        eid: curGame.eid,
+        game: curGame.name,
+        start: curGame.start,
+      });
+      let bks = primaryRes.bookmakers;
+      let totalCreditsUsed = primaryRes.creditsUsed;
+      let anyFreshFetch = !primaryRes.cached;
+      let finalStale = Boolean(primaryRes.stale);
+      let finalQuota = primaryRes.quota;
+      let finalWarning = primaryRes.warning;
+
       setOddsServerConfigured(true);
-      if (quota) setOddsQuota(quota);
+      if (finalQuota) setOddsQuota(finalQuota);
       setBookmakers(bks);
       if (!bks.length) {
         setOddsMsg('No bookmakers returned for this game.');
@@ -1394,22 +1466,85 @@ export default function App() {
       const sbIdx = bks.findIndex((b) => /sportsbet/i.test(b.key));
       const idx = sbIdx >= 0 ? sbIdx : 0;
       setSelectedBkIdx(idx);
-      const { nextCands, pricedCount } = applyBookmakerPrices(cands, bks[idx]);
+
+      let applied = applyBookmakerPrices(cands, bks[idx]);
+      const existingSelectedMarketKeys = new Set(bks[idx].markets.map((m) => m.key));
+      const unpricedStats = Array.from(
+        new Set(
+          applied.nextCands
+            .filter((c) => !(c.odds != null && c.odds > 0))
+            .map((c) => c.stat)
+        )
+      ).filter((s) => BASE_MARKET_KEYS[s] && !existingSelectedMarketKeys.has(BASE_MARKET_KEYS[s]));
+
+      const canFallbackBase =
+        unpricedStats.length > 0 &&
+        (finalQuota?.remaining == null || finalQuota.remaining >= unpricedStats.length + 3);
+
+      if (canFallbackBase) {
+        try {
+          const baseKeys = unpricedStats.map((s) => BASE_MARKET_KEYS[s]);
+          const baseRes = await fetchEventOdds(teams, unpricedStats, {
+            eid: curGame.eid,
+            game: curGame.name,
+            start: curGame.start,
+            marketKeys: baseKeys,
+          });
+          totalCreditsUsed += baseRes.creditsUsed;
+          if (!baseRes.cached) anyFreshFetch = true;
+          if (baseRes.stale) finalStale = true;
+          if (baseRes.quota) finalQuota = baseRes.quota;
+          if (baseRes.warning && !finalWarning) finalWarning = baseRes.warning;
+
+          if (baseRes.bookmakers.length) {
+            const mergedByKey = new Map<string, Bookmaker>();
+            bks.forEach((bk) => {
+              mergedByKey.set(bk.key, { ...bk, markets: [...bk.markets] });
+            });
+            baseRes.bookmakers.forEach((bk) => {
+              const prev = mergedByKey.get(bk.key);
+              if (!prev) {
+                mergedByKey.set(bk.key, bk);
+                return;
+              }
+              const byMarketKey = new Map(prev.markets.map((m) => [m.key, m]));
+              bk.markets.forEach((m) => byMarketKey.set(m.key, m));
+              mergedByKey.set(bk.key, {
+                ...prev,
+                title: bk.title || prev.title,
+                markets: Array.from(byMarketKey.values()),
+              });
+            });
+            bks = Array.from(mergedByKey.values());
+            setBookmakers(bks);
+            if (finalQuota) setOddsQuota(finalQuota);
+            const refreshedBk = bks[idx] || bks.find((b) => b.key === bks[idx]?.key);
+            if (refreshedBk) {
+              applied = applyBookmakerPrices(cands, refreshedBk);
+            }
+          }
+        } catch {
+          // Non-fatal: keep alternate-market pricing already resolved
+        }
+      }
+
+      const { nextCands, pricedCount } = applied;
+      const activeBk = bks[idx];
       setCands(nextCands);
-      syncPickedAndShadowOdds(nextCands, bks[idx].title);
+      syncPickedAndShadowOdds(nextCands, activeBk.title);
       void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
-      const creditNote = cached
-        ? stale
+      const creditNote = !anyFreshFetch
+        ? finalStale
           ? 'cached · monthly limit reached'
           : 'shared cache · 0 credits'
-        : `${creditsUsed} credit${creditsUsed === 1 ? '' : 's'} used`;
+        : `${totalCreditsUsed} credit${totalCreditsUsed === 1 ? '' : 's'} used`;
       const remNote =
-        quota?.remaining != null ? ` · ${quota.remaining}/${quota.monthlyLimit || 500} left` : '';
+        finalQuota?.remaining != null ? ` · ${finalQuota.remaining}/${finalQuota.monthlyLimit || 500} left` : '';
       const adminCreditSuffix = isAdmin ? ` (${creditNote}${remNote})` : '';
       setOddsMsg(
-        warning
-          ? `${warning} (${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title})`
-          : `${pricedCount} of ${nextCands.length} legs priced by ${bks[idx].title}${adminCreditSuffix}. Type any missing odds by hand.`
+        finalWarning
+          ? `${finalWarning} (${pricedCount} of ${nextCands.length} legs priced by ${activeBk.title})`
+          : `${pricedCount} of ${nextCands.length} legs priced by ${activeBk.title}${adminCreditSuffix}. Type any missing odds by hand.`
       );
       void refreshApiMetrics();
     } catch (e) {
@@ -1650,7 +1785,7 @@ export default function App() {
     const m = slipMultis[index];
     if (!m) return;
     const bet = makeSavedBet(m, index, stake, actualOdds);
-    const updated = [bet, ...allBets];
+    const updated = [bet, ...allBetsRef.current];
     persistBetsState(updated, [bet]);
     void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
     if (m.manual) {
@@ -1676,7 +1811,7 @@ export default function App() {
       .filter((v): v is SavedBet => Boolean(v));
     if (!created.length) return;
     const orderedCreated = [...created].reverse();
-    const updated = [...orderedCreated, ...allBets];
+    const updated = [...orderedCreated, ...allBetsRef.current];
     persistBetsState(updated, created);
     void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame);
     setSlipOpen(false);
@@ -1862,12 +1997,36 @@ export default function App() {
             kind = 'ok';
           }
 
+          const enabledMap = {
+            won: notifyBetWonState,
+            lost: notifyBetLostState,
+            void: notifyBetVoidState,
+          } as const;
+          const settledStatus = x.status;
+
           triggerAlert(
             `${x.id}|final`,
             title,
             body,
             kind,
-            showBanner
+            showBanner,
+            {
+              enabled: enabledMap[settledStatus],
+              useWebPush: pushSubscribed && pushServerConfigured,
+              dispatchPush: () =>
+                sendAppPushNotification({
+                  type: settledStatus,
+                  title,
+                  body,
+                  url: `/?tab=bets&betId=${x.id}&type=${settledStatus}`,
+                  tag: `${settledStatus}-${x.id}`,
+                  dedupeKey: `${settledStatus}|${x.id}`,
+                  betId: x.id,
+                  eid: x.eid,
+                  renotify: true,
+                  ttlSeconds: 86400,
+                }),
+            }
           );
         }
         if (x.status === 'won') won++;
@@ -1881,7 +2040,22 @@ export default function App() {
     }
 
     if (changedBets.length > 0) {
-      persistBetsState(updatedAll, changedBets);
+      const latestMap = new Map(allBetsRef.current.map((b) => [b.id, b]));
+      const reconciledChanged = changedBets.map((cb) => {
+        const latest = latestMap.get(cb.id);
+        if (latest && (latest.upd || 0) > (currentAll.find((o) => o.id === cb.id)?.upd || 0)) {
+          return {
+            ...cb,
+            stake: latest.stake,
+            odds: cb.status === 'void' ? cb.odds : latest.odds,
+            del: latest.del,
+          };
+        }
+        return cb;
+      });
+      const changedById = new Map(reconciledChanged.map((b) => [b.id, b]));
+      const mergedAll = allBetsRef.current.map((b) => changedById.get(b.id) || b);
+      persistBetsState(mergedAll, reconciledChanged);
     }
 
     const overdueShadowSettledCount = await settleOverduePendingShadowLogs(checkedEids);
@@ -1909,7 +2083,21 @@ export default function App() {
     setSyncMsg(parts.join(' ') || 'Nothing changed.');
     void syncNow(true);
     void refreshApiMetrics();
-  }, [addLog, persistBetsState, refreshApiMetrics, settleOverduePendingShadowLogs, showBanner, showToast, syncNow, teamsByGame]);
+  }, [
+    addLog,
+    notifyBetLostState,
+    notifyBetVoidState,
+    notifyBetWonState,
+    persistBetsState,
+    pushServerConfigured,
+    pushSubscribed,
+    refreshApiMetrics,
+    settleOverduePendingShadowLogs,
+    showBanner,
+    showToast,
+    syncNow,
+    teamsByGame,
+  ]);
 
   const refreshLive = useCallback(async () => {
     if (document.hidden || (authUser && appLocked)) return;
@@ -1943,40 +2131,83 @@ export default function App() {
       })
     );
 
-    setLiveBoxes((prev) => {
-      const merged = { ...prev, ...nextBoxes };
-      // Check in-app leg alerts
-      pendBets.forEach((x) => {
-        let hit = 0;
-        let startedCount = 0;
-        x.legs.forEach((l, i) => {
+    const merged = { ...liveBoxesRef.current, ...nextBoxes };
+    liveBoxesRef.current = merged;
+    setLiveBoxes(merged);
+
+    // Check live leg & all-hit alerts outside state updater
+    pendBets.forEach((x) => {
+      let hit = 0;
+      let startedCount = 0;
+      const activeLegs = x.legs.filter((l) => l.res !== 'void');
+      const allLegsDone =
+        x.legs.length > 0 &&
+        x.legs.every((l) => {
           const legEid = l.eid || x.eid;
-          const lv = legEid ? merged[legEid] : undefined;
-          if (!lv || lv.state === 'pre') return;
-          startedCount++;
-          const a = lv.m[l.pid];
-          if (a && !a.dnp && a[l.stat] >= l.line) {
-            hit++;
-            triggerAlert(
-              `${x.id}|${i}`,
-              'Leg hit ✅',
-              `${l.name} ${l.stat} ${l.line}+ (now ${a[l.stat]})`,
-              'ok',
-              showBanner
-            );
-          }
+          return Boolean(legEid && merged[legEid]?.done);
         });
-        if (startedCount > 0 && hit && hit === x.legs.length) {
+
+      x.legs.forEach((l, i) => {
+        if (l.res === 'void') return;
+        const legEid = l.eid || x.eid;
+        const lv = legEid ? merged[legEid] : undefined;
+        if (!lv || lv.state === 'pre') return;
+        startedCount++;
+        const a = lv.m[l.pid];
+        if (a && !a.dnp && a[l.stat] >= l.line) {
+          hit++;
+          const legGame = l.game || x.game;
           triggerAlert(
-            `${x.id}|all`,
-            'Every leg has hit 🎉',
-            `${x.game} is looking good. Waiting for the final buzzer.`,
+            `${x.id}|${i}`,
+            'Leg hit ✅',
+            `${l.name} ${l.stat} ${l.line}+ (now ${a[l.stat]})`,
             'ok',
-            showBanner
+            showBanner,
+            {
+              enabled: notifyTargetReachedState,
+              useWebPush: pushSubscribed && pushServerConfigured,
+              dispatchPush: () =>
+                sendAppPushNotification({
+                  type: 'target',
+                  title: 'Target reached ✅',
+                  body: `${l.name} reached ${l.line}+ ${l.stat} (now ${a[l.stat]}) in ${legGame}.`,
+                  url: `/?tab=bets&betId=${x.id}&pid=${encodeURIComponent(l.pid)}&type=target`,
+                  tag: `target-${x.id}-${i}-${l.pid}`,
+                  dedupeKey: `target|${x.id}|${i}|${l.pid}|${l.stat}|${l.line}`,
+                  betId: x.id,
+                  pid: l.pid,
+                  eid: legEid,
+                }),
+            }
           );
         }
       });
-      return merged;
+
+      if (!allLegsDone && startedCount > 0 && activeLegs.length > 0 && hit === activeLegs.length) {
+        triggerAlert(
+          `${x.id}|all`,
+          'Every leg has hit 🎉',
+          `${x.game} is looking good. Waiting for the final buzzer.`,
+          'ok',
+          showBanner,
+          {
+            enabled: notifyAllLegsHitState,
+            useWebPush: pushSubscribed && pushServerConfigured,
+            dispatchPush: () =>
+              sendAppPushNotification({
+                type: 'all_hit',
+                title: 'Every leg has hit 🎉',
+                body: `${x.game} is looking good. Waiting for the final buzzer.`,
+                url: `/?tab=bets&betId=${x.id}&type=all_hit`,
+                tag: `allhit-${x.id}`,
+                dedupeKey: `allhit|${x.id}`,
+                betId: x.id,
+                eid: x.eid,
+                renotify: true,
+              }),
+          }
+        );
+      }
     });
 
     const todo = ids.filter((id) => nextBoxes[id]?.done && !triedAutoSettle.current.has(id));
@@ -1984,7 +2215,18 @@ export default function App() {
       todo.forEach((id) => triedAutoSettle.current.add(id));
       await handleSettle();
     }
-  }, [addLog, appLocked, authUser, handleSettle, showBanner, stage]);
+  }, [
+    addLog,
+    appLocked,
+    authUser,
+    handleSettle,
+    notifyAllLegsHitState,
+    notifyTargetReachedState,
+    pushServerConfigured,
+    pushSubscribed,
+    showBanner,
+    stage,
+  ]);
 
   useEffect(() => {
     void refreshLive();
@@ -2007,7 +2249,7 @@ export default function App() {
   const updateBet = useCallback(
     (id: number, fn: (bet: SavedBet) => void) => {
       let changedBet: SavedBet | undefined;
-      const next = allBets.map((b) => {
+      const next = allBetsRef.current.map((b) => {
         if (b.id !== id) return b;
         const copy: SavedBet = { ...b, legs: b.legs.map((l) => ({ ...l })) };
         fn(copy);
@@ -2018,7 +2260,7 @@ export default function App() {
       persistBetsState(next, changedBet ? [changedBet] : undefined);
       void syncNow(true);
     },
-    [allBets, persistBetsState, syncNow]
+    [persistBetsState, syncNow]
   );
 
   const handleToggleLegVoid = useCallback(
@@ -2296,7 +2538,28 @@ export default function App() {
             }}
             onOpenBankrollSetup={() => setModal({ type: 'bankroll', initial: bankrollState })}
             onMondayReviewReady={(wsKey, body) =>
-              triggerAlert(`wk|${wsKey}`, 'Your weekly review is ready', body, 'ok', showBanner)
+              triggerAlert(
+                `wk|${wsKey}`,
+                'Your weekly review is ready',
+                body,
+                'ok',
+                showBanner,
+                {
+                  enabled: notifyWeeklyReviewState,
+                  useWebPush: pushSubscribed && pushServerConfigured,
+                  dispatchPush: () =>
+                    sendAppPushNotification({
+                      type: 'weekly_review',
+                      title: 'Your weekly review is ready',
+                      body,
+                      url: '/?tab=home&type=weekly_review',
+                      tag: `wk-${wsKey}`,
+                      dedupeKey: `wk|${wsKey}`,
+                      renotify: true,
+                      ttlSeconds: 86400,
+                    }),
+                }
+              )
             }
           />
         )}
@@ -2520,8 +2783,12 @@ export default function App() {
               confSizeOn={confSizeState}
               alertsOn={alertsOnState}
               notifyTargetReached={notifyTargetReachedState}
+              notifyAllLegsHit={notifyAllLegsHitState}
               notifyPlayerUnavailable={notifyPlayerUnavailableState}
               notifyBetWon={notifyBetWonState}
+              notifyBetLost={notifyBetLostState}
+              notifyBetVoid={notifyBetVoidState}
+              notifyWeeklyReview={notifyWeeklyReviewState}
               pushSubscribed={pushSubscribed}
               pushBusy={pushBusy}
               pushStatusLabel={pushStatusLabel}
@@ -2587,6 +2854,11 @@ export default function App() {
                 setNotifyTargetReachedState(next);
                 persistProfilePatch({ notifyTargetReached: next });
               }}
+              onToggleNotifyAllLegsHit={() => {
+                const next = !notifyAllLegsHitState;
+                setNotifyAllLegsHitState(next);
+                persistProfilePatch({ notifyAllLegsHit: next });
+              }}
               onToggleNotifyPlayerUnavailable={() => {
                 const next = !notifyPlayerUnavailableState;
                 setNotifyPlayerUnavailableState(next);
@@ -2596,6 +2868,21 @@ export default function App() {
                 const next = !notifyBetWonState;
                 setNotifyBetWonState(next);
                 persistProfilePatch({ notifyBetWon: next });
+              }}
+              onToggleNotifyBetLost={() => {
+                const next = !notifyBetLostState;
+                setNotifyBetLostState(next);
+                persistProfilePatch({ notifyBetLost: next });
+              }}
+              onToggleNotifyBetVoid={() => {
+                const next = !notifyBetVoidState;
+                setNotifyBetVoidState(next);
+                persistProfilePatch({ notifyBetVoid: next });
+              }}
+              onToggleNotifyWeeklyReview={() => {
+                const next = !notifyWeeklyReviewState;
+                setNotifyWeeklyReviewState(next);
+                persistProfilePatch({ notifyWeeklyReview: next });
               }}
               onTestImmediatePush={async () => {
                 setPushTestBusy(true);
@@ -2678,6 +2965,21 @@ export default function App() {
                 }
               }}
               onTestNotify={async () => {
+                if (pushSubscribed && pushServerConfigured) {
+                  const pushRes = await sendAppPushNotification({
+                    type: 'test',
+                    title: 'Leg Picker test',
+                    body: 'Notifications via Web Push are working.',
+                    url: '/?tab=bets',
+                    tag: `manual-test-${Date.now()}`,
+                    renotify: true,
+                    ttlSeconds: 300,
+                  });
+                  if (pushRes.sent > 0) {
+                    setSyncMsg('Test notification sent via Web Push.');
+                    return;
+                  }
+                }
                 const sent = await sendBrowserNotification(
                   'Leg Picker test',
                   'Built-in phone notifications are working.'
@@ -2921,6 +3223,7 @@ export default function App() {
         user={authUser}
         authLoading={authLoading}
         authError={authError}
+        rememberMe={rememberMe}
         guestBetsCount={guestBetsToImport.length}
         betsCount={activeBets.length}
         biometricAvailable={biometricAvailable}
@@ -2933,6 +3236,7 @@ export default function App() {
           setAuthError('');
           setBiometricError('');
         }}
+        onToggleRememberMe={handleToggleRememberMe}
         onSignInGoogle={() => void handleSignInGoogle()}
         onSignOut={() => void handleSignOut()}
         onImportGuestBets={() => void handleImportGuestBets()}

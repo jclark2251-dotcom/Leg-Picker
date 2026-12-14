@@ -798,6 +798,125 @@ export async function sendBackgroundPushTest(
   };
 }
 
+export type AppPushNotificationType =
+  | 'target'
+  | 'all_hit'
+  | 'unavailable'
+  | 'won'
+  | 'lost'
+  | 'void'
+  | 'weekly_review'
+  | 'test';
+
+export interface SendAppPushInput {
+  type: AppPushNotificationType;
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+  dedupeKey?: string;
+  betId?: number;
+  pid?: string;
+  eid?: string;
+  renotify?: boolean;
+  ttlSeconds?: number;
+}
+
+export interface AppPushSendResult {
+  ok: boolean;
+  deduped?: boolean;
+  sent: number;
+  failed: number;
+  totalSubs: number;
+  attempts?: PushDeliveryAttempt[];
+  error?: string;
+}
+
+export async function sendAppPushNotification(
+  input: SendAppPushInput
+): Promise<AppPushSendResult> {
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    return { ok: false, sent: 0, failed: 0, totalSubs: 0, error: 'Not signed in' };
+  }
+
+  let currentSubPayload: {
+    subId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  } | undefined;
+  try {
+    const sub = await getCurrentPushSubscription();
+    if (sub) {
+      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
+      const auth = arrayBufferToBase64Url(sub.getKey('auth'));
+      if (sub.endpoint && p256dh && auth) {
+        currentSubPayload = {
+          subId: await computeSubId(sub.endpoint),
+          endpoint: sub.endpoint,
+          p256dh,
+          auth,
+        };
+      }
+    }
+  } catch {
+    // Firestore subscription lookup will still be used server-side
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      '/api/push/send',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...input,
+          subscription: currentSubPayload,
+        }),
+      },
+      8000
+    );
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      deduped?: boolean;
+      sent?: number;
+      failed?: number;
+      totalSubs?: number;
+      attempts?: PushDeliveryAttempt[];
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        sent: 0,
+        failed: 1,
+        totalSubs: 0,
+        error: payload.error || `Push send failed (${res.status})`,
+      };
+    }
+    return {
+      ok: Boolean(payload.ok),
+      deduped: Boolean(payload.deduped),
+      sent: Number(payload.sent) || 0,
+      failed: Number(payload.failed) || 0,
+      totalSubs: Number(payload.totalSubs) || 0,
+      attempts: Array.isArray(payload.attempts) ? payload.attempts : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      sent: 0,
+      failed: 1,
+      totalSubs: 0,
+      error: err instanceof Error ? err.message : 'Push send failed',
+    };
+  }
+}
+
 export interface SwDiagnosticLogTestResult {
   ok: boolean;
   id?: number;
