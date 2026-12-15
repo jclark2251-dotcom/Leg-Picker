@@ -1058,7 +1058,9 @@ async function refreshAll30Teams(day = auDay()): Promise<{ teamsUpdated: number;
     );
     cacheState.lastDaily6amDay = day;
     scheduleSaveCache();
-    void runDailyBacktestJob(true);
+    void runDailyBacktestJob(true).catch((err) =>
+      console.error('[backtest] background job error:', (err as Error)?.message || err)
+    );
     return { teamsUpdated, errors };
   })();
 
@@ -2459,31 +2461,36 @@ async function pollClosingOddsSnapshots(): Promise<void> {
 }
 
 function startSchedulers(): void {
+  const safeRun = (label: string, fn: () => Promise<unknown>) => {
+    void fn().catch((err) => {
+      console.error(`[scheduler] ${label} error:`, (err as Error)?.message || err);
+    });
+  };
   const checkClock = () => {
     const { day, hour } = sydneyParts();
     if (cacheState.lastShadowSettleDay !== day) {
       cacheState.lastShadowSettleDay = day;
-      void settleOverdueShadowLogsServer();
+      safeRun('settleOverdueShadowLogsServer', () => settleOverdueShadowLogsServer());
     }
     if (hour >= 6 && cacheState.lastDaily6amDay !== day && !refresh30InFlight) {
-      void refreshAll30Teams(day);
+      safeRun('refreshAll30Teams', () => refreshAll30Teams(day));
     } else if (
       cacheState.lastResearchDay !== day &&
       Object.keys(cacheState.seasonLogs).length >= 20 &&
       !researchInFlight
     ) {
-      void runDailyBacktestJob(true);
+      safeRun('runDailyBacktestJob', () => runDailyBacktestJob(true));
     }
   };
   setInterval(checkClock, 60 * 1000);
-  setInterval(() => void pollClosingOddsSnapshots(), 60 * 1000);
-  setInterval(() => void pollFinishedGamesForPostRefresh(), 5 * 60 * 1000);
-  setInterval(() => void settleOverdueShadowLogsServer(), 60 * 60 * 1000);
+  setInterval(() => safeRun('pollClosingOddsSnapshots', () => pollClosingOddsSnapshots()), 60 * 1000);
+  setInterval(() => safeRun('pollFinishedGamesForPostRefresh', () => pollFinishedGamesForPostRefresh()), 5 * 60 * 1000);
+  setInterval(() => safeRun('settleOverdueShadowLogsServer', () => settleOverdueShadowLogsServer()), 60 * 60 * 1000);
   setTimeout(() => {
     checkClock();
-    void pollFinishedGamesForPostRefresh();
-    void pollClosingOddsSnapshots();
-    void settleOverdueShadowLogsServer();
+    safeRun('pollFinishedGamesForPostRefresh', () => pollFinishedGamesForPostRefresh());
+    safeRun('pollClosingOddsSnapshots', () => pollClosingOddsSnapshots());
+    safeRun('settleOverdueShadowLogsServer', () => settleOverdueShadowLogsServer());
   }, 5000);
 }
 

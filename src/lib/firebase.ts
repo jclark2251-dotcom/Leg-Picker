@@ -144,6 +144,7 @@ export interface UserProfileSettings {
   stakePct: number;
   learnOn: boolean;
   confSizeOn: boolean;
+  maxLegs?: number;
   alertsOn: boolean;
   notifyTargetReached?: boolean;
   notifyAllLegsHit?: boolean;
@@ -178,6 +179,7 @@ function sanitizeProfileFields(input: UserProfileSettings, uid: string): Record<
     stakePct: clampNum(input.stakePct, 0.1, 100, 2),
     learnOn: Boolean(input.learnOn),
     confSizeOn: Boolean(input.confSizeOn),
+    maxLegs: Math.round(clampNum(input.maxLegs, 3, 8, 4)),
     alertsOn: Boolean(input.alertsOn),
     notifyTargetReached: input.notifyTargetReached !== false,
     notifyAllLegsHit: input.notifyAllLegsHit !== false,
@@ -362,6 +364,7 @@ export async function updateUserProfilePatch(
   if (patch.stakePct !== undefined) safePatch.stakePct = clampNum(patch.stakePct, 0.1, 100, 2);
   if (patch.learnOn !== undefined) safePatch.learnOn = Boolean(patch.learnOn);
   if (patch.confSizeOn !== undefined) safePatch.confSizeOn = Boolean(patch.confSizeOn);
+  if (patch.maxLegs !== undefined) safePatch.maxLegs = Math.round(clampNum(patch.maxLegs, 3, 8, 4));
   if (patch.alertsOn !== undefined) safePatch.alertsOn = Boolean(patch.alertsOn);
   if (patch.notifyTargetReached !== undefined) {
     safePatch.notifyTargetReached = Boolean(patch.notifyTargetReached);
@@ -413,6 +416,7 @@ export function subscribeToUserProfile(
         stakePct: Number(d.stakePct) || 2,
         learnOn: d.learnOn !== false,
         confSizeOn: d.confSizeOn !== false,
+        maxLegs: d.maxLegs != null ? Math.round(clampNum(d.maxLegs, 3, 8, 4)) : undefined,
         alertsOn: d.alertsOn !== false,
         notifyTargetReached: d.notifyTargetReached !== false,
         notifyAllLegsHit: d.notifyAllLegsHit !== false,

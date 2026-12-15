@@ -9,7 +9,9 @@ import {
 } from '../types';
 import { addDays, AU_TZ, auDay, betDay } from './dates';
 import {
+  clampMaxLegs,
   getActiveBets,
+  getMaxLegs,
   getStakePct,
   getStartingBankroll,
   isConfSizeOn,
@@ -512,14 +514,20 @@ export function stakeForMulti(
   };
 }
 
-function makeSingleMulti(pool: CandidateLeg[], relax: boolean, target: number): MultiSlip | null {
+function makeSingleMulti(
+  pool: CandidateLeg[],
+  relax: boolean,
+  target: number,
+  maxLegs: number
+): MultiSlip | null {
+  const cappedMax = clampMaxLegs(maxLegs);
   const s: CandidateLeg[] = [];
   const used = new Set<string>();
   let p = 1;
   for (const c of pool) {
     const co = Number(c.odds);
     if (!Number.isFinite(co) || co < 1.2) continue;
-    if (s.length === 4) break;
+    if (s.length >= cappedMax) break;
     if (!relax && used.has(c.name)) continue;
     s.push(c);
     used.add(c.name);
@@ -568,6 +576,8 @@ export interface AutoMultiBuildSummary {
   alreadyBetCount: number;
   historyExcludedCount: number;
   eligibleCount: number;
+  maxLegs: number;
+  leftoverEligibleCount: number;
   multisBuilt: number;
   failureReason: string | null;
 }
@@ -584,9 +594,10 @@ export function buildAutoMultis(
   desiredCount: number | null | undefined,
   bets: SavedBet[],
   ins: InsightsResult | null,
-  options?: { learnOverride?: boolean; buildTimestamp?: number }
+  options?: { learnOverride?: boolean; buildTimestamp?: number; maxLegs?: number }
 ): AutoMultiBuildResult {
   const learn = options?.learnOverride !== undefined ? options.learnOverride : isLearnOn();
+  const maxLegs = clampMaxLegs(options?.maxLegs ?? getMaxLegs());
   const target = targetPrice(bets);
   const buildTs = options?.buildTimestamp ?? Date.now();
 
@@ -710,8 +721,8 @@ export function buildAutoMultis(
 
   while (multis.length < maxCount && remaining.length >= 3) {
     const m =
-      makeSingleMulti(remaining, false, target) ||
-      makeSingleMulti(remaining, true, target);
+      makeSingleMulti(remaining, false, target, maxLegs) ||
+      makeSingleMulti(remaining, true, target, maxLegs);
     if (!m) break;
     const suggestedMultiId = `sm_${buildTs}_${multis.length + 1}`;
     multis.push({ ...m, suggestedMultiId });
@@ -723,10 +734,14 @@ export function buildAutoMultis(
   // build from eligiblePool directly so 3 eligible legs always produce a 3-leg multi.
   if (multis.length === 0 && eligiblePool.length >= 3 && maxCount >= 1) {
     const emergency =
-      makeSingleMulti(eligiblePool, false, target) ||
-      makeSingleMulti(eligiblePool, true, target);
+      makeSingleMulti(eligiblePool, false, target, maxLegs) ||
+      makeSingleMulti(eligiblePool, true, target, maxLegs);
     if (emergency) {
       multis.push({ ...emergency, suggestedMultiId: `sm_${buildTs}_1` });
+      const usedEmergencyKeys = new Set(emergency.legs.map(legKeyOf));
+      remaining = eligiblePool.filter(
+        (c) => !emergency.legs.includes(c) && !usedEmergencyKeys.has(legKeyOf(c))
+      );
     }
   }
 
@@ -759,6 +774,8 @@ export function buildAutoMultis(
       alreadyBetCount,
       historyExcludedCount,
       eligibleCount: eligiblePool.length,
+      maxLegs,
+      leftoverEligibleCount: remaining.length,
       multisBuilt: multis.length,
       failureReason,
     },

@@ -214,12 +214,47 @@ export const SlipSheet: React.FC<SlipSheetProps> = ({
           </div>
         ) : (
           <div className="space-y-3">
-            {multis.length < requestedCount && (
-              <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 text-sm text-slate-600 dark:text-slate-300">
-                Only enough priced legs for {multis.length} multi{multis.length > 1 ? 's' : ''}. Each needs 3–4 legs
-                from different players, and no leg is used twice. Price more legs to get more.
-              </div>
-            )}
+            {!isManual &&
+              buildSummary &&
+              (buildSummary.leftoverEligibleCount > 0 ||
+                buildSummary.alreadyBetCount > 0 ||
+                buildSummary.ruledOutCount > 0 ||
+                buildSummary.underMinOddsCount > 0 ||
+                multis.length < requestedCount) && (
+                <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                  <div>
+                    {(() => {
+                      const usedInMultis = Math.max(
+                        0,
+                        buildSummary.eligibleCount - buildSummary.leftoverEligibleCount
+                      );
+                      const details: string[] = [`${usedInMultis} leg${usedInMultis === 1 ? '' : 's'} used`];
+                      if (buildSummary.leftoverEligibleCount > 0) {
+                        details.push(
+                          `${buildSummary.leftoverEligibleCount} eligible left over (need 3+ for another multi)`
+                        );
+                      }
+                      if (buildSummary.alreadyBetCount > 0) {
+                        details.push(`${buildSummary.alreadyBetCount} already in a saved bet`);
+                      }
+                      if (buildSummary.ruledOutCount > 0) {
+                        details.push(`${buildSummary.ruledOutCount} ruled out`);
+                      }
+                      if (buildSummary.underMinOddsCount > 0) {
+                        details.push(`${buildSummary.underMinOddsCount} under $1.20`);
+                      }
+                      return `Max ${buildSummary.maxLegs} legs per multi: ${details.join(' · ')}.`;
+                    })()}
+                  </div>
+                  {buildSummary.leftoverEligibleCount > 0 &&
+                    buildSummary.maxLegs > 3 &&
+                    buildSummary.eligibleCount >= 6 && (
+                      <div className="text-[11px] font-medium text-[#ff5a1f]">
+                        Tip: switch Max legs to 3 next to Build if you want to split eligible legs into more multis.
+                      </div>
+                    )}
+                </div>
+              )}
 
             {multis.map((m, i) => {
               const cf = confidenceOf(m.legs, teams, ctx, insights, teamsByGame, ctxByGame);

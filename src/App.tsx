@@ -80,8 +80,10 @@ import {
   updateShadowLogOdds,
 } from './lib/shadowLog';
 import {
+  clampMaxLegs,
   getAllBetsRaw,
   getHotScanData,
+  getMaxLegs,
   getNtfyTopic,
   getSheetConfig,
   getStakePct,
@@ -97,6 +99,7 @@ import {
   setAlertsOn,
   setConfSizeOn,
   setLearnOn,
+  setMaxLegs,
   setNtfyTopic,
   setPhotosOn,
   setSheetConfig,
@@ -256,6 +259,7 @@ export default function App() {
   );
   const [learnOnState, setLearnOnState] = useState<boolean>(() => isLearnOn());
   const [confSizeState, setConfSizeState] = useState<boolean>(() => isConfSizeOn());
+  const [maxLegsState, setMaxLegsState] = useState<number>(() => getMaxLegs());
   const [alertsOnState, setAlertsOnState] = useState<boolean>(() => isAlertsOn());
   const [notifyTargetReachedState, setNotifyTargetReachedState] = useState<boolean>(true);
   const [notifyAllLegsHitState, setNotifyAllLegsHitState] = useState<boolean>(true);
@@ -319,6 +323,7 @@ export default function App() {
       stakePct: getStakePct(),
       learnOn: isLearnOn(),
       confSizeOn: isConfSizeOn(),
+      maxLegs: getMaxLegs(),
       alertsOn: isAlertsOn(),
       notifyTargetReached: true,
       notifyAllLegsHit: true,
@@ -424,6 +429,11 @@ export default function App() {
             setLearnOnState(prof.learnOn);
             setConfSizeOn(prof.confSizeOn);
             setConfSizeState(prof.confSizeOn);
+            if (typeof prof.maxLegs === 'number') {
+              const clampedMax = clampMaxLegs(prof.maxLegs);
+              setMaxLegs(clampedMax);
+              setMaxLegsState(clampedMax);
+            }
             setAlertsOn(prof.alertsOn);
             setAlertsOnState(prof.alertsOn);
             setNotifyTargetReachedState(prof.notifyTargetReached !== false);
@@ -1705,10 +1715,21 @@ export default function App() {
   // Build Multis
   const currentInsights = useMemo(() => computeInsights(activeBets), [activeBets]);
 
+  const handleChangeMaxLegs = useCallback(
+    (nextRaw: number) => {
+      const next = clampMaxLegs(nextRaw);
+      setMaxLegs(next);
+      setMaxLegsState(next);
+      persistProfilePatch({ maxLegs: next });
+    },
+    [persistProfilePatch]
+  );
+
   const handleBuildAuto = () => {
     const buildTs = Date.now();
     const result = buildAutoMultis(cands, null, activeBets, currentInsights, {
       buildTimestamp: buildTs,
+      maxLegs: maxLegsState,
     });
     setSlipMultis(result.multis);
     setSlipReqCount(result.multis.length);
@@ -3045,6 +3066,7 @@ export default function App() {
               apiMetrics={apiMetrics}
               learnOn={learnOnState}
               confSizeOn={confSizeState}
+              maxLegs={maxLegsState}
               alertsOn={alertsOnState}
               notifyTargetReached={notifyTargetReachedState}
               notifyAllLegsHit={notifyAllLegsHitState}
@@ -3083,6 +3105,7 @@ export default function App() {
                 setConfSizeState(next);
                 persistProfilePatch({ confSizeOn: next });
               }}
+              onChangeMaxLegs={handleChangeMaxLegs}
               onToggleAlerts={() => {
                 const next = !alertsOnState;
                 setAlertsOn(next);
@@ -3323,10 +3346,22 @@ export default function App() {
       {/* Sticky Build Bar (only on Legs screen) */}
       {stage === 3 && (
         <div className="fixed left-0 right-0 bottom-[calc(58px+env(safe-area-inset-bottom))] z-20 bg-white/90 dark:bg-[#141922]/90 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-4 py-2.5">
-          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2.5">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400 font-mono-num">
               {pricedCount} priced
             </span>
+            <select
+              aria-label="Max legs per multi"
+              value={maxLegsState}
+              onChange={(e) => handleChangeMaxLegs(Number(e.target.value))}
+              className="h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0b0e14] px-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-2 focus:outline-[#ff5a1f]"
+            >
+              {[3, 4, 5, 6, 7, 8].map((n) => (
+                <option key={n} value={n}>
+                  Max {n} legs
+                </option>
+              ))}
+            </select>
             <button
               onClick={handleBuildAuto}
               className="flex-1 max-w-xs min-h-[44px] rounded-xl bg-linear-to-br from-[#ff5a1f] to-[#ff8a3d] text-white font-bold text-base shadow-md shadow-[#ff5a1f]/25 active:scale-[0.98] transition-transform"

@@ -31,6 +31,7 @@ interface SettingsScreenProps {
   apiMetrics: ApiMetricsSnapshot | null;
   learnOn: boolean;
   confSizeOn: boolean;
+  maxLegs: number;
   alertsOn: boolean;
   notifyTargetReached: boolean;
   notifyAllLegsHit: boolean;
@@ -60,6 +61,7 @@ interface SettingsScreenProps {
   onRefreshApiMetrics: () => void;
   onToggleLearn: () => void;
   onToggleConfSize: () => void;
+  onChangeMaxLegs: (maxLegs: number) => void;
   onToggleAlerts: () => void;
   onToggleBackgroundPush: () => void;
   onToggleNotifyTargetReached: () => void;
@@ -98,6 +100,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   apiMetrics,
   learnOn,
   confSizeOn,
+  maxLegs,
   alertsOn,
   notifyTargetReached,
   notifyAllLegsHit,
@@ -127,6 +130,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onRefreshApiMetrics,
   onToggleLearn,
   onToggleConfSize,
+  onChangeMaxLegs,
   onToggleAlerts,
   onToggleBackgroundPush,
   onToggleNotifyTargetReached,
@@ -496,6 +500,28 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {confSizeOn ? 'On' : 'Off'}
             </span>
           </button>
+          <div className="w-full flex items-center justify-between px-4 py-3.5 min-h-[52px]">
+            <div className="min-w-0 pr-4">
+              <label htmlFor="max-legs-select" className="block text-[15px] text-slate-900 dark:text-white">
+                Max legs per multi
+              </label>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Caps each automatic multi between 3 and {maxLegs} legs
+              </div>
+            </div>
+            <select
+              id="max-legs-select"
+              value={maxLegs}
+              onChange={(e) => onChangeMaxLegs(Number(e.target.value))}
+              className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-2 focus:outline-[#ff5a1f] shrink-0"
+            >
+              {[3, 4, 5, 6, 7, 8].map((n) => (
+                <option key={n} value={n}>
+                  {n} legs
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </section>
 

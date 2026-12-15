@@ -128,6 +128,28 @@ export function setConfSizeOn(on: boolean): void {
   safeSet('confsize', on ? 'on' : 'off');
 }
 
+export const MIN_MULTI_LEGS = 3;
+export const MAX_MULTI_LEGS_CAP = 8;
+export const DEFAULT_MAX_MULTI_LEGS = 4;
+
+export function clampMaxLegs(val: unknown): number {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return DEFAULT_MAX_MULTI_LEGS;
+  return Math.min(MAX_MULTI_LEGS_CAP, Math.max(MIN_MULTI_LEGS, n));
+}
+
+export function getMaxLegs(): number {
+  const raw = safeGet('maxlegs');
+  return raw ? clampMaxLegs(raw) : DEFAULT_MAX_MULTI_LEGS;
+}
+
+export function setMaxLegs(val: number): void {
+  const n = Math.round(Number(val));
+  if (Number.isFinite(n) && n >= MIN_MULTI_LEGS && n <= MAX_MULTI_LEGS_CAP) {
+    safeSet('maxlegs', String(n));
+  }
+}
+
 export function isAlertsOn(): boolean {
   return safeGet('alerts') !== 'off';
 }
