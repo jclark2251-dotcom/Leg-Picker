@@ -705,24 +705,22 @@ export function buildAutoMultis(
       ? Math.floor(desiredCount)
       : Number.POSITIVE_INFINITY;
   const multis: MultiSlip[] = [];
-  const batchPids = new Set<string>();
+  const legKeyOf = (c: CandidateLeg) => `${c.eid || ''}|${c.pid}|${c.stat}|${c.sel}`;
   let remaining = [...eligiblePool];
 
-  while (multis.length < maxCount) {
-    const currentPool = remaining.filter((c) => !batchPids.has(c.pid));
-    if (currentPool.length < 3) break;
+  while (multis.length < maxCount && remaining.length >= 3) {
     const m =
-      makeSingleMulti(currentPool, false, target) ||
-      makeSingleMulti(currentPool, true, target);
+      makeSingleMulti(remaining, false, target) ||
+      makeSingleMulti(remaining, true, target);
     if (!m) break;
     const suggestedMultiId = `sm_${buildTs}_${multis.length + 1}`;
     multis.push({ ...m, suggestedMultiId });
-    m.legs.forEach((l) => batchPids.add(l.pid));
-    remaining = remaining.filter((c) => !m.legs.includes(c));
+    const usedLegKeys = new Set(m.legs.map(legKeyOf));
+    remaining = remaining.filter((c) => !m.legs.includes(c) && !usedLegKeys.has(legKeyOf(c)));
   }
 
-  // Fallback check: if >=3 eligible legs exist and distinct-player deduplication blocked a multi on iteration 1,
-  // build from eligiblePool directly (allowing SGM same-player legs) so 3 eligible legs always produce a 3-leg multi.
+  // Fallback check: if >=3 eligible legs exist and no multi was built on iteration 1,
+  // build from eligiblePool directly so 3 eligible legs always produce a 3-leg multi.
   if (multis.length === 0 && eligiblePool.length >= 3 && maxCount >= 1) {
     const emergency =
       makeSingleMulti(eligiblePool, false, target) ||

@@ -168,8 +168,9 @@ export const HelpScreen: React.FC<HelpScreenProps> = ({ isAdmin = false, logs, o
         <div className={bodyCls}>
           <p>
             <strong>Automatic:</strong> tap <strong>Build</strong> to automatically generate as many valid 3 to 4 leg
-            multis as possible without repeating players across slips—none under $1.20, aiming for $2.50 or more
-            combined. The strongest legs go in first, and a longer streak wins a close call.
+            multis as possible without using any leg twice (preferring different players inside each multi)—none under
+            $1.20, aiming for $2.50 or more combined. The strongest legs go in first, and a longer streak wins a close
+            call.
           </p>
           <p>
             Players ruled out are skipped, and so are legs your history says to avoid (you can turn that off in
