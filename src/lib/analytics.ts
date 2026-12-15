@@ -44,16 +44,27 @@ export function computePreMatchModelProb(input: {
       : input.last10 && input.last10.length > 0
         ? input.last10
         : input.last5 || [];
-  const total = sample.length;
-  const hits = sample.filter((val) => val >= input.line).length;
-  // Shrink toward empirical 5/5 candidate baseline (~0.76) with prior weight 10
-  let prob = total > 0 ? (hits + 7.6) / (total + 10) : 0.72;
+
+  // Every candidate leg is pre-filtered on last5 = 5/5 (>= line). Using all 20 games directly
+  // double-counts the selection event (biasing noisy 50% props up toward ~67%) while a heavy
+  // prior toward 0.76 pulls 95% favorites down below bookmaker implied probabilities.
+  // When the first 5 games are all hits, evaluate the unconditioned prior window (sample.slice(5))
+  // with a modest Beta(1.9, 0.6) prior centered at the 76% empirical 5/5 candidate baseline.
+  const isConditioned5of5 =
+    sample.length >= 5 && sample.slice(0, 5).every((val) => val >= input.line);
+  const evalSample = isConditioned5of5 ? sample.slice(5) : sample;
+  const total = evalSample.length;
+  const hits = evalSample.filter((val) => val >= input.line).length;
+  let prob = total > 0 ? (hits + 1.9) / (total + 2.5) : 0.76;
 
   if (input.woOn && input.withoutValues && input.withoutValues.length >= 3) {
     const woTotal = input.withoutValues.length;
     const woHits = input.withoutValues.filter((val) => val >= input.line).length;
-    const woProb = (woHits + 3.8) / (woTotal + 5);
-    prob = 0.75 * prob + 0.25 * woProb;
+    const isConditionedWo = woTotal <= 5 && woHits === woTotal;
+    if (!isConditionedWo) {
+      const woProb = (woHits + 1.9) / (woTotal + 2.5);
+      prob = 0.85 * prob + 0.15 * woProb;
+    }
   }
 
   const clamped = Math.max(0.05, Math.min(0.96, prob));

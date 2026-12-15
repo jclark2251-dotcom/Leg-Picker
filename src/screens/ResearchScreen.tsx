@@ -272,7 +272,7 @@ export const ResearchScreen: React.FC<ResearchScreenProps> = ({ onToast }) => {
                         }`}
                       >
                         {b.edge >= 0 ? '+' : ''}
-                        {(b.edge * 100).toFixed(1)}% edge
+                        {(b.edge * 100).toFixed(1)}% vs imp
                       </div>
                     </div>
                   </div>

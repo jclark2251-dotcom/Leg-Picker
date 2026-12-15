@@ -121,6 +121,9 @@ export interface ShadowPerformanceReport {
   };
   preMatchEdgePricedCount: number;
   legacyUnavailableEdgeCount: number;
+  avgEdgeAllPct: number | null;
+  avgEdgeHitsPct: number | null;
+  avgEdgeMissesPct: number | null;
   dateRange: {
     earliest: string | null;
     latest: string | null;
@@ -433,6 +436,12 @@ export function computeShadowPerformanceReport(
   let legacyClearedEdgeCount = 0;
   let preMatchEdgePricedCount = 0;
   let legacyUnavailableEdgeCount = 0;
+  let edgeAllSum = 0;
+  let edgeAllCount = 0;
+  let edgeHitsSum = 0;
+  let edgeHitsCount = 0;
+  let edgeMissesSum = 0;
+  let edgeMissesCount = 0;
 
   const closingDiagnostics = {
     exactSameBook: 0,
@@ -547,6 +556,15 @@ export function computeShadowPerformanceReport(
 
     if (hasModelProb && l.edge != null && Number.isFinite(l.edge) && hasPrice) {
       preMatchEdgePricedCount++;
+      edgeAllSum += l.edge;
+      edgeAllCount++;
+      if (l.res === true) {
+        edgeHitsSum += l.edge;
+        edgeHitsCount++;
+      } else if (l.res === false) {
+        edgeMissesSum += l.edge;
+        edgeMissesCount++;
+      }
       if (l.edge < -0.05) edgeBuckets.lt_neg5.push(l);
       else if (l.edge < 0) edgeBuckets.neg5_0.push(l);
       else if (l.edge < 0.05) edgeBuckets.pos0_5.push(l);
@@ -684,6 +702,9 @@ export function computeShadowPerformanceReport(
     },
     preMatchEdgePricedCount,
     legacyUnavailableEdgeCount,
+    avgEdgeAllPct: edgeAllCount > 0 ? (edgeAllSum / edgeAllCount) * 100 : null,
+    avgEdgeHitsPct: edgeHitsCount > 0 ? (edgeHitsSum / edgeHitsCount) * 100 : null,
+    avgEdgeMissesPct: edgeMissesCount > 0 ? (edgeMissesSum / edgeMissesCount) * 100 : null,
     dateRange: {
       earliest: days[0] ?? null,
       latest: days[days.length - 1] ?? null,

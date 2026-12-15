@@ -10,7 +10,12 @@ import {
   TeamInfo,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
-import { applyShadowClosingPrices, mergeShadowLogsFromServer } from './shadowLog';
+import {
+  applyShadowClosingPrices,
+  getAllShadowLogs,
+  markShadowClosingSnapshotsMissing,
+  mergeShadowLogsFromServer,
+} from './shadowLog';
 
 export const MARKET_KEYS: Record<StatKey, string> = {
   PTS: 'player_points_alternate',
@@ -278,6 +283,7 @@ export function applyBookmakerPrices(
     return {
       ...c,
       prices,
+      priceDetails,
       odds,
       offered,
       bookmakerKey: bookmaker.key,
@@ -387,8 +393,12 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return;
-    const data = (await res.json()) as { snapshots?: Record<string, OddsSnapshotDoc> };
+    const data = (await res.json()) as {
+      snapshots?: Record<string, OddsSnapshotDoc>;
+      missingReasons?: Record<string, string>;
+    };
     const snaps = data.snapshots || {};
+    const missingReasons = { ...(data.missingReasons || {}) };
     const MARKET_TO_STAT: Record<string, StatKey> = {
       player_points_alternate: 'PTS',
       player_points: 'PTS',
@@ -403,9 +413,11 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
       player_steals_alternate: 'STL',
       player_steals: 'STL',
     };
+    const capturedEids = new Set<string>();
     for (const [eid, doc] of Object.entries(snaps)) {
       const closing = [...(doc.captures || [])].reverse().find((c) => c.kind === 'closing');
       if (!closing) continue;
+      capturedEids.add(eid);
       // Preserve every bookmaker + raw line separately so CLV strictly matches same bookmaker + same line
       const byBkLine = new Map<
         string,
@@ -440,6 +452,27 @@ export async function syncClosingPricesForEvents(eids: string[]): Promise<void> 
         .map((m) => MARKET_TO_STAT[m])
         .filter((s): s is StatKey => Boolean(s));
       applyShadowClosingPrices(eid, Array.from(byBkLine.values()), capturedStats, closing.ts);
+    }
+
+    // Mark past-tip events that lack a 'closing' snapshot as snapshot_missing with explicit reason
+    const now = Date.now();
+    const localStartByEid = new Map<string, number>();
+    for (const l of getAllShadowLogs()) {
+      if (l.eid && l.start && !localStartByEid.has(l.eid)) {
+        const ms = Date.parse(l.start);
+        if (Number.isFinite(ms)) localStartByEid.set(l.eid, ms);
+      }
+    }
+    for (const eid of eids) {
+      if (capturedEids.has(eid) || missingReasons[eid]) continue;
+      const snapStartMs = snaps[eid]?.start ? Date.parse(snaps[eid].start!) : NaN;
+      const startMs = Number.isFinite(snapStartMs) ? snapStartMs : localStartByEid.get(eid) ?? NaN;
+      if (Number.isFinite(startMs) && startMs < now) {
+        missingReasons[eid] = 'Event started before pre-tip closing snapshot was captured';
+      }
+    }
+    if (Object.keys(missingReasons).length > 0) {
+      markShadowClosingSnapshotsMissing(missingReasons);
     }
   } catch {
     // non-fatal

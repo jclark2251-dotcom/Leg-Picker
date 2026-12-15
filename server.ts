@@ -61,7 +61,7 @@ const LIVE_BOXSCORE_TTL_MS = 20 * 1000; // 20 seconds while game live
 const GAMES_TODAY_TTL_MS = 3 * 60 * 1000;
 const GAMES_PAST_TTL_MS = 6 * 60 * 60 * 1000;
 const POST_GAME_DELAY_MS = 30 * 60 * 1000; // 30 minutes after game ends
-const DEFAULT_DAILY_ODDS_BUDGET = Math.max(0, Math.min(200, Number(process.env.ODDS_DAILY_CREDIT_BUDGET) || 15));
+const DEFAULT_DAILY_ODDS_BUDGET = Math.max(0, Math.min(200, Number(process.env.ODDS_DAILY_CREDIT_BUDGET) || 30));
 
 interface FirebaseConfigFile {
   projectId?: string;
@@ -216,6 +216,7 @@ interface PersistedCacheState {
   metrics: Record<string, DailyApiMetrics>;
   snapshotMetrics: Record<string, DailySnapshotMetrics>;
   closingCreditLogs: ClosingSnapshotLogEntry[];
+  closingFailureReasons: Record<string, string>;
   config: {
     dailyOddsCreditBudget: number;
   };
@@ -242,6 +243,7 @@ const cacheState: PersistedCacheState = {
   metrics: {},
   snapshotMetrics: {},
   closingCreditLogs: [],
+  closingFailureReasons: {},
   config: {
     dailyOddsCreditBudget: DEFAULT_DAILY_ODDS_BUDGET,
   },
@@ -336,6 +338,13 @@ function loadPersistedCache(): void {
       }
     }
     if (Array.isArray(parsed.closingCreditLogs)) cacheState.closingCreditLogs = parsed.closingCreditLogs.slice(-50);
+    if (parsed.closingFailureReasons && typeof parsed.closingFailureReasons === 'object') {
+      for (const [eid, reason] of Object.entries(parsed.closingFailureReasons).slice(-200)) {
+        if (isValidEid(eid) && typeof reason === 'string' && reason.trim()) {
+          cacheState.closingFailureReasons[eid] = reason.slice(0, 200);
+        }
+      }
+    }
     if (parsed.config && typeof parsed.config.dailyOddsCreditBudget === 'number') {
       cacheState.config.dailyOddsCreditBudget = parsed.config.dailyOddsCreditBudget;
     }
@@ -1429,6 +1438,10 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
         ? raw.closingMarketLine
         : null,
     closingMatchType: raw.closingMatchType ?? null,
+    closingStatusReason:
+      typeof raw.closingStatusReason === 'string' && raw.closingStatusReason.trim()
+        ? raw.closingStatusReason.slice(0, 200)
+        : null,
     schemaVersion: raw.schemaVersion ?? (modelProb != null ? 2 : 1),
     legacyLeakedEdgeCleared: legacyLeakedEdgeCleared || undefined,
   };
@@ -1543,11 +1556,41 @@ function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
   return ranked.slice(0, 3);
 }
 
+function markServerEventClosingMissing(eid: string, reason: string): boolean {
+  if (!isValidEid(eid)) return false;
+  const cleanReason = String(reason || 'Pre-tip closing snapshot unavailable').slice(0, 200);
+  cacheState.closingFailureReasons[eid] = cleanReason;
+  const reasonKeys = Object.keys(cacheState.closingFailureReasons);
+  if (reasonKeys.length > 200) {
+    for (const k of reasonKeys.slice(0, reasonKeys.length - 200)) {
+      delete cacheState.closingFailureReasons[k];
+    }
+  }
+  let updated = false;
+  for (const [id, log] of Object.entries(cacheState.shadowLogs)) {
+    if (log.eid !== eid) continue;
+    if (cleanServerPrice(log.closingPrice) != null) continue;
+    if (log.closingMatchType && log.closingStatusReason === cleanReason) continue;
+    cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+      ...log,
+      closingMatchType: log.closingMatchType ?? 'snapshot_missing',
+      closingStatusReason: log.closingStatusReason || cleanReason,
+    });
+    updated = true;
+  }
+  if (updated) {
+    refreshResearchPricesOnly();
+  }
+  scheduleSaveCache();
+  return updated;
+}
+
 function enrichShadowLogsFromClosingCapture(
   eid: string,
   capture: OddsSnapshotCapture,
   checkedMarkets?: string[]
 ): void {
+  if (capture.kind !== 'closing') return;
   const checkedStatSet = new Set<StatKey>(
     (checkedMarkets || capture.markets || [])
       .map((m) => MARKET_TO_STAT[m])
@@ -1557,6 +1600,15 @@ function enrichShadowLogsFromClosingCapture(
   let updated = false;
   for (const [id, log] of Object.entries(cacheState.shadowLogs)) {
     if (log.eid !== eid) continue;
+    // Never overwrite an already captured valid closing price
+    if (
+      cleanServerPrice(log.closingPrice) != null &&
+      log.closingCapturedAt != null &&
+      log.closingMatchType !== 'bookmaker_mismatch'
+    ) {
+      continue;
+    }
+
     const normName = normalizePlayerNameServer(log.name);
 
     const playerStatMatches = (capture.lines || []).filter((line) => {
@@ -1581,8 +1633,12 @@ function enrichShadowLogsFromClosingCapture(
           next.oddsStatus = 'not_offered';
           touched = true;
         }
-        if (!next.closingMatchType && !cleanServerPrice(next.closingPrice)) {
+        if (
+          (!next.closingMatchType || next.closingMatchType === 'snapshot_missing') &&
+          !cleanServerPrice(next.closingPrice)
+        ) {
           next.closingMatchType = 'unavailable';
+          next.closingStatusReason = 'Closing snapshot captured; player/line not offered';
           touched = true;
         }
         if (touched) {
@@ -1600,8 +1656,13 @@ function enrichShadowLogsFromClosingCapture(
         serverBookmakersMatch(log.bookmaker, log.bookmakerKey, line.bkTitle, line.bkKey)
       );
       if (!chosen) {
+        const mismatchReason = `Bookmaker '${log.bookmaker || log.bookmakerKey}' had no closing quote for this market/line (other bookmakers not substituted)`;
         // Strictly refuse to silently substitute another bookmaker
-        if (log.closingMatchType !== 'bookmaker_mismatch' || log.closingPrice != null) {
+        if (
+          log.closingMatchType !== 'bookmaker_mismatch' ||
+          log.closingPrice != null ||
+          log.closingStatusReason !== mismatchReason
+        ) {
           cacheState.shadowLogs[id] = sanitizeServerShadowLog({
             ...log,
             closingPrice: null,
@@ -1610,6 +1671,7 @@ function enrichShadowLogsFromClosingCapture(
             clvProbDiff: null,
             closingBookmaker: null,
             closingMatchType: 'bookmaker_mismatch',
+            closingStatusReason: mismatchReason,
           });
           updated = true;
         }
@@ -1636,6 +1698,7 @@ function enrichShadowLogsFromClosingCapture(
       closingBookmaker: chosen.bkTitle || chosen.bkKey || log.bookmaker || null,
       closingMarketLine: chosen.rawPoint ?? chosen.line,
       closingMatchType: isHalfLower ? 'half_lower_same_book' : 'exact_same_book',
+      closingStatusReason: null,
     });
     updated = true;
   }
@@ -1646,18 +1709,42 @@ function enrichShadowLogsFromClosingCapture(
 
 function enrichShadowLogsFromBoxscore(eid: string, bx: BoxScoreDoc): void {
   if (!hasConfirmedBoxscoreStatsServer(bx)) return;
+  const closingCap = cacheState.oddsSnapshots[eid]?.captures?.find((c) => c.kind === 'closing');
+  if (closingCap) {
+    enrichShadowLogsFromClosingCapture(eid, closingCap, closingCap.markets);
+  }
   let updated = false;
   const now = Date.now();
   for (const [id, log] of Object.entries(cacheState.shadowLogs)) {
     if (log.eid !== eid) continue;
+    const missingClosePatch =
+      !cleanServerPrice(log.closingPrice) && !log.closingMatchType
+        ? {
+            closingMatchType: 'snapshot_missing' as const,
+            closingStatusReason:
+              cacheState.closingFailureReasons[eid] ||
+              'Game settled before a pre-tip closing snapshot was captured',
+          }
+        : null;
+
     const alreadyConfirmed =
       log.settled && log.statsConfirmed && log.res != null && (log.res !== false || Boolean(log.missReason));
-    if (alreadyConfirmed) continue;
+    if (alreadyConfirmed) {
+      if (missingClosePatch) {
+        cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+          ...log,
+          ...missingClosePatch,
+        });
+        updated = true;
+      }
+      continue;
+    }
 
     const a = bx.m[log.pid];
-    if (!a || a.dnp) {
+    if (a == null || a.dnp) {
       cacheState.shadowLogs[id] = sanitizeServerShadowLog({
         ...log,
+        ...(missingClosePatch || {}),
         res: 'void',
         act: null,
         settled: true,
@@ -1670,12 +1757,20 @@ function enrichShadowLogsFromBoxscore(eid: string, bx: BoxScoreDoc): void {
 
     const actual = a[log.stat];
     if (typeof actual !== 'number' || !Number.isFinite(actual)) {
+      if (missingClosePatch) {
+        cacheState.shadowLogs[id] = sanitizeServerShadowLog({
+          ...log,
+          ...missingClosePatch,
+        });
+        updated = true;
+      }
       continue;
     }
 
     const hit = actual >= log.line;
     const next: ShadowLegLog = {
       ...log,
+      ...(missingClosePatch || {}),
       act: actual,
       res: hit,
       settled: true,
@@ -1803,6 +1898,7 @@ function recordOddsSnapshot(
   }
   if (kind === 'closing') {
     doc.closingCapturedAt = now;
+    delete cacheState.closingFailureReasons[eid];
     enrichShadowLogsFromClosingCapture(eid, capture, meta?.markets);
   }
   doc.updatedAt = now;
@@ -2215,7 +2311,7 @@ function findTeamsForEid(eid: string): { home: string; away: string; start?: str
 
 export function canTakeClosingSnapshotToday(neededCredits: number): { allowed: boolean; remainingToday: number } {
   const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
-  const usedToday = cacheState.metrics[auDay()]?.oddsLive || 0;
+  const usedToday = cacheState.snapshotMetrics[auDay()]?.closingCreditsUsed || 0;
   const remainingToday = Math.max(0, limit - usedToday);
   return {
     allowed: neededCredits <= remainingToday,
@@ -2233,17 +2329,45 @@ async function pollClosingOddsSnapshots(): Promise<void> {
       if (!(w.pendingBetsCount >= 1 || w.shadowLegsCount >= 1)) continue;
       if (cacheState.oddsSnapshots[w.eid]?.closingCapturedAt) continue;
 
-      const resolvedTeams = (!w.home || !w.away) ? findTeamsForEid(w.eid) : null;
+      let resolvedTeams = (!w.home || !w.away) ? findTeamsForEid(w.eid) : null;
+      if (!resolvedTeams && (!w.home || !w.away) && w.start && Number.isFinite(Date.parse(w.start))) {
+        try {
+          await fetchGamesForDayServer(auDay(new Date(w.start)));
+          resolvedTeams = findTeamsForEid(w.eid);
+        } catch {
+          // ignore scoreboard lookup fallback failure
+        }
+      }
       const home = w.home || resolvedTeams?.home || '';
       const away = w.away || resolvedTeams?.away || '';
       const startStr = w.start || resolvedTeams?.start || '';
-      if (!home || !away || !startStr) continue;
+      if (!home || !away || !startStr) {
+        const startMsFallback = startStr ? Date.parse(startStr) : NaN;
+        if (Number.isFinite(startMsFallback) && startMsFallback < now) {
+          markServerEventClosingMissing(
+            w.eid,
+            cacheState.closingFailureReasons[w.eid] || 'Skipped: team names or start time unavailable for closing lookup'
+          );
+        } else {
+          cacheState.closingFailureReasons[w.eid] = 'Waiting: team names or tip-off time not yet resolved';
+        }
+        continue;
+      }
 
       const startMs = Date.parse(startStr);
       if (!Number.isFinite(startMs)) continue;
       const msToTip = startMs - now;
-      // Trigger ~15 min before tip-off down to 2 min after scheduled tip
-      if (msToTip > 15 * 60 * 1000 || msToTip < -2 * 60 * 1000) continue;
+
+      // Capture strictly before the event starts (within 20 minutes of scheduled tip-off).
+      if (msToTip < 0) {
+        markServerEventClosingMissing(
+          w.eid,
+          cacheState.closingFailureReasons[w.eid] ||
+            'Event started before pre-tip closing snapshot was captured (server asleep or missed 20m pre-tip window)'
+        );
+        continue;
+      }
+      if (msToTip > 20 * 60 * 1000) continue;
 
       const gameShadowLegs = Object.values(cacheState.shadowLogs).filter((l) => l.eid === w.eid);
       const top3 = selectTop3RankedLegsForGame(w.eid);
@@ -2254,7 +2378,7 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         new Set(top3.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
       );
 
-      // Request all game shadow markets when daily budget permits; fall back to top3 markets if tight
+      // Request all game shadow markets when daily closing budget permits; fall back to top3 markets if tight
       const fullMarkets = allShadowMarkets.length ? allShadowMarkets : w.markets.length ? w.markets : [...ALLOWED_ODDS_MARKETS];
       const tightMarkets = top3Markets.length ? top3Markets : fullMarkets;
       const fullBudgetCheck = canTakeClosingSnapshotToday(fullMarkets.length);
@@ -2262,18 +2386,29 @@ async function pollClosingOddsSnapshots(): Promise<void> {
 
       const budgetCheck = canTakeClosingSnapshotToday(markets.length);
       if (!budgetCheck.allowed) {
+        const reason = `Skipped: daily closing credit budget reached (${cacheState.config.dailyOddsCreditBudget} credits/day)`;
         if (!skippedBudgetNoticeEids.has(`${today}_${w.eid}`)) {
           skippedBudgetNoticeEids.add(`${today}_${w.eid}`);
           ensureSnapshotMetric(today).skippedBudget += 1;
-          scheduleSaveCache();
         }
+        markServerEventClosingMissing(w.eid, reason);
         continue;
       }
 
       const keyOwner = await resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
-      if (!keyOwner.apiKey || keyOwner.keyScope === 'none') continue;
+      if (!keyOwner.apiKey || keyOwner.keyScope === 'none') {
+        cacheState.closingFailureReasons[w.eid] =
+          'Skipped: no Odds API key configured in background poller memory';
+        scheduleSaveCache();
+        continue;
+      }
       const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope, keyOwner.keyLast4);
-      if (quota.remaining !== null && quota.remaining < markets.length) continue;
+      if (quota.remaining !== null && quota.remaining < markets.length) {
+        cacheState.closingFailureReasons[w.eid] =
+          `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
+        scheduleSaveCache();
+        continue;
+      }
 
       try {
         const resOdds = await fetchOddsServer(
@@ -2290,6 +2425,7 @@ async function pollClosingOddsSnapshots(): Promise<void> {
             top3Legs: top3,
           }
         );
+        delete cacheState.closingFailureReasons[w.eid];
         const m = ensureSnapshotMetric(today);
         m.closingSnapshots += 1;
         m.closingCreditsUsed += resOdds.creditsUsed;
@@ -2312,8 +2448,9 @@ async function pollClosingOddsSnapshots(): Promise<void> {
           cacheState.closingCreditLogs = cacheState.closingCreditLogs.slice(-50);
         }
         scheduleSaveCache();
-      } catch {
-        // retry on next 60s tick if transient network error
+      } catch (err) {
+        cacheState.closingFailureReasons[w.eid] = `Capture error: ${((err as Error)?.message || 'Odds API request failed').slice(0, 120)}`;
+        scheduleSaveCache();
       }
     }
   } finally {
@@ -2664,7 +2801,7 @@ async function startServer(): Promise<void> {
     ensureDayMetric(today);
     const snapToday = ensureSnapshotMetric(today);
     const resolved = await resolveUserOddsKey(req);
-    const usedToday = cacheState.metrics[today]?.oddsLive || 0;
+    const closingUsedToday = snapToday.closingCreditsUsed || 0;
     const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
     res.json({
       today,
@@ -2673,10 +2810,10 @@ async function startServer(): Promise<void> {
       oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
       dailyOddsBudget: {
         limit,
-        usedToday,
-        remainingToday: Math.max(0, limit - usedToday),
+        usedToday: closingUsedToday,
+        remainingToday: Math.max(0, limit - closingUsedToday),
         closingSnapshotsToday: snapToday.closingSnapshots,
-        closingCreditsUsedToday: snapToday.closingCreditsUsed || 0,
+        closingCreditsUsedToday: closingUsedToday,
         skippedBudgetToday: snapToday.skippedBudget,
         closingCapturedCount: Object.values(cacheState.oddsSnapshots).filter((s) => Boolean(s.closingCapturedAt)).length,
         watchedGamesCount: Object.values(cacheState.watchedGames).filter(
@@ -2709,7 +2846,7 @@ async function startServer(): Promise<void> {
     const limit = Math.round(rawLimit);
     cacheState.config.dailyOddsCreditBudget = limit;
     scheduleSaveCache();
-    const usedToday = cacheState.metrics[auDay()]?.oddsLive || 0;
+    const usedToday = cacheState.snapshotMetrics[auDay()]?.closingCreditsUsed || 0;
     res.json({
       limit,
       usedToday,
@@ -2876,7 +3013,10 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/odds/snapshots', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/odds/snapshots', requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (req.uid && req.idToken && !inMemoryPersonalOddsKeys.has(req.uid)) {
+      await resolveUserOddsKey(req);
+    }
     const raw = typeof req.query.eids === 'string' ? req.query.eids : '';
     const eids = raw
       .split(',')
@@ -2884,12 +3024,37 @@ async function startServer(): Promise<void> {
       .filter((s) => isValidEid(s))
       .slice(0, 40);
     const snapshots: Record<string, OddsSnapshotDoc> = {};
+    const missingReasons: Record<string, string> = {};
+    const now = Date.now();
+    let shouldPollClosing = false;
     for (const eid of eids) {
-      if (cacheState.oddsSnapshots[eid]) {
-        snapshots[eid] = cacheState.oddsSnapshots[eid];
+      const snap = cacheState.oddsSnapshots[eid];
+      if (snap) {
+        snapshots[eid] = snap;
+      }
+      const hasClosing = Boolean(snap?.captures?.some((c) => c.kind === 'closing'));
+      if (!hasClosing) {
+        const w = cacheState.watchedGames[eid];
+        const startStr = w?.start || snap?.start || '';
+        const startMs = startStr ? Date.parse(startStr) : NaN;
+        if (Number.isFinite(startMs)) {
+          const msToTip = startMs - now;
+          if (msToTip >= 0 && msToTip <= 20 * 60 * 1000 && w) {
+            shouldPollClosing = true;
+          } else if (msToTip < 0) {
+            missingReasons[eid] =
+              cacheState.closingFailureReasons[eid] ||
+              'Event started before pre-tip closing snapshot was captured';
+          }
+        } else if (cacheState.closingFailureReasons[eid]) {
+          missingReasons[eid] = cacheState.closingFailureReasons[eid];
+        }
       }
     }
-    res.json({ snapshots });
+    if (shouldPollClosing) {
+      void pollClosingOddsSnapshots();
+    }
+    res.json({ snapshots, missingReasons });
   });
 
   app.post('/api/research/sync', requireAuth, createRateLimiter('research-sync', 30, 60_000), async (req: AuthedRequest, res: Response) => {
@@ -2907,8 +3072,14 @@ async function startServer(): Promise<void> {
       shadowLogs?: ShadowLegLog[];
     };
 
+    // Warm personal Odds API key in background memory so 60s closing polls can authenticate while client is closed
+    if (req.uid && req.idToken && (Boolean(body.watchedGames?.length) || !inMemoryPersonalOddsKeys.has(req.uid))) {
+      await resolveUserOddsKey(req);
+    }
+
     const isCallerAdmin = isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true);
     const now = Date.now();
+    let shouldTriggerClosingPoll = false;
     for (const g of (body.watchedGames || []).slice(0, 40)) {
       if (!g?.eid || !isValidEid(g.eid)) continue;
       const prev = cacheState.watchedGames[g.eid];
@@ -2920,7 +3091,7 @@ async function startServer(): Promise<void> {
         : markets.length
           ? markets
           : [...ALLOWED_ODDS_MARKETS];
-      cacheState.watchedGames[g.eid] = {
+      const savedWatch: WatchedGameEntry = {
         eid: g.eid,
         game: String(prev?.game || g.game || '').slice(0, 80),
         start: String(prev?.start || g.start || '').slice(0, 40),
@@ -2939,6 +3110,13 @@ async function startServer(): Promise<void> {
         ownerEmail: canSetOwner ? req.email || prev?.ownerEmail : prev?.ownerEmail,
         updatedAt: now,
       };
+      cacheState.watchedGames[g.eid] = savedWatch;
+      if (!cacheState.oddsSnapshots[g.eid]?.closingCapturedAt && savedWatch.start) {
+        const msToTip = Date.parse(savedWatch.start) - now;
+        if (Number.isFinite(msToTip) && msToTip >= 0 && msToTip <= 20 * 60 * 1000) {
+          shouldTriggerClosingPoll = true;
+        }
+      }
     }
 
     let logsUpdated = false;
@@ -2955,12 +3133,20 @@ async function startServer(): Promise<void> {
         // Non-admin clients cannot overwrite already settled server records
         continue;
       }
+      const existingValidClosing =
+        cleanServerPrice(existing?.closingPrice) != null && existing?.closingMatchType !== 'bookmaker_mismatch';
+      const incomingValidClosing =
+        cleanServerPrice(l.closingPrice) != null && l.closingMatchType !== 'bookmaker_mismatch';
       const merged: ShadowLegLog = existing
         ? sanitizeServerShadowLog({
             ...existing,
             odds: cleanServerPrice(existing.odds) ?? l.odds ?? null,
             priceAtBuild: cleanServerPrice(existing.priceAtBuild) ?? cleanServerPrice(l.priceAtBuild) ?? undefined,
-            closingPrice: cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
+            closingPrice: existingValidClosing
+              ? cleanServerPrice(existing.closingPrice) ?? undefined
+              : incomingValidClosing
+                ? cleanServerPrice(l.closingPrice) ?? undefined
+                : cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
             offered:
               existing.offered === true || l.offered === true
                 ? true
@@ -2981,10 +3167,21 @@ async function startServer(): Promise<void> {
             suggestedMultiId: existing.suggestedMultiId || l.suggestedMultiId,
             placed: existing.placed || l.placed || null,
             placedBetId: existing.placedBetId ?? l.placedBetId,
-            closingCapturedAt: existing.closingCapturedAt ?? l.closingCapturedAt,
-            closingBookmaker: existing.closingBookmaker ?? l.closingBookmaker,
-            closingMarketLine: existing.closingMarketLine ?? l.closingMarketLine,
-            closingMatchType: existing.closingMatchType ?? l.closingMatchType,
+            closingCapturedAt: existingValidClosing
+              ? existing.closingCapturedAt
+              : existing.closingCapturedAt ?? l.closingCapturedAt,
+            closingBookmaker: existingValidClosing
+              ? existing.closingBookmaker
+              : existing.closingBookmaker ?? l.closingBookmaker,
+            closingMarketLine: existingValidClosing
+              ? existing.closingMarketLine
+              : existing.closingMarketLine ?? l.closingMarketLine,
+            closingMatchType: existingValidClosing
+              ? existing.closingMatchType
+              : existing.closingMatchType ?? l.closingMatchType,
+            closingStatusReason: existingValidClosing
+              ? existing.closingStatusReason
+              : existing.closingStatusReason ?? l.closingStatusReason,
           })
         : l;
       cacheState.shadowLogs[l.id] = merged;
@@ -2993,7 +3190,19 @@ async function startServer(): Promise<void> {
         const snap = cacheState.oddsSnapshots[merged.eid];
         const closing = snap?.captures?.find((c) => c.kind === 'closing');
         if (closing) {
-          enrichShadowLogsFromClosingCapture(merged.eid, closing);
+          enrichShadowLogsFromClosingCapture(merged.eid, closing, closing.markets);
+        } else if (
+          cleanServerPrice(merged.closingPrice) == null &&
+          !merged.closingMatchType &&
+          merged.start &&
+          Number.isFinite(Date.parse(merged.start)) &&
+          Date.parse(merged.start) < now
+        ) {
+          markServerEventClosingMissing(
+            merged.eid,
+            cacheState.closingFailureReasons[merged.eid] ||
+              'Event started before pre-tip closing snapshot was captured'
+          );
         }
         const bx = cacheState.boxscores[merged.eid];
         if (bx && hasConfirmedBoxscoreStatsServer(bx) && (!merged.settled || !merged.statsConfirmed || (merged.res === false && !merged.missReason))) {
@@ -3002,6 +3211,10 @@ async function startServer(): Promise<void> {
           overdueCandidateEids.add(merged.eid);
         }
       }
+    }
+
+    if (shouldTriggerClosingPoll) {
+      void pollClosingOddsSnapshots();
     }
 
     if (overdueCandidateEids.size > 0) {
@@ -3023,7 +3236,9 @@ async function startServer(): Promise<void> {
     scheduleSaveCache();
     const updatedShadowLogs = syncedLogIds
       .map((id) => cacheState.shadowLogs[id])
-      .filter((log): log is ShadowLegLog => Boolean(log && (log.settled || log.closingPrice != null || log.offered !== undefined)));
+      .filter((log): log is ShadowLegLog =>
+        Boolean(log && (log.settled || log.closingPrice != null || log.closingMatchType != null || log.offered !== undefined))
+      );
     res.json({ ok: true, updatedShadowLogs });
   });
 

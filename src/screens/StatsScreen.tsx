@@ -692,6 +692,13 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
               Only records with independent pre-match modelProb + build price ({shadowReport.preMatchEdgePricedCount} rows).
+              {shadowReport.avgEdgeAllPct != null && (
+                <span className="font-mono-num">
+                  {' '}Avg Edge: {fmtSignedPct(shadowReport.avgEdgeAllPct, 2)}
+                  {shadowReport.avgEdgeHitsPct != null ? ` · Hits ${fmtSignedPct(shadowReport.avgEdgeHitsPct, 2)}` : ''}
+                  {shadowReport.avgEdgeMissesPct != null ? ` · Misses ${fmtSignedPct(shadowReport.avgEdgeMissesPct, 2)}` : ''}
+                </span>
+              )}
               {shadowReport.legacyUnavailableEdgeCount > 0
                 ? ` ${shadowReport.legacyUnavailableEdgeCount} legacy priced rows lack pre-match modelProb.`
                 : ''}
@@ -717,6 +724,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
                         {eRow.total} sel · {eRow.hits}H / {eRow.misses}M
                         {eRow.avgModelProbPct != null ? ` · model ${eRow.avgModelProbPct.toFixed(1)}%` : ''}
                         {eRow.avgImpliedPct != null ? ` vs ${eRow.avgImpliedPct.toFixed(1)}% imp` : ''}
+                        {eRow.avgEdgePct != null ? ` (${fmtSignedPct(eRow.avgEdgePct, 1)} edge)` : ''}
                       </div>
                     </div>
                     <div className="text-right font-mono-num shrink-0">

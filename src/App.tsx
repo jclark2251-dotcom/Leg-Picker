@@ -2468,11 +2468,11 @@ export default function App() {
         const recentEids = Array.from(
           new Set(
             getAllShadowLogs()
-              .filter((l) => l.eid && l.closingPrice == null)
-              .slice(-150)
+              .filter((l) => l.eid && (l.closingPrice == null || !l.closingMatchType))
+              .slice(-250)
               .map((l) => l.eid)
           )
-        ).slice(0, 15);
+        ).slice(0, 40);
         if (recentEids.length > 0) {
           void syncClosingPricesForEvents(recentEids).then(() => refreshShadowLogs());
         }
@@ -2801,6 +2801,19 @@ export default function App() {
                 line,
               });
               const activeBk = bookmakers?.[selectedBkIdx];
+              const lineDetail = target.priceDetails?.[line];
+              const marketLine =
+                lineDetail?.rawPoint ??
+                (line === target.sel && nextOdds != null ? target.buildMarketLine ?? line : nextOdds != null ? line : null);
+              const pricingMatch: 'exact' | 'half_lower' | 'manual' | null =
+                nextOdds != null
+                  ? lineDetail?.matchType ??
+                    (line === target.sel && target.pricingLineMatch
+                      ? target.pricingLineMatch
+                      : hasBookmakerPrices
+                        ? 'exact'
+                        : 'manual')
+                  : null;
               setCands((prev) =>
                 prev.map((c, i) =>
                   i === idx
@@ -2810,7 +2823,8 @@ export default function App() {
                         odds: nextOdds,
                         offered: nextOffered,
                         modelProb: nextModelProb,
-                        buildMarketLine: nextOdds != null ? line : null,
+                        buildMarketLine: marketLine,
+                        pricingLineMatch: pricingMatch,
                       }
                     : c
                 )
@@ -2824,7 +2838,8 @@ export default function App() {
                         odds: nextOdds,
                         offered: nextOffered,
                         modelProb: nextModelProb,
-                        buildMarketLine: nextOdds != null ? line : null,
+                        buildMarketLine: marketLine,
+                        pricingLineMatch: pricingMatch,
                       }
                     : p
                 )
@@ -2885,8 +2900,13 @@ export default function App() {
                   true,
                   {
                     bookmakerKey: activeBk?.key || target.bookmakerKey,
-                    buildMarketLine: line,
-                    pricingSource: hasBookmakerPrices ? 'bookmaker_exact' : 'manual',
+                    buildMarketLine: marketLine,
+                    pricingSource:
+                      pricingMatch === 'half_lower'
+                        ? 'bookmaker_half_lower'
+                        : pricingMatch === 'exact'
+                          ? 'bookmaker_exact'
+                          : 'manual',
                     lookupTs: Date.now(),
                   }
                 );

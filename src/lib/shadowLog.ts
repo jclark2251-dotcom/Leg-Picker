@@ -119,6 +119,10 @@ export function sanitizeShadowLog(l: ShadowLegLog): ShadowLegLog {
     odds,
     priceAtBuild,
     closingPrice,
+    closingStatusReason:
+      typeof l.closingStatusReason === 'string' && l.closingStatusReason.trim()
+        ? l.closingStatusReason.trim()
+        : null,
     offered,
     implied,
     closingImplied,
@@ -468,6 +472,15 @@ export function applyShadowClosingPrices(
 
   logs.forEach((l, idx) => {
     if (l.eid !== eid) return;
+    // Never overwrite an already captured valid closing price
+    if (
+      cleanPrice(l.closingPrice) != null &&
+      l.closingCapturedAt != null &&
+      l.closingMatchType !== 'bookmaker_mismatch'
+    ) {
+      return;
+    }
+
     const normLogName = normalize(l.name);
 
     const playerStatMatches = prices.filter((p) => {
@@ -491,8 +504,9 @@ export function applyShadowClosingPrices(
           next.oddsStatus = 'not_offered';
           touched = true;
         }
-        if (!next.closingMatchType && next.closingPrice == null) {
+        if ((!next.closingMatchType || next.closingMatchType === 'snapshot_missing') && next.closingPrice == null) {
           next.closingMatchType = 'unavailable';
+          next.closingStatusReason = 'Closing snapshot captured; player/line not offered';
           touched = true;
         }
         if (touched) {
@@ -512,8 +526,13 @@ export function applyShadowClosingPrices(
         bookmakersMatch(l.bookmaker, l.bookmakerKey, p.bookmaker, p.bkKey)
       );
       if (!chosen) {
+        const mismatchReason = `Bookmaker '${l.bookmaker || l.bookmakerKey}' had no closing quote for this market/line (other bookmakers not substituted)`;
         // Strictly do not substitute a different bookmaker silently
-        if (l.closingMatchType !== 'bookmaker_mismatch' || l.closingPrice != null) {
+        if (
+          l.closingMatchType !== 'bookmaker_mismatch' ||
+          l.closingPrice != null ||
+          l.closingStatusReason !== mismatchReason
+        ) {
           logs[idx] = sanitizeShadowLog({
             ...l,
             closingPrice: null,
@@ -521,6 +540,7 @@ export function applyShadowClosingPrices(
             clv: null,
             clvProbDiff: null,
             closingMatchType: 'bookmaker_mismatch',
+            closingStatusReason: mismatchReason,
             closingBookmaker: null,
           });
           changed = true;
@@ -553,6 +573,7 @@ export function applyShadowClosingPrices(
       closingBookmaker: chosen.bookmaker || chosen.bkKey || l.bookmaker || null,
       closingMarketLine: chosen.rawPoint ?? chosen.line,
       closingMatchType: matchType,
+      closingStatusReason: null,
     };
 
     logs[idx] = sanitizeShadowLog(next);
@@ -562,6 +583,30 @@ export function applyShadowClosingPrices(
   if (changed) {
     saveShadowLogs(logs);
   }
+}
+
+export function markShadowClosingSnapshotsMissing(missingByEid: Record<string, string>): boolean {
+  const eids = Object.keys(missingByEid || {});
+  if (!eids.length) return false;
+  const logs = getAllShadowLogs();
+  let changed = false;
+  logs.forEach((l, idx) => {
+    const reason = missingByEid[l.eid];
+    if (!reason) return;
+    if (cleanPrice(l.closingPrice) != null) return;
+    if (l.closingMatchType && l.closingMatchType !== 'snapshot_missing') return;
+    if (l.closingMatchType === 'snapshot_missing' && l.closingStatusReason === reason) return;
+    logs[idx] = sanitizeShadowLog({
+      ...l,
+      closingMatchType: 'snapshot_missing',
+      closingStatusReason: l.closingStatusReason || reason,
+    });
+    changed = true;
+  });
+  if (changed) {
+    saveShadowLogs(logs);
+  }
+  return changed;
 }
 
 export function settleShadowLogs(eid: string, bx: BoxScoreResult): number {
@@ -611,6 +656,11 @@ export function settleShadowLogs(eid: string, bx: BoxScoreResult): number {
     next.settled = true;
     next.statsConfirmed = true;
     next.settledAt = l.settledAt ?? now;
+    if (cleanPrice(next.closingPrice) == null && !next.closingMatchType) {
+      next.closingMatchType = 'snapshot_missing';
+      next.closingStatusReason =
+        next.closingStatusReason || 'Game settled before a pre-tip closing snapshot was captured';
+    }
     // Sanitize recomputes CLV only; never touches/fabricates pre-match edge
     logs[idx] = sanitizeShadowLog(next);
     changed = true;
@@ -651,7 +701,15 @@ export function mergeShadowLogsFromServer(serverLogs: ShadowLegLog[]): boolean {
     const prev = byId.get(s.id);
     if (!prev) continue;
 
-    const nextClosing = cleanPrice(s.closingPrice) ?? cleanPrice(prev.closingPrice);
+    const prevValidClose =
+      cleanPrice(prev.closingPrice) != null && prev.closingMatchType !== 'bookmaker_mismatch';
+    const serverValidClose =
+      cleanPrice(s.closingPrice) != null && s.closingMatchType !== 'bookmaker_mismatch';
+    const nextClosing = prevValidClose
+      ? cleanPrice(prev.closingPrice)
+      : serverValidClose
+        ? cleanPrice(s.closingPrice)
+        : cleanPrice(s.closingPrice) ?? cleanPrice(prev.closingPrice);
     const nextPriceAtBuild = cleanPrice(prev.priceAtBuild) ?? cleanPrice(s.priceAtBuild);
     const nextOdds = cleanPrice(prev.odds) ?? cleanPrice(s.odds);
     const nextModelProb = cleanProb(prev.modelProb) ?? cleanProb(s.modelProb);
@@ -672,10 +730,21 @@ export function mergeShadowLogsFromServer(serverLogs: ShadowLegLog[]): boolean {
       bookmakerKey: prev.bookmakerKey || s.bookmakerKey,
       buildMarketLine: prev.buildMarketLine ?? s.buildMarketLine,
       modelProb: nextModelProb,
-      closingCapturedAt: s.closingCapturedAt ?? prev.closingCapturedAt,
-      closingBookmaker: s.closingBookmaker ?? prev.closingBookmaker,
-      closingMarketLine: s.closingMarketLine ?? prev.closingMarketLine,
-      closingMatchType: s.closingMatchType ?? prev.closingMatchType,
+      closingCapturedAt: prevValidClose
+        ? prev.closingCapturedAt
+        : s.closingCapturedAt ?? prev.closingCapturedAt,
+      closingBookmaker: prevValidClose
+        ? prev.closingBookmaker
+        : s.closingBookmaker ?? prev.closingBookmaker,
+      closingMarketLine: prevValidClose
+        ? prev.closingMarketLine
+        : s.closingMarketLine ?? prev.closingMarketLine,
+      closingMatchType: prevValidClose
+        ? prev.closingMatchType
+        : s.closingMatchType ?? prev.closingMatchType,
+      closingStatusReason: prevValidClose
+        ? prev.closingStatusReason
+        : s.closingStatusReason ?? prev.closingStatusReason,
       res: s.settled && s.res != null ? s.res : prev.res,
       act: s.settled && s.act !== undefined ? s.act : prev.act,
       settled: Boolean(prev.settled || s.settled),
@@ -819,7 +888,9 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       l.suggestedMultiId ?? '',
       l.placedBetId ?? '',
       l.clvProbDiff != null ? l.clvProbDiff.toFixed(4) : '',
-      l.closingMatchType ?? '',
+      l.closingMatchType && l.closingStatusReason
+        ? `${l.closingMatchType}: ${l.closingStatusReason}`
+        : l.closingMatchType || l.closingStatusReason || '',
       l.closingBookmaker ?? '',
       fmtTs(l.selectionTs ?? l.createdAt),
       fmtTs(l.marketLookupTs),

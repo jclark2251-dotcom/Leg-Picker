@@ -67,6 +67,7 @@ export interface CandidateLeg {
   odds: number | null;
   offered?: boolean;
   prices?: Record<number, number>;
+  priceDetails?: Record<number, { rawPoint: number; matchType: 'exact' | 'half_lower' }>;
   avgMin5?: number;
   pick?: boolean;
   eid?: string;
@@ -276,6 +277,7 @@ export interface ShadowLegLog {
   closingBookmaker?: string | null;
   closingMarketLine?: number | null;
   closingMatchType?: ShadowClosingMatchType | null;
+  closingStatusReason?: string | null;
   schemaVersion?: number;
   legacyLeakedEdgeCleared?: boolean;
 }
