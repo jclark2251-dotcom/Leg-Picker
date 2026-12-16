@@ -130,7 +130,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         }
       }
     });
-    return rows.sort((a, b) => b.k - a.k || b.t - a.t || b.low - a.low).slice(0, 40);
+    return rows.sort((a, b) => {
+      const ga = hotData?.games[a.p.gi];
+      const gb = hotData?.games[b.p.gi];
+      const ta = ga?.start ? Date.parse(ga.start) : Number.MAX_SAFE_INTEGER;
+      const tb = gb?.start ? Date.parse(gb.start) : Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return b.k - a.k || b.t - a.t || b.low - a.low;
+    }).slice(0, 40);
   }, [hotData, hotStat, hotN]);
 
   const fmtMoney = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
