@@ -46,6 +46,7 @@ service cloud.firestore {
         'stakePct',
         'learnOn',
         'confSizeOn',
+        'maxLegs',
         'alertsOn',
         'notifyTargetReached',
         'notifyAllLegsHit',
@@ -74,6 +75,7 @@ service cloud.firestore {
       && data.stakePct <= 100
       && data.learnOn is bool
       && data.confSizeOn is bool
+      && (!('maxLegs' in data) || (data.maxLegs is number && data.maxLegs >= 3 && data.maxLegs <= 8))
       && data.alertsOn is bool
       && (!('notifyTargetReached' in data) || data.notifyTargetReached is bool)
       && (!('notifyAllLegsHit' in data) || data.notifyAllLegsHit is bool)
@@ -319,6 +321,7 @@ service cloud.firestore {
           'stakePct',
           'learnOn',
           'confSizeOn',
+          'maxLegs',
           'alertsOn',
           'notifyTargetReached',
           'notifyAllLegsHit',

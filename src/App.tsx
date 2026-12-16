@@ -2313,6 +2313,7 @@ export default function App() {
   const runGameDaySyncCheck = useCallback(
     async (targetDay: string, options?: { forceRefresh?: boolean }) => {
       if (syncCheckInFlightRef.current.has(targetDay)) return;
+      if (!options?.forceRefresh && (syncDayLoading || Date.now() - (lastSyncAtByDay[targetDay] || 0) < 20000)) return;
       syncCheckInFlightRef.current.add(targetDay);
       setSyncDayLoading(true);
       setSyncDayErrorByDay((prev) => ({ ...prev, [targetDay]: null }));
@@ -2577,7 +2578,7 @@ export default function App() {
     }
 
     // Reuse this same 45s loop to recheck Stats Game Day Sync when incomplete
-    if (stage === 4 && betsView === 'stats' && gameDaySyncReport.overallStatus !== 'complete') {
+    if (stage === 4 && betsView === 'stats' && gameDaySyncReport.overallStatus !== 'complete' && !syncDayLoading && Date.now() - (lastSyncAtByDay[syncCheckDay] || 0) >= 45000) {
       const hasStartedOrActiveOrPending =
         gameDaySyncReport.summary.gamesInProgress > 0 ||
         gameDaySyncReport.summary.gamesAwaitingFinalResults > 0 ||
