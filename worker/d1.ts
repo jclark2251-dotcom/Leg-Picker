@@ -46,6 +46,92 @@ export function safeParseJsonRecord<T extends Record<string, unknown>>(
   return {} as T;
 }
 
+export interface ClosingUserRow {
+  uid: string;
+  encrypted_refresh_token: string | null;
+  encrypted_id_token: string | null;
+  id_token_expires_at: number;
+  auth_stale: number;
+  last_error: string;
+  updated_at: number;
+}
+
+export async function upsertClosingUserAuth(
+  db: WorkerD1Database,
+  params: {
+    uid: string;
+    encryptedRefreshToken?: string | null;
+    encryptedIdToken?: string | null;
+    idTokenExpiresAt?: number;
+    nowMs: number;
+  }
+): Promise<void> {
+  const { uid, encryptedRefreshToken, encryptedIdToken, idTokenExpiresAt = 0, nowMs } = params;
+  if (!uid) return;
+  if (encryptedRefreshToken) {
+    await db
+      .prepare(
+        `INSERT INTO closing_users (
+          uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
+          auth_stale, last_error, updated_at
+        ) VALUES (?, ?, ?, ?, 0, '', ?)
+        ON CONFLICT(uid) DO UPDATE SET
+          encrypted_refresh_token = excluded.encrypted_refresh_token,
+          encrypted_id_token = COALESCE(excluded.encrypted_id_token, closing_users.encrypted_id_token),
+          id_token_expires_at = CASE
+            WHEN excluded.id_token_expires_at > 0 THEN excluded.id_token_expires_at
+            ELSE closing_users.id_token_expires_at
+          END,
+          auth_stale = 0,
+          last_error = '',
+          updated_at = excluded.updated_at`
+      )
+      .bind(uid, encryptedRefreshToken, encryptedIdToken ?? null, idTokenExpiresAt, nowMs)
+      .run();
+    return;
+  }
+  if (encryptedIdToken) {
+    await db
+      .prepare(
+        `INSERT INTO closing_users (
+          uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
+          auth_stale, last_error, updated_at
+        ) VALUES (?, NULL, ?, ?, 0, '', ?)
+        ON CONFLICT(uid) DO UPDATE SET
+          encrypted_id_token = excluded.encrypted_id_token,
+          id_token_expires_at = excluded.id_token_expires_at,
+          auth_stale = CASE
+            WHEN closing_users.encrypted_refresh_token IS NOT NULL THEN 0
+            ELSE closing_users.auth_stale
+          END,
+          updated_at = excluded.updated_at`
+      )
+      .bind(uid, encryptedIdToken, idTokenExpiresAt, nowMs)
+      .run();
+  }
+}
+
+export async function clearClosingUserAuth(
+  db: WorkerD1Database,
+  uid: string,
+  reason: string,
+  nowMs: number
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE closing_users
+       SET encrypted_refresh_token = NULL,
+           encrypted_id_token = NULL,
+           id_token_expires_at = 0,
+           auth_stale = 0,
+           last_error = ?,
+           updated_at = ?
+       WHERE uid = ?`
+    )
+    .bind(reason.slice(0, 64), nowMs, uid)
+    .run();
+}
+
 export async function upsertWorkerUserRegistration(
   db: WorkerD1Database,
   params: {
@@ -80,6 +166,21 @@ export async function upsertWorkerUserRegistration(
          VALUES (?, '{}', '{}', ?)`
       )
       .bind(uid, nowMs),
+    db
+      .prepare(
+        `INSERT INTO closing_users (
+          uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
+          auth_stale, last_error, updated_at
+        ) VALUES (?, ?, ?, ?, 0, '', ?)
+        ON CONFLICT(uid) DO UPDATE SET
+          encrypted_refresh_token = excluded.encrypted_refresh_token,
+          encrypted_id_token = excluded.encrypted_id_token,
+          id_token_expires_at = excluded.id_token_expires_at,
+          auth_stale = 0,
+          last_error = '',
+          updated_at = excluded.updated_at`
+      )
+      .bind(uid, encryptedRefreshToken, encryptedIdToken, idTokenExpiresAt, nowMs),
   ]);
 }
 

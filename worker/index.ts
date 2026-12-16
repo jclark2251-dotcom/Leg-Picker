@@ -1,9 +1,20 @@
 import { DurableObject } from 'cloudflare:workers';
 import { isAdminEmail } from '../src/lib/admin';
+import type { ShadowLegLog } from '../src/types';
+import { VALID_EID_RE } from './closingLogic';
+import {
+  getClosingMetricsSummaryWorker,
+  getSnapshotsWorker,
+  pollClosingOddsWorker,
+  setClosingBudgetWorker,
+  syncResearchStateWorker,
+} from './closingOdds';
 import { constantTimeEqual, encryptUserSecret } from './crypto';
 import {
   claimAndRecordNotificationDedupeKey,
+  clearClosingUserAuth,
   clearWorkerUserRegistration,
+  upsertClosingUserAuth,
   upsertWorkerUserRegistration,
 } from './d1';
 import {
@@ -38,6 +49,7 @@ import type {
   WorkerEnv,
   WorkerExecutionContext,
   WorkerScheduledController,
+  WorkerSubrequestBudget,
 } from './types';
 
 const DEFAULT_TEST_DELAY_SECONDS = 10;
@@ -283,6 +295,9 @@ export default {
         }
 
         await clearWorkerUserRegistration(env.DB, decoded.uid, reason, Date.now());
+        if (forceUnregister) {
+          await clearClosingUserAuth(env.DB, decoded.uid, reason, Date.now());
+        }
         return jsonResponse({ ok: true, unregistered: true, remainingDevices: 0 });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Push unregistration failed';
@@ -585,8 +600,14 @@ export default {
       if (!provided || !constantTimeEqual(provided, cronSecret)) {
         return jsonResponse({ error: 'Unauthorized' }, 401);
       }
-      const summary = await runBackgroundNotificationsCycle(env, Date.now());
-      return jsonResponse({ ok: true, summary });
+      const now = Date.now();
+      const budget: WorkerSubrequestBudget = { used: 0, limit: 44 };
+      const closingSummary = await pollClosingOddsWorker(env, now, {
+        budget,
+        reserveForPush: true,
+      });
+      const summary = await runBackgroundNotificationsCycle(env, now, { budget });
+      return jsonResponse({ ok: true, summary, closingSummary });
     }
 
     if (url.pathname === '/api/live/odds/status' && request.method === 'GET') {
@@ -632,14 +653,36 @@ export default {
         return jsonResponse({ error: 'Verified email required' }, 403);
       }
 
-      const body = await readJsonBodySafe<{ apiKey?: unknown }>(request);
+      const body = await readJsonBodySafe<{ apiKey?: unknown; refreshToken?: unknown }>(request);
       const apiKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+      const refreshToken =
+        typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
       try {
         const result = await verifyAndSaveUserOddsKeyWorker(env, {
           uid: decoded.uid,
           idToken,
           apiKey,
         });
+        const encryptionKey = (env.TOKEN_ENCRYPTION_KEY || '').trim();
+        if (env.DB && encryptionKey) {
+          try {
+            const [encId, encRefresh] = await Promise.all([
+              encryptUserSecret(idToken, encryptionKey, decoded.uid),
+              refreshToken && refreshToken.length <= 4096
+                ? encryptUserSecret(refreshToken, encryptionKey, decoded.uid)
+                : Promise.resolve(null),
+            ]);
+            await upsertClosingUserAuth(env.DB, {
+              uid: decoded.uid,
+              encryptedRefreshToken: encRefresh,
+              encryptedIdToken: encId,
+              idTokenExpiresAt: decoded.expMs,
+              nowMs: Date.now(),
+            });
+          } catch {
+            // Non-fatal: key itself is already persisted in Firestore
+          }
+        }
         return jsonResponse({ ok: true, ...result });
       } catch (err) {
         if (err instanceof OddsWorkerError) {
@@ -717,16 +760,208 @@ export default {
       }
     }
 
+    if (url.pathname === '/api/research/sync' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+      if (!env.DB) {
+        return jsonResponse({ error: 'Cloudflare D1 binding (DB) is not configured' }, 500);
+      }
+
+      const body = await readJsonBodySafe<{
+        watchedGames?: Array<{
+          eid?: string;
+          game?: string;
+          start?: string;
+          home?: string;
+          away?: string;
+          pendingBetsCount?: number;
+          shadowLegsCount?: number;
+          markets?: string[];
+        }>;
+        shadowLogs?: ShadowLegLog[];
+        refreshToken?: unknown;
+      }>(request);
+
+      const isCallerAdmin = isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified);
+      const watchedGames = Array.isArray(body.watchedGames) ? body.watchedGames : [];
+      const shadowLogs = Array.isArray(body.shadowLogs) ? body.shadowLogs : [];
+      const refreshToken =
+        typeof body.refreshToken === 'string' ? body.refreshToken.trim() : undefined;
+
+      try {
+        const synced = await syncResearchStateWorker({
+          env,
+          db: env.DB,
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+          idTokenExpMs: decoded.expMs,
+          isCallerAdmin,
+          watchedGames,
+          shadowLogs,
+          refreshToken,
+        });
+        if (synced.triggerInWindowEids.length > 0) {
+          ctx.waitUntil(
+            pollClosingOddsWorker(env, Date.now(), {
+              targetEids: synced.triggerInWindowEids.slice(0, 3),
+            }).catch((err) => {
+              console.error('Research sync closing poll trigger failed:', err instanceof Error ? err.message : String(err));
+            })
+          );
+        }
+        return jsonResponse({
+          ok: true,
+          updatedShadowLogs: synced.updatedShadowLogs,
+        });
+      } catch (err) {
+        console.error('Research sync failed:', err instanceof Error ? err.message : String(err));
+        return jsonResponse({ error: 'Failed to sync research state' }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/odds/snapshots' && request.method === 'GET') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+      if (!env.DB) {
+        return jsonResponse({ error: 'Cloudflare D1 binding (DB) is not configured' }, 500);
+      }
+
+      const rawEids = url.searchParams.get('eids') || '';
+      const eids = rawEids
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => VALID_EID_RE.test(s))
+        .slice(0, 40);
+
+      const encryptionKey = (env.TOKEN_ENCRYPTION_KEY || '').trim();
+      if (encryptionKey) {
+        ctx.waitUntil(
+          encryptUserSecret(idToken, encryptionKey, decoded.uid)
+            .then((encId) =>
+              upsertClosingUserAuth(env.DB!, {
+                uid: decoded.uid,
+                encryptedIdToken: encId,
+                idTokenExpiresAt: decoded.expMs,
+                nowMs: Date.now(),
+              })
+            )
+            .catch(() => {})
+        );
+      }
+
+      try {
+        const { snapshots, missingReasons, duePollEids } = await getSnapshotsWorker({
+          db: env.DB,
+          eids,
+          nowMs: Date.now(),
+        });
+        if (duePollEids.length > 0) {
+          ctx.waitUntil(
+            pollClosingOddsWorker(env, Date.now(), {
+              targetEids: duePollEids.slice(0, 3),
+            }).catch((err) => {
+              console.error('Snapshot read closing poll trigger failed:', err instanceof Error ? err.message : String(err));
+            })
+          );
+        }
+        return jsonResponse({ snapshots, missingReasons });
+      } catch (err) {
+        console.error('Failed to read closing snapshots:', err instanceof Error ? err.message : String(err));
+        return jsonResponse({ error: 'Failed to load closing snapshots' }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/live/odds/budget' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+      if (!isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified)) {
+        return jsonResponse({ error: 'Admin access required' }, 403);
+      }
+      if (!env.DB) {
+        return jsonResponse({ error: 'Cloudflare D1 binding (DB) is not configured' }, 500);
+      }
+
+      const body = await readJsonBodySafe<{ limit?: unknown }>(request);
+      const rawLimit = Number(body.limit);
+      if (!Number.isFinite(rawLimit) || rawLimit < 0 || rawLimit > 200) {
+        return jsonResponse({ error: 'Budget must be between 0 and 200 credits/day' }, 400);
+      }
+      const updated = await setClosingBudgetWorker({
+        db: env.DB,
+        limit: rawLimit,
+        nowMs: Date.now(),
+      });
+      return jsonResponse(updated);
+    }
+
     if (url.pathname === '/api/metrics/api-calls' && request.method === 'GET') {
       const idToken = extractBearerToken(request);
       if (!idToken) {
         return jsonResponse({ error: 'Authentication required' }, 401);
       }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
       try {
         const projectId = getExpectedFirebaseProjectId(env);
-        const decoded = await verifyFirebaseIdToken(idToken, projectId);
-        if (!decoded.emailVerified) {
-          return jsonResponse({ error: 'Verified email required' }, 403);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+      try {
+        const isAdmin = isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified);
+        if (env.DB) {
+          const metrics = await getClosingMetricsSummaryWorker({
+            env,
+            db: env.DB,
+            uid: decoded.uid,
+            email: decoded.email,
+            idToken,
+            isCallerAdmin: isAdmin,
+            nowMs: Date.now(),
+          });
+          return jsonResponse({
+            ...metrics,
+            isAdmin,
+          });
         }
         const resolved = await resolveUserOddsKeyWorker(env, {
           uid: decoded.uid,
@@ -744,11 +979,11 @@ export default {
         return jsonResponse({
           today,
           days: {},
-          isAdmin: isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified),
+          isAdmin,
           oddsQuota,
         });
       } catch {
-        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+        return jsonResponse({ error: 'Failed to load API metrics' }, 500);
       }
     }
 
@@ -765,9 +1000,20 @@ export default {
     ctx: WorkerExecutionContext
   ): Promise<void> {
     ctx.waitUntil(
-      runBackgroundNotificationsCycle(env, controller.scheduledTime).catch((err) => {
-        console.error('Scheduled push worker cycle failed:', err);
-      })
+      (async () => {
+        const budget: WorkerSubrequestBudget = { used: 0, limit: 44 };
+        await pollClosingOddsWorker(env, controller.scheduledTime, {
+          budget,
+          reserveForPush: true,
+        }).catch((err) => {
+          console.error('Scheduled closing odds cycle failed:', err instanceof Error ? err.message : String(err));
+        });
+        await runBackgroundNotificationsCycle(env, controller.scheduledTime, {
+          budget,
+        }).catch((err) => {
+          console.error('Scheduled push worker cycle failed:', err instanceof Error ? err.message : String(err));
+        });
+      })()
     );
   },
 };

@@ -248,7 +248,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     }
   };
 
-  const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 15;
+  const currentBudget = apiMetrics?.dailyOddsBudget?.limit ?? 30;
   const rowBtn =
     'w-full flex items-center justify-between px-4 py-3.5 min-h-[52px] text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 active:bg-slate-100 dark:active:bg-slate-800 transition-colors';
 
@@ -740,6 +740,43 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                             {apiMetrics.dailyOddsBudget.closingCreditsUsedToday ?? 0} cr used
                           </span>
                         </div>
+                        <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                          <span>Watched: {apiMetrics.dailyOddsBudget.watchedGamesCount}</span>
+                          <span>In window: {apiMetrics.dailyOddsBudget.inWindowCount ?? 0}</span>
+                          <span>Captured total: {apiMetrics.dailyOddsBudget.closingCapturedCount}</span>
+                          {(apiMetrics.dailyOddsBudget.failedCount ?? 0) > 0 && (
+                            <span className="text-amber-600 dark:text-amber-400">
+                              Failed/missed: {apiMetrics.dailyOddsBudget.failedCount}
+                            </span>
+                          )}
+                          <span>
+                            Background auth:{' '}
+                            {apiMetrics.dailyOddsBudget.delegatedAuthStale
+                              ? 'Needs reopen'
+                              : apiMetrics.dailyOddsBudget.delegatedAuthConfigured
+                                ? 'Ready'
+                                : 'Not saved yet'}
+                          </span>
+                          {apiMetrics.dailyOddsBudget.lastPollAt && (
+                            <span>
+                              Last poll:{' '}
+                              {new Date(apiMetrics.dailyOddsBudget.lastPollAt).toLocaleTimeString('en-AU', {
+                                hour: 'numeric',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                        </div>
+                        {apiMetrics.dailyOddsBudget.failureReasons &&
+                          apiMetrics.dailyOddsBudget.failureReasons.length > 0 && (
+                            <div className="space-y-1 pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[11px] text-amber-700 dark:text-amber-300">
+                              {apiMetrics.dailyOddsBudget.failureReasons.slice(0, 5).map((f) => (
+                                <div key={f.eid} className="truncate">
+                                  {f.game}: {f.reason}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         {apiMetrics.dailyOddsBudget.recentClosingLogs &&
                           apiMetrics.dailyOddsBudget.recentClosingLogs.length > 0 && (
                             <div className="space-y-1 pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
@@ -790,7 +827,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       onChange={(e) => onUpdateDailyBudget(Number(e.target.value))}
                       className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 text-xs font-mono-num font-bold text-slate-900 dark:text-white"
                     >
-                      {[0, 5, 10, 15, 25, 40, 60].map((n) => (
+                      {[0, 5, 10, 15, 25, 30, 40, 60].map((n) => (
                         <option key={n} value={n}>
                           {n}/day
                         </option>

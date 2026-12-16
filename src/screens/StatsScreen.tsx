@@ -860,9 +860,19 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
             <span>Line unavailable at close: {shadowReport.closingDiagnostics.unavailable}</span>
             <span>No closing snapshot: {shadowReport.closingDiagnostics.snapshotMissing + shadowReport.closingDiagnostics.pendingOrNoCloseYet}</span>
             {apiMetrics?.dailyOddsBudget && (
-              <span>
-                Closing polls today: {apiMetrics.dailyOddsBudget.closingSnapshotsToday} ({apiMetrics.dailyOddsBudget.remainingToday}/{apiMetrics.dailyOddsBudget.limit} daily cap left)
-              </span>
+              <>
+                <span>
+                  Closing polls today: {apiMetrics.dailyOddsBudget.closingSnapshotsToday} ({apiMetrics.dailyOddsBudget.remainingToday}/{apiMetrics.dailyOddsBudget.limit} daily cap left)
+                </span>
+                <span>
+                  Watched: {apiMetrics.dailyOddsBudget.watchedGamesCount} ({apiMetrics.dailyOddsBudget.inWindowCount ?? 0} in 20m window)
+                </span>
+                {(apiMetrics.dailyOddsBudget.failedCount ?? 0) > 0 && (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    Missed/error: {apiMetrics.dailyOddsBudget.failedCount}
+                  </span>
+                )}
+              </>
             )}
           </div>
 
@@ -881,6 +891,23 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
       )}
     </div>
   );
+
+  if (viewMode === 'sync' && syncReport && syncDay && onSelectSyncDay && onRecheckSyncDay) {
+    return (
+      <div className="space-y-3">
+        {topControlsBar}
+        <GameDaySyncPanel
+          selectedDay={syncDay}
+          onSelectDay={onSelectSyncDay}
+          report={syncReport}
+          syncing={syncingDayData}
+          settling={settling}
+          onRecheckNow={onRecheckSyncDay}
+          isDark={resolvedDark}
+        />
+      </div>
+    );
+  }
 
   if (viewMode === 'sync' && syncReport && syncDay && onSelectSyncDay && onRecheckSyncDay) {
     return (

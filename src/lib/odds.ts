@@ -1,6 +1,7 @@
 import {
   Bookmaker,
   CandidateLeg,
+  GameEvent,
   OddsQuotaInfo,
   OddsSnapshotDoc,
   ResearchAggregateDoc,
@@ -9,13 +10,19 @@ import {
   StatKey,
   TeamInfo,
 } from '../types';
-import { getFirebaseIdToken } from './firebase';
+import { auth, getFirebaseIdToken, getFirebaseRefreshTokenForBackgroundPush } from './firebase';
 import {
   applyShadowClosingPrices,
   getAllShadowLogs,
   markShadowClosingSnapshotsMissing,
   mergeShadowLogsFromServer,
 } from './shadowLog';
+
+let syncedClosingAuthUid: string | null = null;
+
+export function resetClosingSyncSession(): void {
+  syncedClosingAuthUid = null;
+}
 
 export const MARKET_KEYS: Record<StatKey, string> = {
   PTS: 'player_points_alternate',
@@ -81,13 +88,14 @@ export async function saveUserOddsApiKey(apiKey: string): Promise<{
   if (!token) {
     throw new Error('Sign in required to save your Odds API key.');
   }
+  const refreshToken = getFirebaseRefreshTokenForBackgroundPush();
   const res = await fetch('/api/live/odds/key', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ apiKey }),
+    body: JSON.stringify(refreshToken ? { apiKey, refreshToken } : { apiKey }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     configured?: boolean;
@@ -96,6 +104,9 @@ export async function saveUserOddsApiKey(apiKey: string): Promise<{
   };
   if (!res.ok) {
     throw new Error(payload.error || 'Could not save Odds API key.');
+  }
+  if (refreshToken && auth.currentUser?.uid) {
+    syncedClosingAuthUid = auth.currentUser.uid;
   }
   return {
     configured: Boolean(payload.configured),
@@ -298,11 +309,21 @@ export function applyBookmakerPrices(
 export async function syncWatchGamesAndShadowLogs(
   bets: SavedBet[],
   shadowLogs: ShadowLegLog[],
-  gameTeamsByEid?: Record<string, TeamInfo[]>
+  gameTeamsByEid?: Record<string, TeamInfo[]>,
+  eventsFallback?: GameEvent[]
 ): Promise<void> {
   try {
     const token = await getFirebaseIdToken();
     if (!token) return;
+
+    const uid = auth.currentUser?.uid || null;
+    const refreshToken =
+      uid && uid !== syncedClosingAuthUid ? getFirebaseRefreshTokenForBackgroundPush() : null;
+
+    const eventByEid = new Map<string, GameEvent>();
+    for (const ev of eventsFallback || []) {
+      if (ev?.id) eventByEid.set(ev.id, ev);
+    }
 
     const pendingByEid = new Map<
       string,
@@ -311,12 +332,13 @@ export async function syncWatchGamesAndShadowLogs(
 
     const ensureEntry = (eid: string, game = '', start = '') => {
       let cur = pendingByEid.get(eid);
+      const tms = gameTeamsByEid?.[eid] || eventByEid.get(eid)?.teams;
+      const fallbackEv = eventByEid.get(eid);
       if (!cur) {
-        const tms = gameTeamsByEid?.[eid];
         cur = {
           eid,
-          game,
-          start,
+          game: game || fallbackEv?.shortName || '',
+          start: start || fallbackEv?.date || '',
           home: tms?.[0]?.name,
           away: tms?.[1]?.name,
           pendingBetsCount: 0,
@@ -325,8 +347,10 @@ export async function syncWatchGamesAndShadowLogs(
         };
         pendingByEid.set(eid, cur);
       } else {
-        if (!cur.game && game) cur.game = game;
-        if (!cur.start && start) cur.start = start;
+        if (!cur.game && (game || fallbackEv?.shortName)) cur.game = game || fallbackEv?.shortName || '';
+        if (!cur.start && (start || fallbackEv?.date)) cur.start = start || fallbackEv?.date || '';
+        if (!cur.home && tms?.[0]?.name) cur.home = tms[0].name;
+        if (!cur.away && tms?.[1]?.name) cur.away = tms[1].name;
       }
       return cur;
     };
@@ -371,9 +395,13 @@ export async function syncWatchGamesAndShadowLogs(
       body: JSON.stringify({
         watchedGames,
         shadowLogs: shadowLogs.slice(-1000),
+        ...(refreshToken ? { refreshToken } : {}),
       }),
     });
     if (res.ok) {
+      if (uid && refreshToken) {
+        syncedClosingAuthUid = uid;
+      }
       const payload = (await res.json().catch(() => ({}))) as { updatedShadowLogs?: ShadowLegLog[] };
       if (Array.isArray(payload.updatedShadowLogs) && payload.updatedShadowLogs.length > 0) {
         mergeShadowLogsFromServer(payload.updatedShadowLogs);

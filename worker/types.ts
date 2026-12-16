@@ -127,5 +127,10 @@ export interface EventInjuryInfo {
   boxscores: Map<string, BoxScoreResult>;
 }
 
+export interface WorkerSubrequestBudget {
+  used: number;
+  limit: number;
+}
+
 export type WorkerStatKey = StatKey;
 export type WorkerSavedLeg = SavedLeg;

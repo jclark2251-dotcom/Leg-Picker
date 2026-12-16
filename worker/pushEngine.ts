@@ -28,6 +28,7 @@ import type {
   WorkerEnv,
   WorkerNotificationStateDoc,
   WorkerPendingBet,
+  WorkerSubrequestBudget,
   WorkerUserNotificationPrefs,
 } from './types';
 import { isAllowedWebPushEndpoint, sendWebPushNotification } from './webpush';
@@ -701,7 +702,8 @@ function prioritizeEventIds(
 
 export async function runBackgroundNotificationsCycle(
   env: WorkerEnv,
-  scheduledTime = Date.now()
+  scheduledTime = Date.now(),
+  options?: { budget?: WorkerSubrequestBudget }
 ): Promise<CronRunSummary> {
   if (memoryCronRunning) {
     return emptyCronSummary('in_memory_lock', true);
@@ -724,11 +726,14 @@ export async function runBackgroundNotificationsCycle(
   const databaseId = getExpectedFirebaseDatabaseId(env);
   const runId = `${scheduledTime}-${Math.random().toString(36).slice(2, 8)}`;
 
-  let subrequestsUsed = 0;
+  const budget = options?.budget;
+  let subrequestsUsed = budget ? budget.used : 0;
+  const cap = budget ? budget.limit : SUBREQUEST_HARD_CAP;
   const consumeSubrequest = (count = 1) => {
     subrequestsUsed += count;
+    if (budget) budget.used += count;
   };
-  const remainingSubrequests = () => Math.max(0, SUBREQUEST_HARD_CAP - subrequestsUsed);
+  const remainingSubrequests = () => Math.max(0, cap - (budget ? budget.used : subrequestsUsed));
 
   let lockAcquired = false;
   const mutationsByUid = new Map<string, UserCycleMutation>();

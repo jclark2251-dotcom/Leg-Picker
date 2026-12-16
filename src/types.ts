@@ -355,6 +355,21 @@ export interface ApiMetricsSnapshot {
     skippedBudgetToday: number;
     closingCapturedCount: number;
     watchedGamesCount: number;
+    inWindowCount?: number;
+    failedCount?: number;
+    lastPollAt?: number | null;
+    lastSuccessAt?: number | null;
+    lastPollStatus?: string | null;
+    delegatedAuthConfigured?: boolean;
+    delegatedAuthStale?: boolean;
+    delegatedAuthError?: string | null;
+    failureReasons?: Array<{
+      eid: string;
+      game: string;
+      start?: string;
+      status: string;
+      reason: string;
+    }>;
     recentClosingLogs?: ClosingSnapshotLogEntry[];
   };
   scheduler?: {

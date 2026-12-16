@@ -1,0 +1,1583 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { build as esbuild } from 'esbuild';
+import type {
+  WorkerD1Database,
+  WorkerD1PreparedStatement,
+  WorkerD1Result,
+  WorkerEnv,
+  WorkerExecutionContext,
+  WorkerScheduledController,
+} from '../worker/types';
+import { getExpectedFirebaseDatabaseId, getExpectedFirebaseProjectId } from '../worker/firestore';
+
+const PROJECT_ID = 'yodeling-spark-p8kj5';
+const DATABASE_ID = 'ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b';
+const ADMIN_EMAIL = 'admin@legpicker.test';
+const USER_UID = 'userTestUid123456';
+const PERSONAL_ODDS_KEY = 'abcd1234efgh5678ijkl9012mnop3456';
+const SECRET_ENC_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const USER_REFRESH_TOKEN = 'refresh-token-top-secret-xyz987';
+
+interface MockRow {
+  [col: string]: unknown;
+}
+
+class MockD1Database implements WorkerD1Database {
+  tables = {
+    worker_users: new Map<string, MockRow>(),
+    notification_state: new Map<string, MockRow>(),
+    cron_lock: new Map<number, MockRow>([[1, { id: 1, locked_until: 0, run_id: '', last_status: '', updated_at: 0 }]]),
+    closing_users: new Map<string, MockRow>(),
+    closing_watched_games: new Map<string, MockRow>(),
+    closing_shadow_logs: new Map<string, MockRow>(),
+    closing_snapshots: new Map<string, MockRow>(),
+    closing_daily_budget: new Map<string, MockRow>(),
+    closing_config: new Map<number, MockRow>([[1, { id: 1, daily_limit: 30, last_poll_at: 0, last_success_at: 0, last_poll_status: '', recent_logs_json: '[]', updated_at: 0 }]]),
+    closing_cron_lock: new Map<number, MockRow>([[1, { id: 1, locked_until: 0, run_id: '', last_status: '', updated_at: 0 }]]),
+  };
+
+  prepare(query: string): WorkerD1PreparedStatement {
+    return new MockD1PreparedStatement(this, query, []);
+  }
+
+  async batch<T = Record<string, unknown>>(statements: WorkerD1PreparedStatement[]): Promise<WorkerD1Result<T>[]> {
+    const out: WorkerD1Result<T>[] = [];
+    for (const stmt of statements) {
+      out.push(await stmt.all<T>());
+    }
+    return out;
+  }
+
+  executeSql<T = Record<string, unknown>>(rawSql: string, bindings: unknown[]): WorkerD1Result<T> {
+    const sql = rawSql.replace(/\s+/g, ' ').trim();
+    const okResult = (results: T[] = []): WorkerD1Result<T> => ({ results, success: true });
+
+    // --- cron_lock & closing_cron_lock ---
+    if (sql.startsWith('SELECT id, locked_until, run_id, last_status, updated_at FROM cron_lock')) {
+      return okResult([this.tables.cron_lock.get(1) as unknown as T]);
+    }
+    if (sql.startsWith('SELECT locked_until, run_id, last_status, updated_at FROM closing_cron_lock')) {
+      return okResult([this.tables.closing_cron_lock.get(1) as unknown as T]);
+    }
+    if (sql.startsWith('INSERT INTO cron_lock')) {
+      const [locked_until, run_id, updated_at] = bindings;
+      this.tables.cron_lock.set(1, { id: 1, locked_until, run_id, last_status: 'running', updated_at });
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE cron_lock SET locked_until = 0')) {
+      const [last_status, updated_at, run_id] = bindings;
+      const row = this.tables.cron_lock.get(1);
+      if (row && row.run_id === run_id) {
+        row.locked_until = 0;
+        row.last_status = last_status;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_cron_lock SET locked_until = ?, run_id = ?')) {
+      const [locked_until, run_id, updated_at, nowCheck] = bindings;
+      const row = this.tables.closing_cron_lock.get(1)!;
+      if (Number(row.locked_until) <= Number(nowCheck)) {
+        row.locked_until = locked_until;
+        row.run_id = run_id;
+        row.last_status = 'running';
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('SELECT run_id FROM closing_cron_lock WHERE id = 1')) {
+      const row = this.tables.closing_cron_lock.get(1);
+      return okResult([{ run_id: row?.run_id } as unknown as T]);
+    }
+    if (sql.startsWith('UPDATE closing_cron_lock SET locked_until = 0')) {
+      const [last_status, updated_at, run_id] = bindings;
+      const row = this.tables.closing_cron_lock.get(1);
+      if (row && row.run_id === run_id) {
+        row.locked_until = 0;
+        row.last_status = last_status;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+
+    // --- worker_users ---
+    if (sql.startsWith('INSERT INTO worker_users')) {
+      const [uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at, updated_at] = bindings;
+      const prev = this.tables.worker_users.get(String(uid));
+      this.tables.worker_users.set(String(uid), {
+        uid,
+        encrypted_refresh_token,
+        encrypted_id_token,
+        id_token_expires_at,
+        push_enabled: 1,
+        auth_stale: 0,
+        last_error: '',
+        last_checked_at: prev?.last_checked_at ?? 0,
+        updated_at,
+      });
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE worker_users SET encrypted_refresh_token = NULL, encrypted_id_token = NULL, id_token_expires_at = 0, push_enabled = 0')) {
+      const [last_error, updated_at, uid] = bindings;
+      const row = this.tables.worker_users.get(String(uid));
+      if (row) {
+        row.encrypted_refresh_token = null;
+        row.encrypted_id_token = null;
+        row.id_token_expires_at = 0;
+        row.push_enabled = 0;
+        row.auth_stale = 0;
+        row.last_error = last_error;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.includes('FROM worker_users WHERE push_enabled = 1')) {
+      const rows = Array.from(this.tables.worker_users.values()).filter(
+        (r) => r.push_enabled === 1 && r.auth_stale === 0 && r.encrypted_refresh_token !== null
+      );
+      if (sql.includes('COUNT(*) AS total')) {
+        return okResult([{ total: rows.length } as unknown as T]);
+      }
+      const limit = Number(bindings[0] ?? 10);
+      const sorted = [...rows].sort((a, b) => Number(a.last_checked_at) - Number(b.last_checked_at)).slice(0, limit);
+      return okResult(sorted as unknown as T[]);
+    }
+    if (sql.includes('FROM worker_users WHERE uid = ? AND auth_stale = 0')) {
+      const row = this.tables.worker_users.get(String(bindings[0]));
+      return okResult(row && row.auth_stale === 0 ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('SELECT encrypted_refresh_token, auth_stale, last_error FROM worker_users WHERE uid = ?')) {
+      const row = this.tables.worker_users.get(String(bindings[0]));
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('UPDATE worker_users SET')) {
+      const uid = String(bindings[bindings.length - 1]);
+      const row = this.tables.worker_users.get(uid);
+      if (row) {
+        if (sql.includes('auth_stale = 1')) {
+          row.encrypted_refresh_token = null;
+          row.encrypted_id_token = null;
+          row.id_token_expires_at = 0;
+          row.auth_stale = 1;
+          row.last_error = bindings[0];
+          row.updated_at = bindings[1];
+        } else if (sql.includes('last_checked_at = ?') && sql.includes('encrypted_id_token = ?')) {
+          const [encRef, encId, exp, checked, upd] = bindings;
+          if (encRef != null) row.encrypted_refresh_token = encRef;
+          row.encrypted_id_token = encId;
+          row.id_token_expires_at = exp;
+          row.last_checked_at = checked;
+          row.last_error = '';
+          row.updated_at = upd;
+        } else if (sql.includes('last_checked_at = ?')) {
+          const [checked, upd] = bindings;
+          row.last_checked_at = checked;
+          row.last_error = '';
+          row.updated_at = upd;
+        }
+      }
+      return okResult();
+    }
+
+    // --- notification_state ---
+    if (sql.startsWith('INSERT OR IGNORE INTO notification_state')) {
+      const [uid, updated_at] = bindings;
+      if (!this.tables.notification_state.has(String(uid))) {
+        this.tables.notification_state.set(String(uid), {
+          uid,
+          sent_keys_json: '{}',
+          player_statuses_json: '{}',
+          updated_at,
+        });
+      }
+      return okResult();
+    }
+    if (sql.startsWith('SELECT uid, sent_keys_json, player_statuses_json, updated_at FROM notification_state WHERE uid IN')) {
+      const rows = bindings.map((u) => this.tables.notification_state.get(String(u))).filter(Boolean) as T[];
+      return okResult(rows);
+    }
+    if (sql.startsWith('INSERT INTO notification_state')) {
+      const [uid, sent_keys_json, player_statuses_json, updated_at] = bindings;
+      this.tables.notification_state.set(String(uid), {
+        uid,
+        sent_keys_json,
+        player_statuses_json,
+        updated_at,
+      });
+      return okResult();
+    }
+
+    // --- closing_users ---
+    if (sql.startsWith('INSERT INTO closing_users')) {
+      if (sql.includes('VALUES (?, NULL, ?, ?, 0')) {
+        const [uid, encId, exp, upd] = bindings;
+        const prev = this.tables.closing_users.get(String(uid));
+        this.tables.closing_users.set(String(uid), {
+          uid,
+          encrypted_refresh_token: prev?.encrypted_refresh_token ?? null,
+          encrypted_id_token: encId,
+          id_token_expires_at: exp,
+          auth_stale: prev?.encrypted_refresh_token ? 0 : (prev?.auth_stale ?? 0),
+          last_error: prev?.last_error ?? '',
+          updated_at: upd,
+        });
+      } else {
+        const [uid, encRef, encId, exp, upd] = bindings;
+        const prev = this.tables.closing_users.get(String(uid));
+        this.tables.closing_users.set(String(uid), {
+          uid,
+          encrypted_refresh_token: encRef,
+          encrypted_id_token: encId ?? prev?.encrypted_id_token ?? null,
+          id_token_expires_at: Number(exp) > 0 ? exp : (prev?.id_token_expires_at ?? 0),
+          auth_stale: 0,
+          last_error: '',
+          updated_at: upd,
+        });
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_users SET encrypted_refresh_token = NULL, encrypted_id_token = NULL, id_token_expires_at = 0, auth_stale = 0')) {
+      const [reason, upd, uid] = bindings;
+      const row = this.tables.closing_users.get(String(uid));
+      if (row) {
+        row.encrypted_refresh_token = null;
+        row.encrypted_id_token = null;
+        row.id_token_expires_at = 0;
+        row.auth_stale = 0;
+        row.last_error = reason;
+        row.updated_at = upd;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_users SET encrypted_refresh_token = NULL, encrypted_id_token = NULL, id_token_expires_at = 0, auth_stale = 1')) {
+      const [err, upd, uid] = bindings;
+      const row = this.tables.closing_users.get(String(uid));
+      if (row) {
+        row.encrypted_refresh_token = null;
+        row.encrypted_id_token = null;
+        row.id_token_expires_at = 0;
+        row.auth_stale = 1;
+        row.last_error = err;
+        row.updated_at = upd;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_users SET auth_stale = 1')) {
+      const [upd, uid] = bindings;
+      const row = this.tables.closing_users.get(String(uid));
+      if (row) {
+        row.auth_stale = 1;
+        row.last_error = 'decrypt_refresh_failed';
+        row.updated_at = upd;
+      }
+      return okResult();
+    }
+    if (sql.includes('FROM closing_users WHERE uid = ?')) {
+      const row = this.tables.closing_users.get(String(bindings[0]));
+      return okResult(row ? [row as unknown as T] : []);
+    }
+
+    // --- closing_watched_games ---
+    if (sql.includes('FROM closing_watched_games WHERE eid IN')) {
+      const rows = bindings.map((e) => this.tables.closing_watched_games.get(String(e))).filter(Boolean) as T[];
+      return okResult(rows);
+    }
+    if (sql.includes('FROM closing_watched_games WHERE closing_captured_at = 0')) {
+      const rows = Array.from(this.tables.closing_watched_games.values())
+        .filter((r) => Number(r.closing_captured_at) === 0 && (Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1))
+        .sort((a, b) => (Number(a.start_ms) || 9999999999999) - (Number(b.start_ms) || 9999999999999))
+        .slice(0, 60);
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.includes('FROM closing_watched_games WHERE (pending_bets_count >= 1 OR shadow_legs_count >= 1) AND owner_uid = ?')) {
+      const uid = String(bindings[0]);
+      const rows = Array.from(this.tables.closing_watched_games.values())
+        .filter((r) => (Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1) && String(r.owner_uid) === uid)
+        .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
+        .slice(0, 100);
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.includes('FROM closing_watched_games WHERE pending_bets_count >= 1 OR shadow_legs_count >= 1')) {
+      const rows = Array.from(this.tables.closing_watched_games.values())
+        .filter((r) => Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1)
+        .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
+        .slice(0, 100);
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.startsWith('INSERT INTO closing_watched_games')) {
+      const [
+        eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
+        markets_json, owner_uid, owner_email, closing_captured_at, closing_status, closing_failure_reason, updated_at,
+      ] = bindings;
+      const prev = this.tables.closing_watched_games.get(String(eid));
+      const nextCapturedAt = Math.max(Number(prev?.closing_captured_at || 0), Number(closing_captured_at || 0));
+      this.tables.closing_watched_games.set(String(eid), {
+        eid,
+        game: game || prev?.game || '',
+        start: start || prev?.start || '',
+        start_ms: Number(start_ms) > 0 ? start_ms : (prev?.start_ms ?? 0),
+        home: home || prev?.home || '',
+        away: away || prev?.away || '',
+        pending_bets_count: Math.max(Number(prev?.pending_bets_count || 0), Number(pending_bets_count || 0)),
+        shadow_legs_count: Math.max(Number(prev?.shadow_legs_count || 0), Number(shadow_legs_count || 0)),
+        markets_json,
+        owner_uid: owner_uid || prev?.owner_uid || '',
+        owner_email: owner_email || prev?.owner_email || '',
+        closing_captured_at: nextCapturedAt,
+        closing_status: nextCapturedAt > 0 ? 'captured' : (prev?.closing_status ?? closing_status),
+        closing_failure_reason: prev?.closing_failure_reason ?? closing_failure_reason ?? '',
+        in_flight_until: prev?.in_flight_until ?? 0,
+        updated_at,
+      });
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_watched_games SET home = ?, away = ?, game = ?')) {
+      const [home, away, game, start, start_ms, updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row) {
+        row.home = home;
+        row.away = away;
+        row.game = game;
+        row.start = start;
+        row.start_ms = start_ms;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith("UPDATE closing_watched_games SET closing_status = 'snapshot_missing'")) {
+      const [reason, updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row && Number(row.closing_captured_at) === 0) {
+        row.closing_status = 'snapshot_missing';
+        if (!row.closing_failure_reason) row.closing_failure_reason = reason;
+        row.in_flight_until = 0;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith("UPDATE closing_watched_games SET closing_status = 'budget_skipped'")) {
+      const [reason, updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row && Number(row.closing_captured_at) === 0) {
+        row.closing_status = 'budget_skipped';
+        row.closing_failure_reason = reason;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith("UPDATE closing_watched_games SET closing_status = 'error'")) {
+      const [reason, updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row && Number(row.closing_captured_at) === 0) {
+        row.closing_status = 'error';
+        row.closing_failure_reason = reason;
+        row.in_flight_until = 0;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = ?')) {
+      const [inFlight, updated_at, eid, nowCheck] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row && Number(row.closing_captured_at) === 0 && Number(row.in_flight_until) <= Number(nowCheck)) {
+        row.in_flight_until = inFlight;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_watched_games SET closing_captured_at = ?')) {
+      const [capturedAt, updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      if (row) {
+        row.closing_captured_at = capturedAt;
+        row.closing_status = 'captured';
+        row.closing_failure_reason = '';
+        row.in_flight_until = 0;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+
+    // --- closing_snapshots ---
+    if (sql.startsWith('SELECT COUNT(*) AS total FROM closing_snapshots WHERE closing_captured_at > 0')) {
+      const total = Array.from(this.tables.closing_snapshots.values()).filter((r) => Number(r.closing_captured_at) > 0).length;
+      return okResult([{ total } as unknown as T]);
+    }
+    if (sql.startsWith('SELECT closing_captured_at, captures_json FROM closing_snapshots WHERE eid = ?')) {
+      const row = this.tables.closing_snapshots.get(String(bindings[0]));
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.includes('FROM closing_snapshots WHERE eid IN')) {
+      const rows = bindings.map((e) => this.tables.closing_snapshots.get(String(e))).filter(Boolean) as T[];
+      return okResult(rows);
+    }
+    if (sql.startsWith('INSERT INTO closing_snapshots')) {
+      const [eid, game, start, closing_captured_at, captures_json, updated_at] = bindings;
+      const prev = this.tables.closing_snapshots.get(String(eid));
+      if (!prev || Number(prev.closing_captured_at) === 0) {
+        this.tables.closing_snapshots.set(String(eid), {
+          eid,
+          game: game || prev?.game || '',
+          start: start || prev?.start || '',
+          closing_captured_at,
+          captures_json,
+          updated_at,
+        });
+      }
+      return okResult();
+    }
+
+    // --- closing_shadow_logs ---
+    if (sql.startsWith('SELECT id, payload_json FROM closing_shadow_logs WHERE id IN')) {
+      const rows = bindings.map((id) => this.tables.closing_shadow_logs.get(String(id))).filter(Boolean) as T[];
+      return okResult(rows);
+    }
+    if (sql.includes('FROM closing_shadow_logs WHERE eid IN')) {
+      const eidSet = new Set(bindings.map(String));
+      const rows = Array.from(this.tables.closing_shadow_logs.values()).filter((r) => eidSet.has(String(r.eid)));
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.startsWith('INSERT INTO closing_shadow_logs')) {
+      const [id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at] = bindings;
+      const prev = this.tables.closing_shadow_logs.get(String(id));
+      this.tables.closing_shadow_logs.set(String(id), {
+        id,
+        eid,
+        owner_uid: prev?.owner_uid || owner_uid,
+        settled,
+        closing_captured_at,
+        created_at: prev?.created_at ?? created_at,
+        payload_json,
+        updated_at,
+      });
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_shadow_logs SET closing_captured_at = ?, payload_json = ?')) {
+      const [closing_captured_at, payload_json, updated_at, id] = bindings;
+      const row = this.tables.closing_shadow_logs.get(String(id));
+      if (row) {
+        row.closing_captured_at = closing_captured_at;
+        row.payload_json = payload_json;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_shadow_logs SET payload_json = ?')) {
+      const [payload_json, updated_at, id] = bindings;
+      const row = this.tables.closing_shadow_logs.get(String(id));
+      if (row) {
+        row.payload_json = payload_json;
+        row.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('DELETE FROM closing_shadow_logs')) {
+      const maxKeep = Number(bindings[0] ?? 5000);
+      if (this.tables.closing_shadow_logs.size > maxKeep) {
+        const sorted = Array.from(this.tables.closing_shadow_logs.values()).sort(
+          (a, b) => Number(b.settled) - Number(a.settled) || Number(a.created_at) - Number(b.created_at)
+        );
+        const dropCount = this.tables.closing_shadow_logs.size - maxKeep;
+        for (const r of sorted.slice(0, dropCount)) {
+          this.tables.closing_shadow_logs.delete(String(r.id));
+        }
+      }
+      return okResult();
+    }
+
+    // --- closing_daily_budget ---
+    if (sql.includes('FROM closing_daily_budget WHERE day = ?')) {
+      const row = this.tables.closing_daily_budget.get(String(bindings[0]));
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('INSERT INTO closing_daily_budget')) {
+      const [day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at] = bindings;
+      this.tables.closing_daily_budget.set(String(day), {
+        day,
+        closing_snapshots,
+        closing_credits_used,
+        skipped_budget,
+        skipped_eids_json,
+        updated_at,
+      });
+      return okResult();
+    }
+
+    // --- closing_config ---
+    if (sql.includes('FROM closing_config WHERE id = 1')) {
+      const row = this.tables.closing_config.get(1);
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('INSERT INTO closing_config')) {
+      const prev = this.tables.closing_config.get(1)!;
+      if (sql.includes('last_poll_at, last_success_at, last_poll_status, recent_logs_json') && bindings.length === 2) {
+        // setClosingBudgetWorker
+        const [daily_limit, updated_at] = bindings;
+        prev.daily_limit = daily_limit;
+        prev.updated_at = updated_at;
+      } else if (sql.includes("'ok:idle'")) {
+        const [, last_poll_at, , updated_at] = bindings;
+        prev.last_poll_at = last_poll_at;
+        prev.last_poll_status = 'ok:idle';
+        prev.updated_at = updated_at;
+      } else if (bindings.length === 6) {
+        const [, last_poll_at, last_success_at, last_poll_status, recent_logs_json, updated_at] = bindings;
+        prev.last_poll_at = last_poll_at;
+        if (Number(last_success_at) > Number(prev.last_success_at)) {
+          prev.last_success_at = last_success_at;
+        }
+        prev.last_poll_status = last_poll_status;
+        if (sql.includes('recent_logs_json = excluded.recent_logs_json')) {
+          prev.recent_logs_json = recent_logs_json;
+        }
+        prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
+
+    throw new Error(`MockD1Database unhandled SQL: ${sql}`);
+  }
+
+  dumpAllSerialized(): string {
+    const obj: Record<string, unknown[]> = {};
+    for (const [k, m] of Object.entries(this.tables)) {
+      obj[k] = Array.from(m.values());
+    }
+    return JSON.stringify(obj);
+  }
+}
+
+class MockD1PreparedStatement implements WorkerD1PreparedStatement {
+  constructor(
+    private db: MockD1Database,
+    private sql: string,
+    private params: unknown[]
+  ) {}
+
+  bind(...values: unknown[]): WorkerD1PreparedStatement {
+    return new MockD1PreparedStatement(this.db, this.sql, values);
+  }
+
+  async first<T = Record<string, unknown>>(): Promise<T | null> {
+    const res = this.db.executeSql<T>(this.sql, this.params);
+    return (res.results?.[0] as T | undefined) ?? null;
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
+    return this.db.executeSql<T>(this.sql, this.params);
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
+    return this.db.executeSql<T>(this.sql, this.params);
+  }
+}
+
+function b64Url(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function createRsaTestSigner() {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify']
+  );
+  const pubJwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey & { kid?: string };
+  pubJwk.kid = 'test-kid-1';
+
+  const signToken = async (claims: { uid: string; email: string; emailVerified?: boolean; expOffsetSec?: number }) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = { alg: 'RS256', typ: 'JWT', kid: 'test-kid-1' };
+    const payload = {
+      aud: PROJECT_ID,
+      iss: `https://securetoken.google.com/${PROJECT_ID}`,
+      sub: claims.uid,
+      email: claims.email,
+      email_verified: claims.emailVerified ?? true,
+      iat: nowSec - 10,
+      exp: nowSec + (claims.expOffsetSec ?? 3600),
+    };
+    const encodedHeader = b64Url(Buffer.from(JSON.stringify(header)));
+    const encodedPayload = b64Url(Buffer.from(JSON.stringify(payload)));
+    const signingInput = `${encodedHeader}.${encodedPayload}`;
+    const sig = await crypto.subtle.sign(
+      'RSASSA-PKCS1-v1_5',
+      pair.privateKey,
+      new TextEncoder().encode(signingInput)
+    );
+    return `${signingInput}.${b64Url(sig)}`;
+  };
+
+  return { pubJwk, signToken };
+}
+
+function installEdgeCacheMock() {
+  const store = new Map<string, { body: string; expiresAt: number }>();
+  const cacheObj = {
+    async match(req: Request | string): Promise<Response | undefined> {
+      const key = typeof req === 'string' ? req : req.url;
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (Date.now() > entry.expiresAt) {
+        store.delete(key);
+        return undefined;
+      }
+      return new Response(entry.body, { headers: { 'Content-Type': 'application/json' } });
+    },
+    async put(req: Request | string, res: Response): Promise<void> {
+      const key = typeof req === 'string' ? req : req.url;
+      const cc = res.headers.get('cache-control') || '';
+      const m = cc.match(/max-age=(\d+)/);
+      const ttlMs = (m ? Number(m[1]) : 3600) * 1000;
+      const body = await res.clone().text();
+      store.set(key, { body, expiresAt: Date.now() + ttlMs });
+    },
+  };
+  (globalThis as unknown as { caches: { default: typeof cacheObj } }).caches = { default: cacheObj };
+  return store;
+}
+
+async function loadBundledWorker() {
+  const buildRes = await esbuild({
+    entryPoints: [path.resolve('worker/index.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2022',
+    mainFields: ['module', 'main'],
+    plugins: [
+      {
+        name: 'mock-cloudflare-workers',
+        setup(b) {
+          b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+            path: 'cloudflare:workers',
+            namespace: 'cf-stub',
+          }));
+          b.onLoad({ filter: /.*/, namespace: 'cf-stub' }, () => ({
+            contents: `export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }`,
+            loader: 'js',
+          }));
+        },
+      },
+    ],
+  });
+  const code = buildRes.outputFiles[0].text;
+  const modUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+  const mod = (await import(modUrl)) as {
+    default: {
+      fetch: (req: Request, env: WorkerEnv, ctx: WorkerExecutionContext) => Promise<Response>;
+      scheduled: (controller: WorkerScheduledController, env: WorkerEnv, ctx: WorkerExecutionContext) => Promise<void>;
+    };
+  };
+  return mod.default;
+}
+
+async function main() {
+  const signer = await createRsaTestSigner();
+  const cacheStore = installEdgeCacheMock();
+  const worker = await loadBundledWorker();
+  const db = new MockD1Database();
+
+  // Capture console output to verify no secrets leak
+  const loggedLines: string[] = [];
+  const origConsoleError = console.error;
+  const origConsoleLog = console.log;
+  const origConsoleWarn = console.warn;
+  console.error = (...args: unknown[]) => loggedLines.push(args.map(String).join(' '));
+  console.log = (...args: unknown[]) => loggedLines.push(args.map(String).join(' '));
+  console.warn = (...args: unknown[]) => loggedLines.push(args.map(String).join(' '));
+
+  const userToken = await signer.signToken({ uid: USER_UID, email: 'user@legpicker.test' });
+  const adminToken = await signer.signToken({ uid: USER_UID, email: ADMIN_EMAIL });
+  const refreshedToken = await signer.signToken({ uid: USER_UID, email: 'user@legpicker.test', expOffsetSec: 7200 });
+
+  let oddsEventsCalls = 0;
+  let oddsDetailCalls: Array<{ eid: string; markets: string }> = [];
+  let espnScoreboardCalls = 0;
+  let secureTokenCalls = 0;
+  let firestoreProfileReads = 0;
+  let firestoreRevokeMode = false;
+  let userPersonalKeyInFirestore = PERSONAL_ODDS_KEY;
+  let oddsRemainingHeader = 480;
+  let totalSubrequestsInLastRun = 0;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.startsWith('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')) {
+      return new Response(JSON.stringify({ keys: [signer.pubJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=3600' },
+      });
+    }
+
+    if (url.startsWith('https://securetoken.googleapis.com/v1/token')) {
+      secureTokenCalls++;
+      totalSubrequestsInLastRun++;
+      if (firestoreRevokeMode) {
+        return new Response(JSON.stringify({ error: { message: 'TOKEN_EXPIRED' } }), { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({
+          id_token: refreshedToken,
+          refresh_token: `${USER_REFRESH_TOKEN}-rotated`,
+          expires_in: '3600',
+          user_id: USER_UID,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes(`/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents:commit`)) {
+      totalSubrequestsInLastRun++;
+      return new Response(JSON.stringify({ writeResults: [{}] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes(':runQuery')) {
+      totalSubrequestsInLastRun++;
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes(`/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${USER_UID}`)) {
+      totalSubrequestsInLastRun++;
+      if (url.includes('/bets')) {
+        return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+      }
+      if (url.includes('/subscriptions')) {
+        return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+      }
+      firestoreProfileReads++;
+      return new Response(
+        JSON.stringify({
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${USER_UID}`,
+          fields: {
+            oddsApiKey: { stringValue: userPersonalKeyInFirestore },
+            alertsOn: { booleanValue: true },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.startsWith('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard')) {
+      totalSubrequestsInLastRun++;
+      espnScoreboardCalls++;
+      return new Response(
+        JSON.stringify({
+          events: [
+            {
+              id: '401800001',
+              shortName: 'BOS @ LAL',
+              date: new Date(Date.now() + 10 * 60_000).toISOString(),
+              status: { type: { state: 'pre', completed: false, shortDetail: 'Pre' } },
+              competitions: [
+                {
+                  competitors: [
+                    { homeAway: 'home', team: { id: '13', displayName: 'Los Angeles Lakers', abbreviation: 'LAL' } },
+                    { homeAway: 'away', team: { id: '2', displayName: 'Boston Celtics', abbreviation: 'BOS' } },
+                  ],
+                },
+              ],
+            },
+            {
+              id: '401800003',
+              shortName: 'NYK @ MIA',
+              date: new Date(Date.now() + 8 * 60_000).toISOString(),
+              status: { type: { state: 'pre', completed: false, shortDetail: 'Pre' } },
+              competitions: [
+                {
+                  competitors: [
+                    { homeAway: 'home', team: { id: '14', displayName: 'Miami Heat', abbreviation: 'MIA' } },
+                    { homeAway: 'away', team: { id: '18', displayName: 'New York Knicks', abbreviation: 'NYK' } },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.startsWith('https://api.the-odds-api.com/v4/sports/basketball_nba/events?')) {
+      totalSubrequestsInLastRun++;
+      oddsEventsCalls++;
+      assert.ok(url.includes(`apiKey=${encodeURIComponent(userPersonalKeyInFirestore)}`), 'Expected user personal Odds API key');
+      return new Response(
+        JSON.stringify([
+          { id: 'odds_evt_lakers_celtics', home_team: 'Los Angeles Lakers', away_team: 'Boston Celtics' },
+          { id: 'odds_evt_heat_knicks', home_team: 'Miami Heat', away_team: 'New York Knicks' },
+        ]),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-requests-remaining': String(oddsRemainingHeader),
+            'x-requests-used': '20',
+            'x-requests-last': '0',
+          },
+        }
+      );
+    }
+
+    if (url.includes('https://api.the-odds-api.com/v4/sports/basketball_nba/events/') && url.includes('/odds?')) {
+      totalSubrequestsInLastRun++;
+      const u = new URL(url);
+      const markets = u.searchParams.get('markets') || '';
+      const marketCount = markets.split(',').filter(Boolean).length;
+      oddsRemainingHeader = Math.max(0, oddsRemainingHeader - marketCount);
+      const eventId = u.pathname.split('/').slice(-2)[0];
+      oddsDetailCalls.push({ eid: eventId, markets });
+      assert.ok(url.includes(`apiKey=${encodeURIComponent(userPersonalKeyInFirestore)}`), 'Expected user personal Odds API key');
+
+      return new Response(
+        JSON.stringify({
+          id: eventId,
+          bookmakers: [
+            {
+              key: 'sportsbet',
+              title: 'Sportsbet',
+              markets: [
+                {
+                  key: 'player_points_alternate',
+                  outcomes: [
+                    { name: 'Over', description: 'Jayson Tatum', point: 25, price: 1.95 },
+                  ],
+                },
+                {
+                  key: 'player_assists_alternate',
+                  outcomes: [
+                    { name: 'Over', description: 'LeBron James', point: 5.5, price: 1.88 },
+                  ],
+                },
+                {
+                  key: 'player_blocks_alternate',
+                  outcomes: [],
+                },
+              ],
+            },
+            {
+              key: 'ladbrokes_au',
+              title: 'Ladbrokes',
+              markets: [
+                {
+                  key: 'player_rebounds_alternate',
+                  outcomes: [
+                    { name: 'Over', description: 'Anthony Davis', point: 8, price: 2.2 },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-requests-remaining': String(oddsRemainingHeader),
+            'x-requests-used': String(500 - oddsRemainingHeader),
+            'x-requests-last': String(marketCount),
+          },
+        }
+      );
+    }
+
+    throw new Error(`Unexpected external fetch in test: ${url} (${init?.method || 'GET'})`);
+  }) as typeof fetch;
+
+  const baseEnv: WorkerEnv = {
+    ASSETS: { fetch: async () => new Response('ok') },
+    DB: db,
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIREBASE_DATABASE_ID: DATABASE_ID,
+    ADMIN_EMAILS: ADMIN_EMAIL,
+    TOKEN_ENCRYPTION_KEY: SECRET_ENC_KEY,
+  };
+
+  const makeCtx = () => {
+    const promises: Promise<unknown>[] = [];
+    const ctx: WorkerExecutionContext = {
+      waitUntil: (p) => promises.push(p),
+      passThroughOnException: () => {},
+    };
+    return {
+      ctx,
+      drain: async () => {
+        await Promise.all(promises);
+      },
+    };
+  };
+
+  try {
+    // ------------------------------------------------------------------
+    // TEST 1: Persistence via /api/research/sync WITHOUT Web Push opt-in
+    // ------------------------------------------------------------------
+    const t0 = Date.now();
+    const tipIn25Min = new Date(t0 + 25 * 60_000).toISOString();
+    const tipIn25Game = 'BOS @ LAL';
+
+    const syncLogs = [
+      {
+        id: 'log-exact',
+        pid: '4065648',
+        name: 'Jayson Tatum',
+        team: 'BOS',
+        stat: 'PTS',
+        line: 25,
+        odds: 2.1,
+        offered: true,
+        priceAtBuild: 2.1,
+        bookmaker: 'Sportsbet',
+        bookmakerKey: 'sportsbet',
+        buildMarketLine: 25,
+        pricingSource: 'bookmaker_exact',
+        implied: 1 / 2.1,
+        modelProb: 0.65,
+        edge: 0.65 - 1 / 2.1,
+        streak: 7,
+        last5: [27, 29, 26, 30, 28],
+        last10: [27, 29, 26, 30, 28, 25, 31, 29, 26, 28],
+        withoutValues: [],
+        avgMin5: 36,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: 1.12,
+        game: tipIn25Game,
+        eid: '401800001',
+        start: tipIn25Min,
+        eligible: true,
+        createdAt: t0 - 60_000,
+      },
+      {
+        id: 'log-half-lower',
+        pid: '1966',
+        name: 'LeBron James',
+        team: 'LAL',
+        stat: 'AST',
+        line: 6,
+        odds: 2.0,
+        offered: true,
+        priceAtBuild: 2.0,
+        bookmaker: 'Sportsbet',
+        bookmakerKey: 'sportsbet',
+        buildMarketLine: 5.5,
+        pricingSource: 'bookmaker_half_lower',
+        implied: 0.5,
+        modelProb: 0.62,
+        edge: 0.12,
+        streak: 6,
+        last5: [7, 8, 6, 9, 7],
+        last10: [7, 8, 6, 9, 7, 6, 8, 7, 7, 8],
+        withoutValues: [],
+        avgMin5: 35,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: 1.2,
+        game: tipIn25Game,
+        eid: '401800001',
+        start: tipIn25Min,
+        eligible: true,
+        createdAt: t0 - 50_000,
+      },
+      {
+        id: 'log-book-mismatch',
+        pid: '6583',
+        name: 'Anthony Davis',
+        team: 'LAL',
+        stat: 'REB',
+        line: 8,
+        odds: 1.9,
+        offered: true,
+        priceAtBuild: 1.9,
+        bookmaker: 'Sportsbet',
+        bookmakerKey: 'sportsbet',
+        buildMarketLine: 8,
+        pricingSource: 'bookmaker_exact',
+        implied: 1 / 1.9,
+        modelProb: 0.6,
+        edge: 0.6 - 1 / 1.9,
+        streak: 6,
+        last5: [9, 10, 11, 8, 12],
+        last10: [9, 10, 11, 8, 12, 9, 10, 11, 9, 10],
+        withoutValues: [],
+        avgMin5: 34,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: 1.2,
+        game: tipIn25Game,
+        eid: '401800001',
+        start: tipIn25Min,
+        eligible: true,
+        createdAt: t0 - 40_000,
+      },
+      {
+        id: 'log-unavailable',
+        pid: '4278104',
+        name: 'Derrick White',
+        team: 'BOS',
+        stat: 'BLK',
+        line: 2,
+        odds: 2.3,
+        offered: true,
+        priceAtBuild: 2.3,
+        bookmaker: 'Sportsbet',
+        bookmakerKey: 'sportsbet',
+        buildMarketLine: 2,
+        pricingSource: 'bookmaker_exact',
+        implied: 1 / 2.3,
+        modelProb: 0.55,
+        edge: 0.55 - 1 / 2.3,
+        streak: 5,
+        last5: [2, 3, 2, 2, 3],
+        last10: [2, 3, 2, 2, 3, 2, 2, 2, 3, 2],
+        withoutValues: [],
+        avgMin5: 33,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: 1.15,
+        game: tipIn25Game,
+        eid: '401800001',
+        start: tipIn25Min,
+        eligible: true,
+        createdAt: t0 - 30_000,
+      },
+    ];
+
+    {
+      const { ctx, drain } = makeCtx();
+      const res = await worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${userToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401800001',
+                game: tipIn25Game,
+                start: tipIn25Min,
+                home: 'Los Angeles Lakers',
+                away: 'Boston Celtics',
+                pendingBetsCount: 1,
+                shadowLegsCount: 4,
+                markets: ['player_points_alternate', 'player_assists_alternate', 'player_rebounds_alternate', 'player_blocks_alternate'],
+              },
+            ],
+            shadowLogs: syncLogs,
+            refreshToken: USER_REFRESH_TOKEN,
+          }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(res.status, 200, 'POST /api/research/sync should succeed');
+      assert.equal(db.tables.closing_watched_games.size, 1);
+      assert.equal(db.tables.closing_shadow_logs.size, 4);
+      assert.equal(db.tables.closing_users.size, 1);
+      assert.equal(db.tables.worker_users.size, 0, 'Push NOT registered — worker_users stays empty');
+      const d1Dump = db.dumpAllSerialized();
+      assert.ok(!d1Dump.includes(PERSONAL_ODDS_KEY), 'Plaintext Odds API key must NEVER appear in D1');
+      assert.ok(!d1Dump.includes(USER_REFRESH_TOKEN), 'Plaintext refresh token must NEVER appear in D1');
+      assert.ok(!d1Dump.includes(userToken), 'Plaintext ID token must NEVER appear in D1');
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 2: Push disable preserves closing_users; explicit signout clears both
+    // ------------------------------------------------------------------
+    {
+      const { ctx, drain } = makeCtx();
+      const regRes = await worker.fetch(
+        new Request('https://legpicker.test/api/push/register', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: USER_UID, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(regRes.status, 200);
+      assert.equal(db.tables.worker_users.get(USER_UID)?.push_enabled, 1);
+
+      const disableRes = await worker.fetch(
+        new Request('https://legpicker.test/api/push/unregister', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: USER_UID, reason: 'disabled' }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(disableRes.status, 200);
+      assert.equal(db.tables.worker_users.get(USER_UID)?.push_enabled, 0);
+      assert.ok(db.tables.closing_users.get(USER_UID)?.encrypted_refresh_token, 'Disabling push must preserve closing_users');
+
+      const signoutRes = await worker.fetch(
+        new Request('https://legpicker.test/api/push/unregister', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: USER_UID, reason: 'signout', unregisterAll: true }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(signoutRes.status, 200);
+      assert.equal(db.tables.closing_users.get(USER_UID)?.encrypted_refresh_token, null, 'Explicit signout must clear closing_users');
+
+      // Re-arm via POST /api/live/odds/key with refreshToken (even with push disabled!)
+      const keyRes = await worker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(keyRes.status, 200);
+      assert.ok(db.tables.closing_users.get(USER_UID)?.encrypted_refresh_token, 'Saving key must arm closing_users');
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 3: Strict 20m Pre-Tip Window & Re-run Idempotency across Worker restart
+    // ------------------------------------------------------------------
+    oddsEventsCalls = 0; // Reset key-validation check count from TEST 2
+    const freshWorker = await loadBundledWorker(); // Simulates brand-new Worker isolate with 0 RAM!
+    {
+      // T - 25m -> Outside 20m window: 0 Odds API credits used
+      const { ctx, drain } = makeCtx();
+      await freshWorker.scheduled(
+        { scheduledTime: t0, cron: '*/2 * * * *' },
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(oddsEventsCalls, 0, 'Must NOT poll Odds API before 20m window');
+      assert.equal(oddsDetailCalls.length, 0);
+      assert.equal(db.tables.closing_snapshots.size, 0);
+    }
+
+    {
+      // Simulate time advancing to T - 14m (now = tipMs - 14m)
+      const tipMs = Date.parse(tipIn25Min);
+      const tInWindow = tipMs - 14 * 60_000;
+      const { ctx, drain } = makeCtx();
+      await freshWorker.scheduled(
+        { scheduledTime: tInWindow, cron: '*/2 * * * *' },
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(oddsDetailCalls.length, 1, 'Inside [0, 20m] window must capture closing odds once');
+      assert.equal(db.tables.closing_snapshots.size, 1);
+      const snapRow = db.tables.closing_snapshots.get('401800001')!;
+      assert.ok(Number(snapRow.closing_captured_at) > 0);
+      assert.equal(firestoreProfileReads >= 1, true, 'Must resolve personal key from Firestore via delegated token');
+
+      // Retry at T - 4m -> must NOT double-charge or overwrite existing snapshot
+      const prevCaptureTs = Number(snapRow.closing_captured_at);
+      const prevOddsCalls = oddsDetailCalls.length;
+      const { ctx: ctx2, drain: drain2 } = makeCtx();
+      await freshWorker.scheduled(
+        { scheduledTime: tipMs - 4 * 60_000, cron: '*/2 * * * *' },
+        baseEnv,
+        ctx2
+      );
+      await drain2();
+      assert.equal(oddsDetailCalls.length, prevOddsCalls, 'Captured event must never be re-polled or overwritten');
+      assert.equal(Number(db.tables.closing_snapshots.get('401800001')!.closing_captured_at), prevCaptureTs);
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 4: Exact/0.5-lower/bookmaker_mismatch/unavailable & CLV + Non-Overwrite Merge
+    // ------------------------------------------------------------------
+    {
+      const exactRow = JSON.parse(String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-exact`)!.payload_json));
+      assert.equal(exactRow.closingMatchType, 'exact_same_book');
+      assert.equal(exactRow.closingPrice, 1.95);
+      assert.equal(exactRow.closingMarketLine, 25);
+      assert.ok(Math.abs(exactRow.clv - (2.1 / 1.95 - 1)) < 1e-5);
+      assert.ok(Math.abs(exactRow.clvProbDiff - (1 / 1.95 - 1 / 2.1)) < 1e-5);
+
+      const halfRow = JSON.parse(String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-half-lower`)!.payload_json));
+      assert.equal(halfRow.closingMatchType, 'half_lower_same_book');
+      assert.equal(halfRow.closingPrice, 1.88);
+      assert.equal(halfRow.closingMarketLine, 5.5);
+
+      const mismatchRow = JSON.parse(String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-book-mismatch`)!.payload_json));
+      assert.equal(mismatchRow.closingMatchType, 'bookmaker_mismatch');
+      assert.equal(mismatchRow.closingPrice ?? null, null);
+      assert.equal(mismatchRow.clv ?? null, null);
+
+      const unavailRow = JSON.parse(String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-unavailable`)!.payload_json));
+      assert.equal(unavailRow.closingMatchType, 'unavailable');
+      assert.equal(unavailRow.closingPrice ?? null, null);
+
+      // Simulate stale client re-syncing without closingPrice; server must preserve & return closing values
+      const staleCopy = { ...syncLogs[0], closingPrice: null, closingMatchType: null };
+      const { ctx, drain } = makeCtx();
+      const res = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ watchedGames: [], shadowLogs: [staleCopy] }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      const body = (await res.json()) as { updatedShadowLogs: Array<{ id: string; closingPrice: number; closingMatchType: string }> };
+      const returnedExact = body.updatedShadowLogs.find((l) => l.id === 'log-exact');
+      assert.equal(returnedExact?.closingPrice, 1.95, 'Server must return preserved closingPrice to client');
+      assert.equal(returnedExact?.closingMatchType, 'exact_same_book');
+
+      // Check GET /api/odds/snapshots
+      const { ctx: ctxS, drain: drainS } = makeCtx();
+      const snapHttp = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/odds/snapshots?eids=401800001', {
+          headers: { Authorization: `Bearer ${userToken}` },
+        }),
+        baseEnv,
+        ctxS
+      );
+      await drainS();
+      assert.equal(snapHttp.status, 200);
+      const snapJson = (await snapHttp.json()) as { snapshots: Record<string, { captures: unknown[] }> };
+      assert.ok(snapJson.snapshots['401800001']?.captures?.length >= 1);
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 5: Past-tip Missed Window marks snapshot_missing without spending Odds API credits
+    // ------------------------------------------------------------------
+    {
+      const pastTip = new Date(Date.now() - 5 * 60_000).toISOString();
+      const { ctx, drain } = makeCtx();
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401800002',
+                game: 'MIA @ NYK',
+                start: pastTip,
+                home: 'New York Knicks',
+                away: 'Miami Heat',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [
+              {
+                ...syncLogs[0],
+                id: 'log-past-tip',
+                eid: '401800002',
+                game: 'MIA @ NYK',
+                start: pastTip,
+              },
+            ],
+          }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+
+      const beforeCalls = oddsDetailCalls.length;
+      const { ctx: ctxCron, drain: drainCron } = makeCtx();
+      await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, baseEnv, ctxCron);
+      await drainCron();
+      assert.equal(oddsDetailCalls.length, beforeCalls, 'Past-tip game must NEVER call Odds API');
+      const wgPast = db.tables.closing_watched_games.get('401800002')!;
+      assert.equal(wgPast.closing_status, 'snapshot_missing');
+      const logPast = JSON.parse(String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-past-tip`)!.payload_json));
+      assert.equal(logPast.closingMatchType, 'snapshot_missing');
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 6: Budget Enforcement + Admin POST /api/live/odds/budget + Metrics Diagnostics
+    // ------------------------------------------------------------------
+    {
+      // Non-admin blocked from setting budget
+      const { ctx: ctxNA, drain: drainNA } = makeCtx();
+      const nonAdminRes = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 4 }),
+        }),
+        baseEnv,
+        ctxNA
+      );
+      await drainNA();
+      assert.equal(nonAdminRes.status, 403);
+
+      // Admin sets budget to 4 (already used 4 on 401800001 -> 0 remaining today)
+      const { ctx: ctxA, drain: drainA } = makeCtx();
+      const adminRes = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 4 }),
+        }),
+        baseEnv,
+        ctxA
+      );
+      await drainA();
+      assert.equal(adminRes.status, 200);
+      const adminJson = (await adminRes.json()) as { limit: number; remainingToday: number };
+      assert.equal(adminJson.limit, 4);
+      assert.equal(adminJson.remainingToday, 0);
+
+      // Sync a due game 401800003 (tip in 8m, missing home/away to test ESPN scoreboard fallback too!)
+      const tipSoon = new Date(Date.now() + 8 * 60_000).toISOString();
+      const { ctx: ctxS3, drain: drainS3 } = makeCtx();
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401800003',
+                game: 'NYK @ MIA',
+                start: tipSoon,
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        baseEnv,
+        ctxS3
+      );
+      await drainS3();
+
+      const beforeCalls = oddsDetailCalls.length;
+      const { ctx: ctxC, drain: drainC } = makeCtx();
+      await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, baseEnv, ctxC);
+      await drainC();
+      assert.equal(oddsDetailCalls.length, beforeCalls, '0 remaining budget must block Odds API spend');
+      const wg3 = db.tables.closing_watched_games.get('401800003')!;
+      assert.equal(wg3.home, 'Miami Heat', 'Missing team name must be resolved from ESPN scoreboard');
+      assert.equal(wg3.closing_status, 'budget_skipped');
+
+      // Now increase budget to 10 & also re-enable push to verify combined cron coexistence + shared subrequest cap
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/push/register', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: USER_UID, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        baseEnv,
+        makeCtx().ctx
+      );
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 10 }),
+        }),
+        baseEnv,
+        makeCtx().ctx
+      );
+
+      totalSubrequestsInLastRun = 0;
+      const { ctx: ctxCombined, drain: drainCombined } = makeCtx();
+      await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, baseEnv, ctxCombined);
+      await drainCombined();
+      assert.ok(db.tables.closing_snapshots.get('401800003')?.closing_captured_at, 'Increasing budget allows capture');
+      assert.ok(Number(db.tables.worker_users.get(USER_UID)?.last_checked_at) > 0, 'Push cycle also ran in same scheduled invocation');
+      assert.ok(totalSubrequestsInLastRun <= 44, `Subrequests (${totalSubrequestsInLastRun}) must stay well under 44 cap`);
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 7: Metrics Diagnostics + Missing Encryption Secret Reporting + Zero Secret Leaks
+    // ------------------------------------------------------------------
+    {
+      const tip4 = new Date(Date.now() + 7 * 60_000).toISOString();
+      const envNoEnc: WorkerEnv = { ...baseEnv, TOKEN_ENCRYPTION_KEY: '' };
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401800004',
+                game: 'BOS @ LAL',
+                start: tip4,
+                home: 'Los Angeles Lakers',
+                away: 'Boston Celtics',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        envNoEnc,
+        makeCtx().ctx
+      );
+      const { ctx, drain } = makeCtx();
+      await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, envNoEnc, ctx);
+      await drain();
+      const wg4 = db.tables.closing_watched_games.get('401800004')!;
+      assert.equal(wg4.closing_status, 'error');
+      assert.ok(String(wg4.closing_failure_reason).includes('TOKEN_ENCRYPTION_KEY'));
+
+      const { ctx: ctxM, drain: drainM } = makeCtx();
+      const metricsRes = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/metrics/api-calls', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnv,
+        ctxM
+      );
+      await drainM();
+      assert.equal(metricsRes.status, 200);
+      const metricsText = await metricsRes.text();
+      const metrics = JSON.parse(metricsText) as {
+        dailyOddsBudget: {
+          limit: number;
+          closingSnapshotsToday: number;
+          closingCapturedCount: number;
+          watchedGamesCount: number;
+          delegatedAuthConfigured: boolean;
+          failureReasons: Array<{ eid: string; reason: string }>;
+        };
+      };
+      assert.equal(metrics.dailyOddsBudget.limit, 10);
+      assert.equal(metrics.dailyOddsBudget.closingCapturedCount, 2);
+      assert.equal(metrics.dailyOddsBudget.delegatedAuthConfigured, true);
+      assert.ok(metrics.dailyOddsBudget.failureReasons.some((f) => f.eid === '401800004'));
+      assert.ok(!metricsText.includes(PERSONAL_ODDS_KEY), 'API response must never expose Odds API key');
+      assert.ok(!metricsText.includes(USER_REFRESH_TOKEN), 'API response must never expose refresh token');
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 8: Closed-app >1h Token Refresh Rotation (SecureToken -> Firestore -> Capture)
+    // ------------------------------------------------------------------
+    {
+      const cuRow = db.tables.closing_users.get(USER_UID)!;
+      cuRow.id_token_expires_at = Date.now() - 60_000; // Simulate cached ID token expired while iPhone closed
+      await freshWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 30 }),
+        }),
+        baseEnv,
+        makeCtx().ctx
+      );
+      const { ctx, drain } = makeCtx();
+      await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, baseEnv, ctx);
+      await drain();
+      assert.ok(secureTokenCalls >= 1, 'Expired cached ID token must exchange encrypted refresh token via SecureToken API');
+      assert.ok(Number(db.tables.closing_snapshots.get('401800004')?.closing_captured_at) > 0, 'Refreshed token must retrieve Odds API key and capture closing snapshot');
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 9: Multi-User Isolation (colliding shadow log IDs & non-admin metrics)
+    // ------------------------------------------------------------------
+    {
+      const userBUid = 'otherUserUid789';
+      const userBToken = await signer.signToken({ uid: userBUid, email: 'userb@legpicker.test' });
+      const userBLog = {
+        ...syncLogs[2], // same id 'log-book-mismatch' and same eid '401800001'
+        bookmaker: 'Ladbrokes',
+        bookmakerKey: 'ladbrokes_au',
+        placedBetId: 99999,
+      };
+      const { ctx, drain } = makeCtx();
+      const resB = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userBToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ watchedGames: [], shadowLogs: [userBLog] }),
+        }),
+        baseEnv,
+        ctx
+      );
+      await drain();
+      assert.equal(resB.status, 200);
+      const bodyB = (await resB.json()) as {
+        updatedShadowLogs: Array<{ id: string; closingPrice: number; closingMatchType: string }>;
+      };
+      assert.equal(bodyB.updatedShadowLogs.length, 1);
+      assert.equal(bodyB.updatedShadowLogs[0].closingPrice, 2.2, 'User B on Ladbrokes gets 2.2 closing price');
+      assert.equal(bodyB.updatedShadowLogs[0].closingMatchType, 'exact_same_book');
+
+      // User A's row with the SAME client ID remains completely untouched
+      const userARow = JSON.parse(
+        String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-book-mismatch`)!.payload_json)
+      );
+      assert.equal(userARow.closingMatchType, 'bookmaker_mismatch');
+      assert.equal(userARow.placedBetId ?? null, null);
+
+      // Non-admin User B metrics do not include User A's watched games
+      const metricsResB = await freshWorker.fetch(
+        new Request('https://legpicker.test/api/metrics/api-calls', {
+          headers: { Authorization: `Bearer ${userBToken}` },
+        }),
+        baseEnv,
+        makeCtx().ctx
+      );
+      assert.equal(metricsResB.status, 200);
+      const metricsJsonB = (await metricsResB.json()) as {
+        dailyOddsBudget: { watchedGamesCount: number; failureReasons: unknown[] };
+      };
+      assert.equal(metricsJsonB.dailyOddsBudget.watchedGamesCount, 0);
+      assert.equal(metricsJsonB.dailyOddsBudget.failureReasons.length, 0);
+    }
+
+    const allLogsJoined = loggedLines.join('\n');
+    assert.ok(!allLogsJoined.includes(PERSONAL_ODDS_KEY), 'Logs must never contain Odds API key');
+    assert.ok(!allLogsJoined.includes(USER_REFRESH_TOKEN), 'Logs must never contain refresh token');
+    assert.ok(!allLogsJoined.includes(userToken), 'Logs must never contain user ID token');
+
+    origConsoleLog(
+      `ALL WORKER CLOSING ODDS TESTS PASSED (scoreboard=${espnScoreboardCalls}, tokenRefreshes=${secureTokenCalls}, firestoreReads=${firestoreProfileReads}, oddsDetailCalls=${oddsDetailCalls.length}, edgeCacheEntries=${cacheStore.size})`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = origConsoleError;
+    console.log = origConsoleLog;
+    console.warn = origConsoleWarn;
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

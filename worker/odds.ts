@@ -571,3 +571,79 @@ export async function fetchLiveOddsWorker(
     updatedAt,
   };
 }
+
+export async function fetchFreshEventOddsForClosingWorker(params: {
+  home: string;
+  away: string;
+  markets: AllowedOddsMarket[];
+  resolvedKey: {
+    apiKey: string;
+    keyId: string;
+    keyScope: 'personal' | 'shared';
+    keyLast4: string | null;
+  };
+  cachedEvents?: OddsEventItem[] | null;
+  onSubrequest?: (count?: number) => void;
+}): Promise<{
+  bookmakers: Bookmaker[];
+  creditsUsed: number;
+  quota: OddsQuotaInfo;
+  events: OddsEventItem[];
+}> {
+  const { home, away, markets, resolvedKey, cachedEvents, onSubrequest } = params;
+  const now = Date.now();
+  const normHome = normalizeTeamName(home);
+  const normAway = normalizeTeamName(away);
+
+  let events = cachedEvents || null;
+  if (!events) {
+    const eventsCacheUrl = 'https://cache.legpicker.internal/odds-events-nba';
+    const eventsDoc = await readCacheJson<{ events: OddsEventItem[]; updatedAt: number }>(eventsCacheUrl);
+    if (eventsDoc && now - eventsDoc.updatedAt < ODDS_TTL_SECONDS * 1000 && Array.isArray(eventsDoc.events)) {
+      events = eventsDoc.events;
+    } else {
+      onSubrequest?.(1);
+      const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>(
+        `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
+        0,
+        resolvedKey.keyId,
+        resolvedKey.keyScope,
+        resolvedKey.keyLast4
+      );
+      events = eventsRes.data;
+      await writeCacheJson(
+        eventsCacheUrl,
+        { events, updatedAt: Date.now() },
+        ODDS_TTL_SECONDS
+      );
+    }
+  }
+
+  const matched = events.find((e) => {
+    const h = normalizeTeamName(e.home_team);
+    const a = normalizeTeamName(e.away_team);
+    return (h === normHome && a === normAway) || (h === normAway && a === normHome);
+  });
+  if (!matched) {
+    const quota = await getQuotaForKeyWorker(resolvedKey.keyId, resolvedKey.keyScope, resolvedKey.keyLast4);
+    throw new OddsWorkerError(502, `Game '${away} @ ${home}' not found in Odds API NBA feed`, quota);
+  }
+
+  onSubrequest?.(1);
+  const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>(
+    `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${markets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
+    markets.length,
+    resolvedKey.keyId,
+    resolvedKey.keyScope,
+    resolvedKey.keyLast4
+  );
+
+  return {
+    bookmakers: oddsRes.data.bookmakers || [],
+    creditsUsed: oddsRes.cost,
+    quota: oddsRes.quota,
+    events,
+  };
+}
+
+export { hashKeyId, parseConfiguredOddsKeys };

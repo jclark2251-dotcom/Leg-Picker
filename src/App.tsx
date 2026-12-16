@@ -49,6 +49,7 @@ import {
   fetchEventOdds,
   fetchOddsServerStatus,
   removeUserOddsApiKey,
+  resetClosingSyncSession,
   saveUserOddsApiKey,
   syncClosingPricesForEvents,
   syncWatchGamesAndShadowLogs,
@@ -531,7 +532,7 @@ export default function App() {
               return cb;
             });
             setBetsAndRef(reconciled);
-            void syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGame);
+            void syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGame, eventsRef.current);
           },
           (err) => setCloudError(err)
         );
@@ -653,6 +654,7 @@ export default function App() {
         setPushTestScheduledFor(null);
       }
       await signOutUser();
+      resetClosingSyncSession();
       setAppLocked(false);
       setAuthOpen(false);
       setSyncMsg(
@@ -804,6 +806,15 @@ export default function App() {
   const [gamesLoading, setGamesLoading] = useState<boolean>(true);
   const [todayGames, setTodayGames] = useState<GameEvent[] | null>(null);
   const [todayGamesLoading, setTodayGamesLoading] = useState<boolean>(true);
+  const eventsRef = useRef<GameEvent[]>([]);
+  useEffect(() => {
+    const merged = new Map<string, GameEvent>();
+    for (const g of games) merged.set(g.id, g);
+    for (const g of todayGames || []) {
+      if (!merged.has(g.id)) merged.set(g.id, g);
+    }
+    eventsRef.current = Array.from(merged.values());
+  }, [games, todayGames]);
 
   const loadGames = useCallback(
     async (targetDay: string, forceRefresh = false) => {
@@ -1429,7 +1440,7 @@ export default function App() {
           recordShadowLogs(shadowEntries);
           refreshShadowLogs();
           const mergedTeamsMap = curGame.eid ? { ...teamsByGame, [curGame.eid]: teams } : teamsByGame;
-          void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), mergedTeamsMap).then(() =>
+          void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), mergedTeamsMap, eventsRef.current).then(() =>
             refreshShadowLogs()
           );
         }
@@ -1632,7 +1643,7 @@ export default function App() {
       const activeBk = bks[idx];
       setCands(nextCands);
       syncPickedAndShadowOdds(nextCands, activeBk.title, activeBk.key);
-      void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+      void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
         refreshShadowLogs()
       );
       const creditNote = !anyFreshFetch
@@ -1673,7 +1684,7 @@ export default function App() {
     const { nextCands, pricedCount } = applyBookmakerPrices(cands, bookmakers[idx]);
     setCands(nextCands);
     syncPickedAndShadowOdds(nextCands, bookmakers[idx].title, bookmakers[idx].key);
-    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     setOddsMsg(`${pricedCount} of ${nextCands.length} legs priced by ${bookmakers[idx].title}. Type any missing odds by hand.`);
@@ -1748,7 +1759,7 @@ export default function App() {
     setSlipBuildSummary(result.summary);
     recordShadowBuildOutcome(result.evaluations, result.multis, buildTs);
     refreshShadowLogs();
-    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).then(() =>
+    void syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     setSlipOpen(true);
@@ -1925,7 +1936,7 @@ export default function App() {
     persistBetsState(updated, [bet]);
     recordShadowBetPlaced(bet, curGame.eid);
     refreshShadowLogs();
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame).then(() =>
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     if (m.manual) {
@@ -1955,7 +1966,7 @@ export default function App() {
     persistBetsState(updated, created);
     created.forEach((b) => recordShadowBetPlaced(b, curGame.eid));
     refreshShadowLogs();
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame).then(() =>
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     setSlipOpen(false);
@@ -1988,7 +1999,7 @@ export default function App() {
       if (settledShadowEids.length > 0) {
         await syncClosingPricesForEvents(settledShadowEids).catch(() => {});
         refreshShadowLogs();
-        await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame);
+        await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame, eventsRef.current);
         refreshShadowLogs();
       }
       return settledShadowEids.length;
@@ -2224,7 +2235,7 @@ export default function App() {
         const eidsArr = Array.from(settledEids);
         void syncClosingPricesForEvents(eidsArr).then(() => {
           refreshShadowLogs();
-          return syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame).then(() =>
+          return syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
             refreshShadowLogs()
           );
         });
@@ -2401,7 +2412,7 @@ export default function App() {
         if (settledShadowEids.length > 0) {
           await syncClosingPricesForEvents(settledShadowEids).catch(() => {});
           refreshShadowLogs();
-          await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).catch(
+          await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame, eventsRef.current).catch(
             () => {}
           );
           refreshShadowLogs();
