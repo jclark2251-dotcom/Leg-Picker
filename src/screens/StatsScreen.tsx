@@ -17,7 +17,9 @@ import {
   MIN_RELIABLE_SAMPLE,
 } from '../lib/performanceAnalytics';
 import { getStartingBankroll } from '../lib/storage';
+import type { GameDaySyncReport } from '../lib/gameDaySync';
 import { BankrollChart } from '../components/BankrollChart';
+import { GameDaySyncPanel } from '../components/GameDaySyncPanel';
 
 interface StatsScreenProps {
   bets: SavedBet[];
@@ -25,6 +27,12 @@ interface StatsScreenProps {
   apiMetrics?: ApiMetricsSnapshot | null;
   isDark?: boolean;
   onExportShadowLog?: () => void;
+  syncReport?: GameDaySyncReport;
+  syncDay?: string;
+  onSelectSyncDay?: (day: string) => void;
+  syncingDayData?: boolean;
+  settling?: boolean;
+  onRecheckSyncDay?: () => void;
 }
 
 interface AggStat {
@@ -56,8 +64,14 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
   apiMetrics,
   isDark,
   onExportShadowLog,
+  syncReport,
+  syncDay,
+  onSelectSyncDay,
+  syncingDayData = false,
+  settling = false,
+  onRecheckSyncDay,
 }) => {
-  const [viewMode, setViewMode] = useState<'placed' | 'shadow'>('placed');
+  const [viewMode, setViewMode] = useState<'placed' | 'shadow' | 'sync'>('placed');
   const [range, setRange] = useState<AnalyticsDateFilter>('all');
 
   const settledBets = useMemo(() => getSettledSorted(bets), [bets]);
@@ -196,33 +210,82 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
     </div>
   );
 
+  const syncDotClass = !syncReport
+    ? 'bg-slate-400'
+    : syncReport.overallStatus === 'complete'
+      ? 'bg-emerald-500'
+      : syncReport.overallStatus === 'sync_error'
+        ? 'bg-rose-500'
+        : syncReport.overallStatus === 'games_in_progress'
+          ? 'bg-sky-500'
+          : syncReport.overallStatus === 'games_scheduled'
+            ? 'bg-slate-400'
+            : 'bg-amber-500';
+
   const topControlsBar = (
-    <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-2.5 flex items-center justify-between gap-2 flex-wrap">
-      <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-xl p-1 gap-1 border border-slate-200 dark:border-slate-800">
-        <button
-          type="button"
-          onClick={() => setViewMode('placed')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-            viewMode === 'placed'
-              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
-              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          Placed Bets ({actualReport.multisPlaced})
-        </button>
-        <button
-          type="button"
-          onClick={() => setViewMode('shadow')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-            viewMode === 'shadow'
-              ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
-              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          Shadow Log ({shadowReport.totalSelections})
-        </button>
+    <div className="space-y-2">
+      <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-2.5 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex bg-[#f4f5f8] dark:bg-[#0b0e14] rounded-xl p-1 gap-1 border border-slate-200 dark:border-slate-800 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setViewMode('placed')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+              viewMode === 'placed'
+                ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            Placed Bets ({actualReport.multisPlaced})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('shadow')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+              viewMode === 'shadow'
+                ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            Shadow Log ({shadowReport.totalSelections})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('sync')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5 ${
+              viewMode === 'sync'
+                ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <span className={`w-2 h-2 rounded-full ${syncDotClass}`} />
+            <span>Game Day Sync</span>
+          </button>
+        </div>
+        {viewMode !== 'sync' && rangeFilterButtons}
       </div>
-      {rangeFilterButtons}
+
+      {viewMode !== 'sync' && syncReport && (
+        <button
+          type="button"
+          onClick={() => setViewMode('sync')}
+          className="w-full rounded-xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 text-left hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
+            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+              {syncReport.day}: {syncReport.overallLabel}
+            </span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 truncate hidden sm:inline">
+              · {syncReport.summary.gamesCompleted}/{syncReport.summary.totalGamesScheduled} games final ·{' '}
+              {syncReport.summary.settledShadowSelections}/{syncReport.summary.totalShadowSelections} shadow ·{' '}
+              {syncReport.summary.actualBetsSettled}/{syncReport.summary.actualBetsTotal} bets
+            </span>
+          </div>
+          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+            Inspect →
+          </span>
+        </button>
+      )}
     </div>
   );
 
@@ -818,6 +881,23 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
       )}
     </div>
   );
+
+  if (viewMode === 'sync' && syncReport && syncDay && onSelectSyncDay && onRecheckSyncDay) {
+    return (
+      <div className="space-y-3">
+        {topControlsBar}
+        <GameDaySyncPanel
+          selectedDay={syncDay}
+          onSelectDay={onSelectSyncDay}
+          report={syncReport}
+          syncing={syncingDayData}
+          settling={settling}
+          onRecheckNow={onRecheckSyncDay}
+          isDark={resolvedDark}
+        />
+      </div>
+    );
+  }
 
   if (viewMode === 'shadow') {
     return (

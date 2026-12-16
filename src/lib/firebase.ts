@@ -43,6 +43,7 @@ import type {
   TeamDayDoc,
   ThemeMode,
 } from '../types';
+import { hasConfirmedBoxscoreStats } from './shadowLog';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -729,7 +730,7 @@ export async function getFirestoreBoxscore(eid: string): Promise<CachedBoxscoreD
 }
 
 export async function saveFirestoreBoxscore(data: CachedBoxscoreDoc): Promise<void> {
-  if (!auth.currentUser || !data.done) return;
+  if (!auth.currentUser || !hasConfirmedBoxscoreStats(data)) return;
   const eid = String(data.eid || '').slice(0, 40);
   if (!/^[a-zA-Z0-9_\-]{1,40}$/.test(eid)) return;
   try {

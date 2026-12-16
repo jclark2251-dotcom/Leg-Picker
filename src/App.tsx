@@ -79,6 +79,7 @@ import {
   settleShadowLogs,
   updateShadowLogOdds,
 } from './lib/shadowLog';
+import { evaluateGameDaySync } from './lib/gameDaySync';
 import {
   clampMaxLegs,
   getAllBetsRaw,
@@ -1002,7 +1003,17 @@ export default function App() {
   const [liveBoxes, setLiveBoxes] = useState<Record<string, BoxScoreResult>>({});
   const liveBoxesRef = useRef<Record<string, BoxScoreResult>>({});
   const [settling, setSettling] = useState<boolean>(false);
+  const settlingRef = useRef<boolean>(false);
   const triedAutoSettle = useRef<Set<string>>(new Set());
+
+  // Game Completion & Data Sync Verification State
+  const [syncCheckDay, setSyncCheckDay] = useState<string>(() => auDay(new Date()));
+  const [syncDayGames, setSyncDayGames] = useState<Record<string, GameEvent[]>>({});
+  const [syncDayLoading, setSyncDayLoading] = useState<boolean>(false);
+  const [syncDayErrorByDay, setSyncDayErrorByDay] = useState<Record<string, string | null>>({});
+  const [syncBoxErrorsByEid, setSyncBoxErrorsByEid] = useState<Record<string, string | undefined>>({});
+  const [lastSyncAtByDay, setLastSyncAtByDay] = useState<Record<string, number>>({});
+  const syncCheckInFlightRef = useRef<Set<string>>(new Set());
 
   const navigate = useCallback((next: Stage) => {
     setStage(next);
@@ -2010,6 +2021,7 @@ export default function App() {
   }, [appLocked, authReady, authUser, settleOverduePendingShadowLogs]);
 
   const handleSettle = useCallback(async () => {
+    if (settlingRef.current) return;
     const currentAll = allBetsRef.current;
     const pend = currentAll.filter((x) => !x.del && x.status === 'pending');
     const overdueShadow = getOverduePendingShadowEids(4);
@@ -2017,8 +2029,10 @@ export default function App() {
       setSyncMsg('No pending bets or overdue shadow games to check.');
       return;
     }
+    settlingRef.current = true;
     setSettling(true);
     setSyncMsg('Checking results…');
+    try {
     const cache: Record<string, BoxScoreResult> = {};
     let won = 0;
     let lost = 0;
@@ -2204,36 +2218,39 @@ export default function App() {
       persistBetsState(mergedAll, reconciledChanged);
     }
 
-    const overdueShadowSettledCount = await settleOverduePendingShadowLogs(checkedEids);
-    setSettling(false);
+      const overdueShadowSettledCount = await settleOverduePendingShadowLogs(checkedEids);
 
-    if (settledEids.size > 0) {
-      const eidsArr = Array.from(settledEids);
-      void syncClosingPricesForEvents(eidsArr).then(() => {
+      if (settledEids.size > 0) {
+        const eidsArr = Array.from(settledEids);
+        void syncClosingPricesForEvents(eidsArr).then(() => {
+          refreshShadowLogs();
+          return syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame).then(() =>
+            refreshShadowLogs()
+          );
+        });
+      } else {
         refreshShadowLogs();
-        return syncWatchGamesAndShadowLogs(updatedAll, getAllShadowLogs(), teamsByGame).then(() =>
-          refreshShadowLogs()
-        );
-      });
-    } else {
-      refreshShadowLogs();
-    }
+      }
 
-    const parts: string[] = [];
-    if (won || lost || voided)
-      parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
-    if (overdueShadowSettledCount > 0) {
-      parts.push(`Settled overdue shadow logs for ${overdueShadowSettledCount} game${overdueShadowSettledCount > 1 ? 's' : ''}.`);
+      const parts: string[] = [];
+      if (won || lost || voided)
+        parts.push(`Settled ${won + lost + voided}: ${won} won, ${lost} lost${voided ? `, ${voided} void` : ''}.`);
+      if (overdueShadowSettledCount > 0) {
+        parts.push(`Settled overdue shadow logs for ${overdueShadowSettledCount} game${overdueShadowSettledCount > 1 ? 's' : ''}.`);
+      }
+      if (notFinal) parts.push(`${notFinal} bet${notFinal > 1 ? 's are' : ' is'} waiting for the game to finish.`);
+      if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won, Lost, or Void.`);
+      if (failed) parts.push(`${failed} could not be read from ESPN. See the debug log.`);
+      if (updatedAll.some((x) => !x.del && x.legs.some((l) => l.res === 'void') && x.status === 'won')) {
+        parts.push('Multis with voided legs were automatically recalculated under Sportsbet rules.');
+      }
+      setSyncMsg(parts.join(' ') || 'Nothing changed.');
+      void syncNow(true);
+      void refreshApiMetrics();
+    } finally {
+      settlingRef.current = false;
+      setSettling(false);
     }
-    if (notFinal) parts.push(`${notFinal} bet${notFinal > 1 ? 's are' : ' is'} waiting for the game to finish.`);
-    if (noId) parts.push(`${noId} older bet${noId > 1 ? 's' : ''} cannot be checked automatically. Tap Won, Lost, or Void.`);
-    if (failed) parts.push(`${failed} could not be read from ESPN. See the debug log.`);
-    if (updatedAll.some((x) => !x.del && x.legs.some((l) => l.res === 'void') && x.status === 'won')) {
-      parts.push('Multis with voided legs were automatically recalculated under Sportsbet rules.');
-    }
-    setSyncMsg(parts.join(' ') || 'Nothing changed.');
-    void syncNow(true);
-    void refreshApiMetrics();
   }, [
     addLog,
     notifyBetLostState,
@@ -2249,6 +2266,185 @@ export default function App() {
     showToast,
     syncNow,
     teamsByGame,
+  ]);
+
+  const gameDaySyncReport = useMemo(
+    () =>
+      evaluateGameDaySync({
+        day: syncCheckDay,
+        games:
+          syncDayGames[syncCheckDay] ??
+          (syncCheckDay === auDay(new Date()) && todayGames ? todayGames : []),
+        boxscoresByEid: liveBoxes,
+        shadowLogs,
+        bets: activeBets,
+        syncingData: syncDayLoading,
+        settlingBets: settling,
+        syncError: syncDayErrorByDay[syncCheckDay] ?? null,
+        boxscoreErrorsByEid: syncBoxErrorsByEid,
+        lastSuccessfulSyncAt: lastSyncAtByDay[syncCheckDay] ?? null,
+      }),
+    [
+      activeBets,
+      lastSyncAtByDay,
+      liveBoxes,
+      settling,
+      shadowLogs,
+      syncBoxErrorsByEid,
+      syncCheckDay,
+      syncDayErrorByDay,
+      syncDayGames,
+      syncDayLoading,
+      todayGames,
+    ]
+  );
+
+  const runGameDaySyncCheck = useCallback(
+    async (targetDay: string, options?: { forceRefresh?: boolean }) => {
+      if (syncCheckInFlightRef.current.has(targetDay)) return;
+      syncCheckInFlightRef.current.add(targetDay);
+      setSyncDayLoading(true);
+      setSyncDayErrorByDay((prev) => ({ ...prev, [targetDay]: null }));
+
+      try {
+        const dayEvents = await getGamesWithCache(targetDay, {
+          forceRefresh: options?.forceRefresh,
+          onCached: (cached) => {
+            setSyncDayGames((prev) => ({ ...prev, [targetDay]: cached }));
+          },
+        });
+        setSyncDayGames((prev) => ({ ...prev, [targetDay]: dayEvents }));
+        if (targetDay === auDay(new Date())) {
+          setTodayGames(dayEvents);
+        }
+
+        const currentShadows = getAllShadowLogs();
+        const currentBets = allBetsRef.current.filter((b) => !b.del);
+        const touchedEids = new Set<string>();
+        currentShadows.forEach((s) => {
+          if (s.eid) touchedEids.add(s.eid);
+        });
+        currentBets.forEach((b) => {
+          if (b.eid) touchedEids.add(b.eid);
+          b.legs.forEach((l) => {
+            if (l.eid) touchedEids.add(l.eid);
+          });
+        });
+
+        const nowMs = Date.now();
+        const eidsToCheck = dayEvents
+          .filter((ev) => {
+            const startMs = Date.parse(ev.date);
+            const hasStarted = Number.isFinite(startMs) && startMs <= nowMs + 5 * 60_000;
+            return ev.completed || ev.live || hasStarted || touchedEids.has(ev.id);
+          })
+          .map((ev) => ev.id);
+
+        const nextBoxes: Record<string, BoxScoreResult> = {};
+        const boxErrors: Record<string, string | undefined> = {};
+
+        await Promise.all(
+          eidsToCheck.map(async (eid) => {
+            const cachedBox = liveBoxesRef.current[eid];
+            const alreadyConfirmed = hasConfirmedBoxscoreStats(cachedBox);
+            if (alreadyConfirmed && !options?.forceRefresh) {
+              nextBoxes[eid] = cachedBox;
+              boxErrors[eid] = undefined;
+              return;
+            }
+            try {
+              const bx = await getBoxscoreWithCache(eid, {
+                forceRefresh: Boolean(options?.forceRefresh && !alreadyConfirmed),
+              });
+              nextBoxes[eid] = bx;
+              boxErrors[eid] = undefined;
+            } catch (e) {
+              const msg = (e as Error)?.message || 'Boxscore request failed';
+              boxErrors[eid] = msg;
+              addLog(`Game sync boxscore failed (${eid}): ${msg}`);
+            }
+          })
+        );
+
+        const mergedBoxes = { ...liveBoxesRef.current, ...nextBoxes };
+        liveBoxesRef.current = mergedBoxes;
+        setLiveBoxes(mergedBoxes);
+        setSyncBoxErrorsByEid((prev) => ({ ...prev, ...boxErrors }));
+
+        // Settle shadow logs and pending placed bets once final player statistics are confirmed
+        const settledShadowEids: string[] = [];
+        let hasPendingPlacedBetOnConfirmedGame = false;
+        const confirmedDayEids = new Set<string>();
+
+        for (const eid of eidsToCheck) {
+          const bx = mergedBoxes[eid];
+          if (!hasConfirmedBoxscoreStats(bx)) continue;
+          confirmedDayEids.add(eid);
+          const changedCount = settleShadowLogs(eid, bx);
+          if (changedCount > 0) {
+            settledShadowEids.push(eid);
+          }
+        }
+
+        if (confirmedDayEids.size > 0) {
+          hasPendingPlacedBetOnConfirmedGame = currentBets.some(
+            (b) =>
+              b.status === 'pending' &&
+              ((b.eid && confirmedDayEids.has(b.eid)) ||
+                b.legs.some((l) => {
+                  const legEid = l.eid || b.eid || '';
+                  return Boolean(legEid && confirmedDayEids.has(legEid));
+                }))
+          );
+        }
+
+        if (settledShadowEids.length > 0) {
+          await syncClosingPricesForEvents(settledShadowEids).catch(() => {});
+          refreshShadowLogs();
+          await syncWatchGamesAndShadowLogs(allBetsRef.current, getAllShadowLogs(), teamsByGame).catch(
+            () => {}
+          );
+          refreshShadowLogs();
+        } else {
+          refreshShadowLogs();
+        }
+
+        if (hasPendingPlacedBetOnConfirmedGame) {
+          await handleSettle();
+        }
+
+        const hasAnyBoxError = Object.values(boxErrors).some(Boolean);
+        if (!hasAnyBoxError) {
+          setLastSyncAtByDay((prev) => ({ ...prev, [targetDay]: Date.now() }));
+        }
+        void refreshApiMetrics();
+      } catch (e) {
+        const msg = (e as Error)?.message || 'Failed to retrieve scoreboard from ESPN';
+        setSyncDayErrorByDay((prev) => ({ ...prev, [targetDay]: msg }));
+        addLog(`Game day sync failed (${targetDay}): ${msg}`);
+      } finally {
+        syncCheckInFlightRef.current.delete(targetDay);
+        setSyncDayLoading(false);
+      }
+    },
+    [addLog, handleSettle, refreshApiMetrics, refreshShadowLogs, teamsByGame]
+  );
+
+  useEffect(() => {
+    if (stage !== 4 || betsView !== 'stats') return;
+    if (authUser && appLocked) return;
+    if (syncDayGames[syncCheckDay] !== undefined) return;
+    if (syncDayErrorByDay[syncCheckDay]) return;
+    void runGameDaySyncCheck(syncCheckDay);
+  }, [
+    appLocked,
+    authUser,
+    betsView,
+    runGameDaySyncCheck,
+    stage,
+    syncCheckDay,
+    syncDayErrorByDay,
+    syncDayGames,
   ]);
 
   const refreshLive = useCallback(async () => {
@@ -2270,114 +2466,137 @@ export default function App() {
         pendBets.flatMap((x) => [x.eid, ...x.legs.map((l) => l.eid)]).filter((id): id is string => Boolean(id))
       ),
     ];
-    if (!ids.length) return;
 
-    const nextBoxes: Record<string, BoxScoreResult> = {};
-    await Promise.all(
-      ids.map(async (id) => {
-        try {
-          nextBoxes[id] = await getBoxscoreWithCache(id);
-        } catch (e) {
-          addLog(`Live failed: ${(e as Error).message}`);
-        }
-      })
-    );
+    if (ids.length > 0) {
+      const nextBoxes: Record<string, BoxScoreResult> = {};
+      await Promise.all(
+        ids.map(async (id) => {
+          try {
+            nextBoxes[id] = await getBoxscoreWithCache(id);
+          } catch (e) {
+            addLog(`Live failed: ${(e as Error).message}`);
+          }
+        })
+      );
 
-    const merged = { ...liveBoxesRef.current, ...nextBoxes };
-    liveBoxesRef.current = merged;
-    setLiveBoxes(merged);
+      const merged = { ...liveBoxesRef.current, ...nextBoxes };
+      liveBoxesRef.current = merged;
+      setLiveBoxes(merged);
 
-    // Check live leg & all-hit alerts outside state updater
-    pendBets.forEach((x) => {
-      let hit = 0;
-      let startedCount = 0;
-      const activeLegs = x.legs.filter((l) => l.res !== 'void');
-      const allLegsDone =
-        x.legs.length > 0 &&
-        x.legs.every((l) => {
+      // Check live leg & all-hit alerts outside state updater
+      pendBets.forEach((x) => {
+        let hit = 0;
+        let startedCount = 0;
+        const activeLegs = x.legs.filter((l) => l.res !== 'void');
+        const allLegsDone =
+          x.legs.length > 0 &&
+          x.legs.every((l) => {
+            const legEid = l.eid || x.eid;
+            return Boolean(legEid && merged[legEid]?.done);
+          });
+
+        x.legs.forEach((l, i) => {
+          if (l.res === 'void') return;
           const legEid = l.eid || x.eid;
-          return Boolean(legEid && merged[legEid]?.done);
+          const lv = legEid ? merged[legEid] : undefined;
+          if (!lv || lv.state === 'pre') return;
+          startedCount++;
+          const a = lv.m[l.pid];
+          if (a && !a.dnp && a[l.stat] >= l.line) {
+            hit++;
+            const legGame = l.game || x.game;
+            triggerAlert(
+              `${x.id}|${i}`,
+              'Leg hit ✅',
+              `${l.name} ${l.stat} ${l.line}+ (now ${a[l.stat]})`,
+              'ok',
+              showBanner,
+              {
+                enabled: notifyTargetReachedState,
+                useWebPush: pushSubscribed && pushServerConfigured,
+                dispatchPush: () =>
+                  sendAppPushNotification({
+                    type: 'target',
+                    title: 'Target reached ✅',
+                    body: `${l.name} reached ${l.line}+ ${l.stat} (now ${a[l.stat]}) in ${legGame}.`,
+                    url: `/?tab=bets&betId=${x.id}&pid=${encodeURIComponent(l.pid)}&type=target`,
+                    tag: `target-${x.id}-${i}-${l.pid}`,
+                    dedupeKey: `target|${x.id}|${i}|${l.pid}|${l.stat}|${l.line}`,
+                    betId: x.id,
+                    pid: l.pid,
+                    eid: legEid,
+                  }),
+              }
+            );
+          }
         });
 
-      x.legs.forEach((l, i) => {
-        if (l.res === 'void') return;
-        const legEid = l.eid || x.eid;
-        const lv = legEid ? merged[legEid] : undefined;
-        if (!lv || lv.state === 'pre') return;
-        startedCount++;
-        const a = lv.m[l.pid];
-        if (a && !a.dnp && a[l.stat] >= l.line) {
-          hit++;
-          const legGame = l.game || x.game;
+        if (!allLegsDone && startedCount > 0 && activeLegs.length > 0 && hit === activeLegs.length) {
           triggerAlert(
-            `${x.id}|${i}`,
-            'Leg hit ✅',
-            `${l.name} ${l.stat} ${l.line}+ (now ${a[l.stat]})`,
+            `${x.id}|all`,
+            'Every leg has hit 🎉',
+            `${x.game} is looking good. Waiting for the final buzzer.`,
             'ok',
             showBanner,
             {
-              enabled: notifyTargetReachedState,
+              enabled: notifyAllLegsHitState,
               useWebPush: pushSubscribed && pushServerConfigured,
               dispatchPush: () =>
                 sendAppPushNotification({
-                  type: 'target',
-                  title: 'Target reached ✅',
-                  body: `${l.name} reached ${l.line}+ ${l.stat} (now ${a[l.stat]}) in ${legGame}.`,
-                  url: `/?tab=bets&betId=${x.id}&pid=${encodeURIComponent(l.pid)}&type=target`,
-                  tag: `target-${x.id}-${i}-${l.pid}`,
-                  dedupeKey: `target|${x.id}|${i}|${l.pid}|${l.stat}|${l.line}`,
+                  type: 'all_hit',
+                  title: 'Every leg has hit 🎉',
+                  body: `${x.game} is looking good. Waiting for the final buzzer.`,
+                  url: `/?tab=bets&betId=${x.id}&type=all_hit`,
+                  tag: `allhit-${x.id}`,
+                  dedupeKey: `allhit|${x.id}`,
                   betId: x.id,
-                  pid: l.pid,
-                  eid: legEid,
+                  eid: x.eid,
+                  renotify: true,
                 }),
             }
           );
         }
       });
 
-      if (!allLegsDone && startedCount > 0 && activeLegs.length > 0 && hit === activeLegs.length) {
-        triggerAlert(
-          `${x.id}|all`,
-          'Every leg has hit 🎉',
-          `${x.game} is looking good. Waiting for the final buzzer.`,
-          'ok',
-          showBanner,
-          {
-            enabled: notifyAllLegsHitState,
-            useWebPush: pushSubscribed && pushServerConfigured,
-            dispatchPush: () =>
-              sendAppPushNotification({
-                type: 'all_hit',
-                title: 'Every leg has hit 🎉',
-                body: `${x.game} is looking good. Waiting for the final buzzer.`,
-                url: `/?tab=bets&betId=${x.id}&type=all_hit`,
-                tag: `allhit-${x.id}`,
-                dedupeKey: `allhit|${x.id}`,
-                betId: x.id,
-                eid: x.eid,
-                renotify: true,
-              }),
-          }
-        );
+      const todo = ids.filter((id) => hasConfirmedBoxscoreStats(nextBoxes[id]) && !triedAutoSettle.current.has(id));
+      if (todo.length) {
+        todo.forEach((id) => triedAutoSettle.current.add(id));
+        await handleSettle();
       }
-    });
+    }
 
-    const todo = ids.filter((id) => hasConfirmedBoxscoreStats(nextBoxes[id]) && !triedAutoSettle.current.has(id));
-    if (todo.length) {
-      todo.forEach((id) => triedAutoSettle.current.add(id));
-      await handleSettle();
+    // Reuse this same 45s loop to recheck Stats Game Day Sync when incomplete
+    if (stage === 4 && betsView === 'stats' && gameDaySyncReport.overallStatus !== 'complete') {
+      const hasStartedOrActiveOrPending =
+        gameDaySyncReport.summary.gamesInProgress > 0 ||
+        gameDaySyncReport.summary.gamesAwaitingFinalResults > 0 ||
+        gameDaySyncReport.summary.pendingShadowSelections > 0 ||
+        gameDaySyncReport.summary.actualBetsPending > 0 ||
+        gameDaySyncReport.games.some((g) => {
+          const t = Date.parse(g.startIso);
+          return Number.isFinite(t) && t <= now;
+        }) ||
+        gameDaySyncReport.summary.lastSuccessfulSyncAt == null;
+
+      if (hasStartedOrActiveOrPending) {
+        void runGameDaySyncCheck(syncCheckDay);
+      }
     }
   }, [
     addLog,
     appLocked,
     authUser,
+    betsView,
+    gameDaySyncReport,
     handleSettle,
     notifyAllLegsHitState,
     notifyTargetReachedState,
     pushServerConfigured,
     pushSubscribed,
+    runGameDaySyncCheck,
     showBanner,
     stage,
+    syncCheckDay,
   ]);
 
   useEffect(() => {
@@ -2486,6 +2705,7 @@ export default function App() {
       if (t === 'stats') {
         refreshShadowLogs();
         void refreshApiMetrics();
+        void runGameDaySyncCheck(syncCheckDay);
         const recentEids = Array.from(
           new Set(
             getAllShadowLogs()
@@ -3036,6 +3256,15 @@ export default function App() {
             apiMetrics={apiMetrics}
             isDark={isDark}
             onExportShadowLog={() => downloadShadowLogCsv()}
+            syncReport={gameDaySyncReport}
+            syncDay={syncCheckDay}
+            onSelectSyncDay={(nextDay) => {
+              setSyncCheckDay(nextDay);
+              void runGameDaySyncCheck(nextDay);
+            }}
+            syncingDayData={syncDayLoading}
+            settling={settling}
+            onRecheckSyncDay={() => void runGameDaySyncCheck(syncCheckDay, { forceRefresh: true })}
           />
         )}
 

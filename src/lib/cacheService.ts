@@ -33,6 +33,7 @@ import {
   saveFirestoreSchedule,
   saveFirestoreTeamDay,
 } from './firebase';
+import { hasConfirmedBoxscoreStats } from './shadowLog';
 import {
   idbGetBoxscore,
   idbGetClientMetrics,
@@ -279,18 +280,21 @@ export async function getScheduleWithCache(
 }
 
 export async function getBoxscoreWithCache(
-  eid: string
+  eid: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<CachedBoxscoreDoc & { spread?: number | null; fav?: string }> {
-  // 1. IndexedDB finished boxscore (never expires)
+  const forceRefresh = options?.forceRefresh ?? false;
+
+  // 1. IndexedDB finished boxscore with confirmed player stats (never expires)
   const local = await idbGetBoxscore(eid);
-  if (local?.done) {
+  if (local && hasConfirmedBoxscoreStats(local)) {
     void idbIncrementClientCacheHit('espnCached', 1);
     return local;
   }
 
-  // 2. Firestore permanent boxscore (never expires)
+  // 2. Firestore permanent boxscore with confirmed player stats (never expires)
   const fsBox = await getFirestoreBoxscore(eid);
-  if (fsBox?.done) {
+  if (fsBox && hasConfirmedBoxscoreStats(fsBox)) {
     void idbIncrementClientCacheHit('espnCached', 1);
     await idbSaveBoxscore(fsBox);
     return fsBox;
@@ -303,25 +307,31 @@ export async function getBoxscoreWithCache(
       cached: boolean;
       spread?: number | null;
       fav?: string;
-    }>(`/api/cache/boxscore?eid=${encodeURIComponent(eid)}`);
-    if (res.doc.done) {
+    }>(`/api/cache/boxscore?eid=${encodeURIComponent(eid)}${forceRefresh ? '&refresh=1' : ''}`);
+    if (hasConfirmedBoxscoreStats(res.doc)) {
       await idbSaveBoxscore(res.doc);
       void saveFirestoreBoxscore(res.doc);
     }
     return { ...res.doc, spread: res.spread, fav: res.fav };
-  } catch {
-    void idbIncrementClientCacheHit('espnLive', 1);
-    const direct = await fetchBoxscoreDirect(eid);
-    const built: CachedBoxscoreDoc = {
-      eid,
-      ...direct,
-      updatedAt: Date.now(),
-    };
-    if (built.done) {
-      await idbSaveBoxscore(built);
-      void saveFirestoreBoxscore(built);
+  } catch (serverErr) {
+    try {
+      void idbIncrementClientCacheHit('espnLive', 1);
+      const direct = await fetchBoxscoreDirect(eid);
+      const built: CachedBoxscoreDoc = {
+        eid,
+        ...direct,
+        updatedAt: Date.now(),
+      };
+      if (hasConfirmedBoxscoreStats(built)) {
+        await idbSaveBoxscore(built);
+        void saveFirestoreBoxscore(built);
+      }
+      return built;
+    } catch {
+      if (local && local.done) return local;
+      if (fsBox && fsBox.done) return fsBox;
+      throw serverErr;
     }
-    return built;
   }
 }
 
