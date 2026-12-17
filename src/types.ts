@@ -327,7 +327,9 @@ export type OddsKeyResolutionStatus =
   | 'ok'
   | 'delegated_auth_stale'
   | 'firestore_key_lookup_failed'
-  | 'personal_key_missing';
+  | 'personal_key_missing'
+  | 'invalid_key'
+  | 'error';
 
 export type OddsQuotaCacheStatus = 'ok' | 'unavailable';
 

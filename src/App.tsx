@@ -48,6 +48,7 @@ import {
   BASE_MARKET_KEYS,
   fetchEventOdds,
   fetchOddsServerStatus,
+  refreshUserQuota,
   removeUserOddsApiKey,
   resetClosingSyncSession,
   saveUserOddsApiKey,
@@ -317,6 +318,27 @@ export default function App() {
     if (snap.oddsQuota) setOddsQuota(snap.oddsQuota);
     if (typeof snap.isAdmin === 'boolean') setServerIsAdmin(snap.isAdmin);
   }, []);
+
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
+  const [quotaRefreshMsg, setQuotaRefreshMsg] = useState<string | null>(null);
+
+  const handleRefreshQuota = useCallback(async () => {
+    if (refreshingQuota) return;
+    setRefreshingQuota(true);
+    setQuotaRefreshMsg('Checking...');
+    try {
+      const res = await refreshUserQuota();
+      if (res.quota) setOddsQuota(res.quota);
+      await refreshApiMetrics();
+      setQuotaRefreshMsg('Successfully refreshed');
+      setTimeout(() => setQuotaRefreshMsg(null), 3000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setQuotaRefreshMsg(msg);
+    } finally {
+      setRefreshingQuota(false);
+    }
+  }, [refreshingQuota, refreshApiMetrics]);
 
   const getLocalProfileDefaults = useCallback((): UserProfileSettings => {
     const cfg = getSheetConfig();
@@ -3277,6 +3299,9 @@ export default function App() {
             isDark={isDark}
             onExportShadowLog={() => downloadShadowLogCsv()}
             onRefreshApiMetrics={() => void refreshApiMetrics()}
+            refreshingQuota={refreshingQuota}
+            quotaRefreshMsg={quotaRefreshMsg}
+            onRefreshQuota={handleRefreshQuota}
             syncReport={gameDaySyncReport}
             syncDay={syncCheckDay}
             onSelectSyncDay={(nextDay) => {

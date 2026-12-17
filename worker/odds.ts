@@ -637,6 +637,107 @@ export async function clearUserOddsKeyWorker(
   };
 }
 
+export async function refreshUserQuotaWorker(
+  env: WorkerEnv,
+  params: { uid: string; email?: string; idToken: string }
+): Promise<{ quota: OddsQuotaInfo }> {
+  const resolved = await resolveUserOddsKeyWorker(env, params);
+  if (!resolved.apiKey || resolved.keyScope !== 'personal') {
+    const status = resolved.status === 'delegated_auth_stale' ? 401 : resolved.status === 'firestore_key_lookup_failed' ? 503 : 400;
+    throw new OddsWorkerError(
+      status,
+      resolved.errorMessage || 'Personal Odds API key required for quota refresh',
+      mapQuotaRowToInfo(null, {
+        keyScope: resolved.keyScope,
+        keyLast4: resolved.keyLast4,
+        keyStatus: resolved.status,
+        keyError: resolved.errorMessage || 'Personal API key missing',
+        configuredMonthlyLimit: null,
+        quotaUnavailable: false,
+      })
+    );
+  }
+
+  const quotaFreeUrl = `https://api.the-odds-api.com/v4/sports?apiKey=${encodeURIComponent(resolved.apiKey)}`;
+  const res = await fetch(quotaFreeUrl, {
+    headers: { 'User-Agent': 'LegPickerWorker/1.0' },
+  });
+  const nowMs = Date.now();
+
+  const remRaw = res.headers.get('x-requests-remaining');
+  const usedRaw = res.headers.get('x-requests-used');
+  const lastRaw = res.headers.get('x-requests-last');
+  const remNum = remRaw != null && remRaw !== '' ? Number(remRaw) : NaN;
+  const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
+  const lastNum = lastRaw != null && lastRaw !== '' ? Number(lastRaw) : NaN;
+  const configuredLimit = resolveConfiguredMonthlyLimit(env, res.headers);
+
+  let bodyText = '';
+  if (!res.ok) {
+    bodyText = await res.text().catch(() => '');
+  }
+
+  const outOfCredits =
+    !res.ok &&
+    (res.status === 429 ||
+      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
+      (res.status === 401 && remNum === 0));
+  const invalidKey = !res.ok && !outOfCredits && (res.status === 401 || res.status === 403);
+  const errorCode = res.ok
+    ? ''
+    : outOfCredits
+      ? 'OUT_OF_USAGE_CREDITS'
+      : invalidKey
+        ? 'INVALID_KEY'
+        : `HTTP_${res.status}`;
+
+  const d1Write = await upsertQuotaToD1(env.DB, {
+    keyHash: resolved.keyId,
+    requestsRemaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+    requestsUsed: Number.isFinite(usedNum) ? usedNum : null,
+    requestsLast: Number.isFinite(lastNum) || res.ok ? (Number.isFinite(lastNum) ? lastNum : 0) : null,
+    monthlyLimit: configuredLimit,
+    lastCheckedAt: nowMs,
+    lastSuccessAt: res.ok ? nowMs : 0,
+    lastErrorCode: errorCode,
+    updatedAt: nowMs,
+  });
+
+  const quota = mapQuotaRowToInfo(
+    d1Write.row || {
+      key_hash: resolved.keyId,
+      requests_remaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+      requests_used: Number.isFinite(usedNum) ? usedNum : null,
+      requests_last: Number.isFinite(lastNum) || res.ok ? (Number.isFinite(lastNum) ? lastNum : 0) : null,
+      monthly_limit: configuredLimit,
+      last_checked_at: nowMs,
+      last_success_at: res.ok ? nowMs : 0,
+      last_error_code: errorCode,
+      updated_at: nowMs,
+    },
+    {
+      keyScope: 'personal',
+      keyLast4: resolved.keyLast4,
+      keyStatus: res.ok ? 'ok' : invalidKey ? 'invalid_key' : 'error',
+      keyError: res.ok ? null : bodyText ? bodyText.slice(0, 120) : `HTTP ${res.status}`,
+      configuredMonthlyLimit: configuredLimit,
+      quotaUnavailable: !d1Write.ok,
+    }
+  );
+
+  if (!res.ok) {
+    if (outOfCredits) {
+      throw new OddsWorkerError(429, 'Monthly quota exhausted', quota);
+    }
+    if (invalidKey) {
+      throw new OddsWorkerError(401, 'Your personal Odds API key was rejected by The Odds API.', quota);
+    }
+    throw new OddsWorkerError(502, `Quota refresh failed (${res.status})`, quota);
+  }
+
+  return { quota };
+}
+
 export async function fetchLiveOddsWorker(
   env: WorkerEnv,
   params: {

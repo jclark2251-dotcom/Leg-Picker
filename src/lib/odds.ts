@@ -142,6 +142,30 @@ export async function removeUserOddsApiKey(): Promise<{
   };
 }
 
+export async function refreshUserQuota(): Promise<{ quota: OddsQuotaInfo }> {
+  const token = await getFirebaseIdToken();
+  if (!token) {
+    throw new Error('Sign in required to refresh quota.');
+  }
+  const res = await fetch('/api/live/odds/quota/refresh', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    quota?: OddsQuotaInfo;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(payload.error || 'Could not refresh quota.');
+  }
+  if (!payload.quota) {
+    throw new Error('No quota information returned.');
+  }
+  return { quota: payload.quota };
+}
+
 export async function fetchEventOdds(
   teams: TeamInfo[],
   statsNeeded?: StatKey[],

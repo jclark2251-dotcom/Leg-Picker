@@ -3343,6 +3343,65 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/live/odds/quota/refresh', requireAuth, createRateLimiter('odds-refresh', 10, 60_000), async (req: AuthedRequest, res: Response) => {
+    try {
+      const resolved = await resolveUserOddsKey(req);
+      if (!resolved.apiKey || resolved.keyScope !== 'personal') {
+        res.status(401).json({ error: resolved.errorMessage || 'Personal Odds API key required for quota refresh' });
+        return;
+      }
+      const verifyRes = await fetch(`${ODDS_API_BASE}/sports?apiKey=${encodeURIComponent(resolved.apiKey)}`, {
+        headers: { 'User-Agent': 'LegPickerCache/1.0' },
+      });
+      const remRaw = verifyRes.headers.get('x-requests-remaining');
+      const usedRaw = verifyRes.headers.get('x-requests-used');
+      const remNum = remRaw != null && remRaw !== '' ? Number(remRaw) : NaN;
+      const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
+      const configuredLimit = resolveServerConfiguredMonthlyLimit(verifyRes.headers);
+      const verifyNow = Date.now();
+
+      let bodyText = '';
+      if (!verifyRes.ok) {
+        bodyText = await verifyRes.text().catch(() => '');
+      }
+      const outOfCredits = verifyRes.status === 429 || /OUT_OF_USAGE_CREDITS/i.test(bodyText) || (verifyRes.status === 401 && remNum === 0);
+      const invalidKey = !verifyRes.ok && !outOfCredits && (verifyRes.status === 401 || verifyRes.status === 403);
+      const errorCode = verifyRes.ok ? '' : outOfCredits ? 'OUT_OF_USAGE_CREDITS' : invalidKey ? 'INVALID_KEY' : `HTTP_${verifyRes.status}`;
+
+      writeServerQuotaGuarded(resolved.keyId, {
+        remaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+        used: Number.isFinite(usedNum) ? usedNum : null,
+        lastCost: 0,
+        monthlyLimit: configuredLimit,
+        checkedAt: verifyNow,
+        successAt: verifyRes.ok ? verifyNow : 0,
+        errorCode,
+      });
+
+      const quota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+        status: verifyRes.ok ? 'ok' : invalidKey ? 'invalid_key' : 'error',
+        errorMessage: verifyRes.ok ? null : bodyText ? bodyText.slice(0, 120) : `HTTP ${verifyRes.status}`,
+      });
+
+      if (!verifyRes.ok) {
+        if (outOfCredits) {
+          res.status(429).json({ error: 'Monthly quota exhausted', quota });
+          return;
+        }
+        if (invalidKey) {
+          res.status(401).json({ error: 'Your personal Odds API key was rejected by The Odds API.', quota });
+          return;
+        }
+        res.status(502).json({ error: `Quota refresh failed (${verifyRes.status})`, quota });
+        return;
+      }
+
+      res.json({ ok: true, quota });
+    } catch (e) {
+      res.status(502).json({ error: (e as Error).message || 'Failed to refresh quota' });
+    }
+  });
+
   app.get('/api/live/odds', requireAuth, createRateLimiter('live-odds', 30, 60_000), async (req: AuthedRequest, res: Response) => {
     const home = typeof req.query.home === 'string' ? req.query.home.trim() : '';
     const away = typeof req.query.away === 'string' ? req.query.away.trim() : '';

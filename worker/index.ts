@@ -28,6 +28,7 @@ import {
   fetchLiveOddsWorker,
   getQuotaForKeyWorker,
   OddsWorkerError,
+  refreshUserQuotaWorker,
   resolveUserOddsKeyWorker,
   TEAM_NAME_RE,
   verifyAndSaveUserOddsKeyWorker,
@@ -721,6 +722,37 @@ export default {
         return jsonResponse({ ok: true, ...result });
       } catch {
         return jsonResponse({ error: 'Failed to remove Odds API key' }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/live/odds/quota/refresh' && request.method === 'POST') {
+      const idToken = extractBearerToken(request);
+      if (!idToken) {
+        return jsonResponse({ error: 'Authentication required' }, 401);
+      }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
+      try {
+        const projectId = getExpectedFirebaseProjectId(env);
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
+      } catch {
+        return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
+      }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+
+      try {
+        const result = await refreshUserQuotaWorker(env, {
+          uid: decoded.uid,
+          email: decoded.email,
+          idToken,
+        });
+        return jsonResponse({ ok: true, ...result });
+      } catch (err) {
+        if (err instanceof OddsWorkerError) {
+          return jsonResponse({ error: err.message, quota: err.quota }, err.status);
+        }
+        return jsonResponse({ error: 'Failed to refresh quota' }, 502);
       }
     }
 

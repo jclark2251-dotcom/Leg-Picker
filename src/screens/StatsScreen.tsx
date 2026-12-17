@@ -28,6 +28,9 @@ interface StatsScreenProps {
   isDark?: boolean;
   onExportShadowLog?: () => void;
   onRefreshApiMetrics?: () => void;
+  refreshingQuota?: boolean;
+  quotaRefreshMsg?: string | null;
+  onRefreshQuota?: () => void;
   syncReport?: GameDaySyncReport;
   syncDay?: string;
   onSelectSyncDay?: (day: string) => void;
@@ -66,6 +69,9 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
   isDark,
   onExportShadowLog,
   onRefreshApiMetrics,
+  refreshingQuota = false,
+  quotaRefreshMsg = null,
+  onRefreshQuota,
   syncReport,
   syncDay,
   onSelectSyncDay,
@@ -955,29 +961,33 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
               ? 'Shared Server Key'
               : 'No Key Configured';
 
-        const quotaStatusLabel =
-          !q
-            ? 'Unavailable'
-            : q.quotaCacheStatus === 'unavailable'
-              ? 'Quota cache unavailable'
-              : q.keyStatus === 'delegated_auth_stale'
-                ? 'Delegated auth stale'
-                : q.keyStatus === 'firestore_key_lookup_failed'
-                  ? 'Firestore lookup failed'
-                  : q.keyStatus === 'personal_key_missing'
-                    ? 'No API key'
-                    : q.lastErrorCode === 'OUT_OF_USAGE_CREDITS' || q.remaining === 0
-                      ? 'Monthly quota exhausted'
-                      : q.lastErrorCode === 'INVALID_KEY'
-                        ? 'Invalid API key'
-                        : q.lastErrorCode
-                          ? `Error (${q.lastErrorCode})`
-                          : q.remaining != null || q.lastSuccessAt
-                            ? 'Healthy'
-                            : 'Not checked yet';
+        const isRefreshing = refreshingQuota || quotaRefreshMsg === 'Checking...';
+        const quotaStatusLabel = isRefreshing
+          ? 'Refreshing...'
+          : quotaRefreshMsg && quotaRefreshMsg !== 'Successfully refreshed'
+            ? quotaRefreshMsg
+            : !q
+              ? 'Not checked yet'
+              : q.quotaCacheStatus === 'unavailable'
+                ? 'D1 unavailable'
+                : q.keyStatus === 'delegated_auth_stale'
+                  ? 'Authentication failure'
+                  : q.keyStatus === 'firestore_key_lookup_failed'
+                    ? 'Firestore lookup failure'
+                    : q.keyStatus === 'personal_key_missing'
+                      ? 'No API key'
+                      : q.lastErrorCode === 'OUT_OF_USAGE_CREDITS' || q.remaining === 0
+                        ? 'Monthly quota exhausted'
+                        : q.lastErrorCode === 'INVALID_KEY'
+                          ? 'Invalid API key'
+                          : q.lastErrorCode
+                            ? `Provider unavailable (${q.lastErrorCode})`
+                            : q.remaining != null || q.lastSuccessAt
+                              ? 'Successfully refreshed'
+                              : 'Not checked yet';
 
         const quotaStatusTone =
-          quotaStatusLabel === 'Healthy'
+          quotaStatusLabel === 'Successfully refreshed' || quotaStatusLabel === 'Healthy'
             ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
             : quotaStatusLabel === 'Not checked yet' || quotaStatusLabel === 'Unavailable'
               ? 'bg-slate-500/12 text-slate-600 dark:text-slate-300'
@@ -1010,18 +1020,25 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
                   <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${quotaStatusTone}`}>
                     {quotaStatusLabel}
                   </span>
-                  {onRefreshApiMetrics && (
+                  {(onRefreshQuota || onRefreshApiMetrics) && (
                     <button
                       type="button"
-                      onClick={onRefreshApiMetrics}
-                      className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1"
+                      onClick={onRefreshQuota || onRefreshApiMetrics}
+                      disabled={refreshingQuota}
+                      className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1.5 disabled:opacity-50"
                     >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>Refresh</span>
+                      <RefreshCw className={`w-3 h-3 ${refreshingQuota ? 'animate-spin' : ''}`} />
+                      <span>{refreshingQuota ? 'Checking...' : 'Refresh'}</span>
                     </button>
                   )}
                 </div>
               </div>
+
+              {quotaRefreshMsg && quotaRefreshMsg !== 'Checking...' && quotaRefreshMsg !== 'Successfully refreshed' && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                  {quotaRefreshMsg}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                 <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
