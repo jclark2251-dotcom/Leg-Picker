@@ -22,7 +22,39 @@
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="root-loading-splash" style="min-height:100vh;background:#f4f5f8;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font-family:system-ui,-apple-system,sans-serif;color:#1e293b;">
+        <img src="/apple-touch-icon.png" alt="Leg Picker" style="width:56px;height:56px;border-radius:16px;box-shadow:0 4px 12px rgba(255,90,31,0.25);" />
+        <div style="font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px;">
+          <span>Loading Leg Picker…</span>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function() {
+        function showError(msg, detail) {
+          var root = document.getElementById('root');
+          if (root && (!root.firstElementChild || root.firstElementChild.id === 'root-loading-splash')) {
+            root.innerHTML = '<div style="padding:24px;font-family:system-ui,-apple-system,sans-serif;text-align:center;color:#1e293b;background:#f8fafc;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;">' +
+              '<h2 style="font-size:18px;font-weight:700;margin-bottom:8px;color:#0f172a;">App Loading Error</h2>' +
+              '<p style="font-size:13px;color:#ef4444;font-family:monospace;max-width:340px;word-break:break-word;margin-bottom:8px;">' + (msg || 'Unknown script error') + '</p>' +
+              (detail ? '<p style="font-size:11px;color:#64748b;max-width:340px;word-break:break-word;margin-bottom:16px;">' + detail + '</p>' : '') +
+              '<div style="display:flex;gap:8px;flex-direction:column;width:100%;max-width:240px;">' +
+                '<button onclick="window.location.reload(true)" style="padding:10px 16px;background:#ff5a1f;color:white;border:none;border-radius:12px;font-weight:600;font-size:14px;cursor:pointer;">Reload</button>' +
+                '<button onclick="if(navigator.serviceWorker){navigator.serviceWorker.getRegistrations().then(function(r){for(var i=0;i<r.length;i++){r[i].unregister();}caches.keys().then(function(k){for(var j=0;j<k.length;j++){caches.delete(k[j]);}window.location.reload(true);});});}" style="padding:8px 16px;background:#e2e8f0;color:#334155;border:none;border-radius:12px;font-weight:600;font-size:12px;cursor:pointer;">Clear PWA Cache & Reset</button>' +
+              '</div>' +
+            '</div>';
+          }
+        }
+        window.addEventListener('error', function(e) {
+          showError(e.message, e.filename ? (e.filename.split('/').pop() + ':' + e.lineno + ':' + e.colno) : '');
+        });
+        window.addEventListener('unhandledrejection', function(e) {
+          var r = e.reason;
+          showError(r && r.message ? r.message : String(r || 'Promise rejected'), r && r.stack ? r.stack.slice(0, 150) : '');
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
