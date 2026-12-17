@@ -1,5 +1,5 @@
-import React from 'react';
-import { ChevronRight, Cloud, Lock, LogIn, RefreshCw, ScanFace } from 'lucide-react';
+import React, { useState } from 'react';
+import { ChevronRight, Cloud, KeyRound, Loader2, Lock, LogIn, RefreshCw, ScanFace } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { ApiMetricsSnapshot, ThemeMode } from '../types';
 import {
@@ -153,7 +153,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onExportShadowLog,
   onOpenResearch,
   onUpdateDailyBudget,
+  onSaveOddsKey,
+  onRemoveOddsKey,
 }) => {
+  const [keyInput, setKeyInput] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyError, setKeyError] = useState('');
   const [adminOpen, setAdminOpen] = React.useState(false);
   const [clientDiag, setClientDiag] = React.useState<ClientPushDiagnosticsInfo | null>(null);
   const [swDiagEvents, setSwDiagEvents] = React.useState<PushDiagnosticEvent[]>([]);
@@ -688,6 +693,68 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       />
                     </div>
                   </details>
+
+                  <div className="px-4 py-3.5 space-y-3 border-t border-slate-100 dark:border-slate-800">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      {apiMetrics?.oddsQuota?.keyScope === 'personal' ? 'Change your Odds API key' : 'Add your personal Odds API key'}
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={keyInput}
+                        onChange={(e) => setKeyInput(e.target.value)}
+                        placeholder="Paste Odds API key..."
+                        className="flex-1 min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#f4f5f8] dark:bg-[#0b0e14] text-xs font-mono-num text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={keyBusy || !keyInput.trim()}
+                        onClick={async () => {
+                          setKeyBusy(true);
+                          setKeyError('');
+                          try {
+                            await onSaveOddsKey(keyInput.trim());
+                            setKeyInput('');
+                          } catch (e) {
+                            setKeyError((e as Error)?.message || 'Could not save key');
+                          } finally {
+                            setKeyBusy(false);
+                          }
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#ff5a1f] text-white text-xs font-bold disabled:opacity-50 inline-flex items-center gap-1 shrink-0"
+                      >
+                        {keyBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                        <span>Save Key</span>
+                      </button>
+                    </div>
+                    {keyError && <div className="text-xs text-rose-600 dark:text-rose-400">{keyError}</div>}
+                    {apiMetrics?.oddsQuota?.keyScope === 'personal' && (
+                      <div className="pt-1 flex items-center justify-between">
+                        <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                          Personal key active {apiMetrics.oddsQuota.keyLast4 ? `(...${apiMetrics.oddsQuota.keyLast4})` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={keyBusy}
+                          onClick={async () => {
+                            if (!window.confirm('Remove your personal Odds API key and revert to default?')) return;
+                            setKeyBusy(true);
+                            setKeyError('');
+                            try {
+                              await onRemoveOddsKey();
+                            } catch (e) {
+                              setKeyError((e as Error)?.message || 'Could not remove key');
+                            } finally {
+                              setKeyBusy(false);
+                            }
+                          }}
+                          className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+                        >
+                          Remove key
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
                   <div className="px-4 py-3.5 space-y-2.5">
                     <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
