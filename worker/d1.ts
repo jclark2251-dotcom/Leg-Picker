@@ -518,3 +518,214 @@ export async function claimAndRecordNotificationDedupeKey(
 
   return { alreadySent: false };
 }
+
+export interface OddsApiQuotaRow {
+  key_hash: string;
+  requests_remaining: number | null;
+  requests_used: number | null;
+  requests_last: number | null;
+  monthly_limit: number | null;
+  last_checked_at: number;
+  last_success_at: number;
+  last_error_code: string;
+  updated_at: number;
+}
+
+export async function readQuotaFromD1(
+  db: WorkerD1Database | undefined,
+  keyHash: string
+): Promise<{ row: OddsApiQuotaRow | null; unavailable: boolean }> {
+  if (!keyHash || keyHash === 'none') {
+    return { row: null, unavailable: false };
+  }
+  if (!db) {
+    return { row: null, unavailable: true };
+  }
+  try {
+    const row = await db
+      .prepare(
+        `SELECT key_hash, requests_remaining, requests_used, requests_last, monthly_limit,
+                last_checked_at, last_success_at, last_error_code, updated_at
+         FROM odds_api_quota
+         WHERE key_hash = ?`
+      )
+      .bind(keyHash)
+      .first<OddsApiQuotaRow>();
+    return { row: row || null, unavailable: false };
+  } catch (err) {
+    console.warn('D1 odds_api_quota read failed:', err instanceof Error ? err.message : String(err));
+    return { row: null, unavailable: true };
+  }
+}
+
+export async function upsertQuotaToD1(
+  db: WorkerD1Database | undefined,
+  params: {
+    keyHash: string;
+    requestsRemaining: number | null;
+    requestsUsed: number | null;
+    requestsLast: number | null;
+    monthlyLimit: number | null;
+    lastCheckedAt: number;
+    lastSuccessAt: number;
+    lastErrorCode: string;
+    updatedAt: number;
+    dailyStat?: { day: string; ownerUid?: string; success: boolean };
+  }
+): Promise<{ ok: boolean; row: OddsApiQuotaRow | null }> {
+  const {
+    keyHash,
+    requestsRemaining,
+    requestsUsed,
+    requestsLast,
+    monthlyLimit,
+    lastCheckedAt,
+    lastSuccessAt,
+    lastErrorCode,
+    updatedAt,
+    dailyStat,
+  } = params;
+  if (!keyHash || keyHash === 'none') {
+    return { ok: true, row: null };
+  }
+  if (!db) {
+    return { ok: false, row: null };
+  }
+  try {
+    const stmts: WorkerD1PreparedStatement[] = [
+      db
+        .prepare(
+          `INSERT INTO odds_api_quota (
+            key_hash, requests_remaining, requests_used, requests_last, monthly_limit,
+            last_checked_at, last_success_at, last_error_code, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(key_hash) DO UPDATE SET
+            requests_remaining = CASE
+              WHEN excluded.requests_remaining IS NOT NULL THEN excluded.requests_remaining
+              ELSE odds_api_quota.requests_remaining
+            END,
+            requests_used = CASE
+              WHEN excluded.requests_used IS NOT NULL THEN excluded.requests_used
+              ELSE odds_api_quota.requests_used
+            END,
+            requests_last = CASE
+              WHEN excluded.requests_last IS NOT NULL THEN excluded.requests_last
+              ELSE odds_api_quota.requests_last
+            END,
+            monthly_limit = CASE
+              WHEN excluded.monthly_limit IS NOT NULL THEN excluded.monthly_limit
+              ELSE odds_api_quota.monthly_limit
+            END,
+            last_checked_at = MAX(odds_api_quota.last_checked_at, excluded.last_checked_at),
+            last_success_at = MAX(odds_api_quota.last_success_at, excluded.last_success_at),
+            last_error_code = excluded.last_error_code,
+            updated_at = MAX(odds_api_quota.updated_at, excluded.updated_at)
+          WHERE (
+            excluded.last_checked_at > odds_api_quota.last_checked_at
+            AND NOT (
+              excluded.last_checked_at - odds_api_quota.last_checked_at < 60000
+              AND excluded.last_error_code = ''
+              AND (
+                (excluded.requests_used IS NOT NULL AND odds_api_quota.requests_used IS NOT NULL AND excluded.requests_used < odds_api_quota.requests_used)
+                OR (excluded.requests_remaining IS NOT NULL AND odds_api_quota.requests_remaining IS NOT NULL AND excluded.requests_remaining > odds_api_quota.requests_remaining)
+              )
+            )
+          ) OR (
+            excluded.last_checked_at = odds_api_quota.last_checked_at
+            AND (
+              (excluded.requests_used IS NOT NULL AND (odds_api_quota.requests_used IS NULL OR excluded.requests_used > odds_api_quota.requests_used))
+              OR (excluded.requests_remaining IS NOT NULL AND (odds_api_quota.requests_remaining IS NULL OR excluded.requests_remaining < odds_api_quota.requests_remaining))
+              OR (excluded.last_error_code != '' AND odds_api_quota.last_error_code = '')
+            )
+          )`
+        )
+        .bind(
+          keyHash,
+          requestsRemaining,
+          requestsUsed,
+          requestsLast,
+          monthlyLimit,
+          lastCheckedAt,
+          lastSuccessAt,
+          lastErrorCode.slice(0, 64),
+          updatedAt
+        ),
+    ];
+
+    if (dailyStat) {
+      const sAdd = dailyStat.success ? 1 : 0;
+      const fAdd = dailyStat.success ? 0 : 1;
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO odds_api_daily_stats (day, scope_uid, success_count, failed_count, updated_at)
+             VALUES (?, '__global__', ?, ?, ?)
+             ON CONFLICT(day, scope_uid) DO UPDATE SET
+               success_count = odds_api_daily_stats.success_count + excluded.success_count,
+               failed_count = odds_api_daily_stats.failed_count + excluded.failed_count,
+               updated_at = MAX(odds_api_daily_stats.updated_at, excluded.updated_at)`
+          )
+          .bind(dailyStat.day, sAdd, fAdd, updatedAt)
+      );
+      if (dailyStat.ownerUid) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO odds_api_daily_stats (day, scope_uid, success_count, failed_count, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(day, scope_uid) DO UPDATE SET
+                 success_count = odds_api_daily_stats.success_count + excluded.success_count,
+                 failed_count = odds_api_daily_stats.failed_count + excluded.failed_count,
+                 updated_at = MAX(odds_api_daily_stats.updated_at, excluded.updated_at)`
+            )
+            .bind(dailyStat.day, dailyStat.ownerUid, sAdd, fAdd, updatedAt)
+        );
+      }
+    }
+
+    stmts.push(
+      db
+        .prepare(
+          `SELECT key_hash, requests_remaining, requests_used, requests_last, monthly_limit,
+                  last_checked_at, last_success_at, last_error_code, updated_at
+           FROM odds_api_quota
+           WHERE key_hash = ?`
+        )
+        .bind(keyHash)
+    );
+
+    const res = await db.batch(stmts);
+    const selectRes = res[res.length - 1];
+    const row = (selectRes?.results?.[0] as unknown as OddsApiQuotaRow | undefined) || null;
+    return { ok: true, row };
+  } catch (err) {
+    console.warn('D1 odds_api_quota write failed:', err instanceof Error ? err.message : String(err));
+    return { ok: false, row: null };
+  }
+}
+
+export async function readOddsApiDailyStatsD1(
+  db: WorkerD1Database | undefined,
+  day: string,
+  scopeUid: string
+): Promise<{ successCount: number; failedCount: number; unavailable: boolean }> {
+  if (!db) return { successCount: 0, failedCount: 0, unavailable: true };
+  try {
+    const row = await db
+      .prepare(
+        `SELECT success_count, failed_count
+         FROM odds_api_daily_stats
+         WHERE day = ? AND scope_uid = ?`
+      )
+      .bind(day, scopeUid)
+      .first<{ success_count?: number; failed_count?: number }>();
+    return {
+      successCount: Number(row?.success_count || 0),
+      failedCount: Number(row?.failed_count || 0),
+      unavailable: false,
+    };
+  } catch {
+    return { successCount: 0, failedCount: 0, unavailable: true };
+  }
+}
+

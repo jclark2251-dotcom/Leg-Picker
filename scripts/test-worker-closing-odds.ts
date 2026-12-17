@@ -35,6 +35,8 @@ class MockD1Database implements WorkerD1Database {
     closing_daily_budget: new Map<string, MockRow>(),
     closing_config: new Map<number, MockRow>([[1, { id: 1, daily_limit: 30, last_poll_at: 0, last_success_at: 0, last_poll_status: '', recent_logs_json: '[]', updated_at: 0 }]]),
     closing_cron_lock: new Map<number, MockRow>([[1, { id: 1, locked_until: 0, run_id: '', last_status: '', updated_at: 0 }]]),
+    odds_api_quota: new Map<string, MockRow>(),
+    odds_api_daily_stats: new Map<string, MockRow>(),
   };
 
   prepare(query: string): WorkerD1PreparedStatement {
@@ -295,23 +297,27 @@ class MockD1Database implements WorkerD1Database {
       const rows = Array.from(this.tables.closing_watched_games.values())
         .filter((r) => (Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1) && String(r.owner_uid) === uid)
         .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
-        .slice(0, 100);
+        .slice(0, 500);
       return okResult(rows as unknown as T[]);
     }
     if (sql.includes('FROM closing_watched_games WHERE pending_bets_count >= 1 OR shadow_legs_count >= 1')) {
       const rows = Array.from(this.tables.closing_watched_games.values())
         .filter((r) => Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1)
         .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
-        .slice(0, 100);
+        .slice(0, 500);
       return okResult(rows as unknown as T[]);
     }
     if (sql.startsWith('INSERT INTO closing_watched_games')) {
       const [
         eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
-        markets_json, owner_uid, owner_email, closing_captured_at, closing_status, closing_failure_reason, updated_at,
+        markets_json, owner_uid, owner_email, first_watched_at, closing_captured_at, closing_status, closing_failure_reason, updated_at,
       ] = bindings;
       const prev = this.tables.closing_watched_games.get(String(eid));
       const nextCapturedAt = Math.max(Number(prev?.closing_captured_at || 0), Number(closing_captured_at || 0));
+      const nextFirstWatchedAt =
+        prev?.first_watched_at && Number(prev.first_watched_at) > 0
+          ? Number(prev.first_watched_at)
+          : Number(first_watched_at) || 0;
       this.tables.closing_watched_games.set(String(eid), {
         eid,
         game: game || prev?.game || '',
@@ -324,6 +330,7 @@ class MockD1Database implements WorkerD1Database {
         markets_json,
         owner_uid: owner_uid || prev?.owner_uid || '',
         owner_email: owner_email || prev?.owner_email || '',
+        first_watched_at: nextFirstWatchedAt,
         closing_captured_at: nextCapturedAt,
         closing_status: nextCapturedAt > 0 ? 'captured' : (prev?.closing_status ?? closing_status),
         closing_failure_reason: prev?.closing_failure_reason ?? closing_failure_reason ?? '',
@@ -532,6 +539,112 @@ class MockD1Database implements WorkerD1Database {
           prev.recent_logs_json = recent_logs_json;
         }
         prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
+
+    // --- odds_api_quota ---
+    if (sql.includes('FROM odds_api_quota WHERE key_hash = ?')) {
+      const row = this.tables.odds_api_quota.get(String(bindings[0]));
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('INSERT INTO odds_api_quota')) {
+      const [
+        key_hash,
+        requests_remaining,
+        requests_used,
+        requests_last,
+        monthly_limit,
+        last_checked_at,
+        last_success_at,
+        last_error_code,
+        updated_at,
+      ] = bindings;
+      const key = String(key_hash);
+      const prev = this.tables.odds_api_quota.get(key);
+      const exRem = requests_remaining != null ? Number(requests_remaining) : null;
+      const exUsed = requests_used != null ? Number(requests_used) : null;
+      const exLast = requests_last != null ? Number(requests_last) : null;
+      const exLimit = monthly_limit != null ? Number(monthly_limit) : null;
+      const exChecked = Number(last_checked_at || 0);
+      const exSuccess = Number(last_success_at || 0);
+      const exErr = String(last_error_code || '');
+      const exUpd = Number(updated_at || 0);
+      if (!prev) {
+        this.tables.odds_api_quota.set(key, {
+          key_hash: key,
+          requests_remaining: exRem,
+          requests_used: exUsed,
+          requests_last: exLast,
+          monthly_limit: exLimit,
+          last_checked_at: exChecked,
+          last_success_at: exSuccess,
+          last_error_code: exErr,
+          updated_at: exUpd,
+        });
+      } else {
+        const pChecked = Number(prev.last_checked_at || 0);
+        const pUsed = prev.requests_used != null ? Number(prev.requests_used) : null;
+        const pRem = prev.requests_remaining != null ? Number(prev.requests_remaining) : null;
+        const pErr = String(prev.last_error_code || '');
+        const shouldUpdate =
+          (exChecked > pChecked &&
+            !(
+              exChecked - pChecked < 60_000 &&
+              exErr === '' &&
+              ((exUsed != null && pUsed != null && exUsed < pUsed) ||
+                (exRem != null && pRem != null && exRem > pRem))
+            )) ||
+          (exChecked === pChecked &&
+            ((exUsed != null && (pUsed == null || exUsed > pUsed)) ||
+              (exRem != null && (pRem == null || exRem < pRem)) ||
+              (exErr !== '' && pErr === '')));
+        if (shouldUpdate) {
+          this.tables.odds_api_quota.set(key, {
+            key_hash: key,
+            requests_remaining: exRem != null ? exRem : prev.requests_remaining,
+            requests_used: exUsed != null ? exUsed : prev.requests_used,
+            requests_last: exLast != null ? exLast : prev.requests_last,
+            monthly_limit: exLimit != null ? exLimit : prev.monthly_limit,
+            last_checked_at: Math.max(pChecked, exChecked),
+            last_success_at: Math.max(Number(prev.last_success_at || 0), exSuccess),
+            last_error_code: exErr,
+            updated_at: Math.max(Number(prev.updated_at || 0), exUpd),
+          });
+        }
+      }
+      return okResult();
+    }
+
+    // --- odds_api_daily_stats ---
+    if (sql.includes('FROM odds_api_daily_stats WHERE day = ? AND scope_uid = ?')) {
+      const k = `${bindings[0]}::${bindings[1]}`;
+      const row = this.tables.odds_api_daily_stats.get(k);
+      return okResult(row ? [row as unknown as T] : []);
+    }
+    if (sql.startsWith('INSERT INTO odds_api_daily_stats')) {
+      if (bindings.length === 4) {
+        const [day, sAdd, fAdd, updated_at] = bindings;
+        const k = `${day}::__global__`;
+        const prev = this.tables.odds_api_daily_stats.get(k);
+        this.tables.odds_api_daily_stats.set(k, {
+          day,
+          scope_uid: '__global__',
+          success_count: Number(prev?.success_count || 0) + Number(sAdd || 0),
+          failed_count: Number(prev?.failed_count || 0) + Number(fAdd || 0),
+          updated_at: Math.max(Number(prev?.updated_at || 0), Number(updated_at || 0)),
+        });
+      } else {
+        const [day, scope_uid, sAdd, fAdd, updated_at] = bindings;
+        const k = `${day}::${scope_uid}`;
+        const prev = this.tables.odds_api_daily_stats.get(k);
+        this.tables.odds_api_daily_stats.set(k, {
+          day,
+          scope_uid,
+          success_count: Number(prev?.success_count || 0) + Number(sAdd || 0),
+          failed_count: Number(prev?.failed_count || 0) + Number(fAdd || 0),
+          updated_at: Math.max(Number(prev?.updated_at || 0), Number(updated_at || 0)),
+        });
       }
       return okResult();
     }

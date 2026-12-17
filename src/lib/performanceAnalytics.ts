@@ -111,8 +111,15 @@ export interface ShadowPerformanceReport {
     halfLowerSameBook: number;
     bookmakerMismatch: number;
     unavailable: number;
+    otherUntypedCaptured: number;
     snapshotMissing: number;
+    monthlyQuotaExhausted: number;
+    delegatedAuthStale: number;
+    firestoreKeyLookupFailed: number;
+    otherApiErrors: number;
     pendingOrNoCloseYet: number;
+    startedBeforeWatchedCount: number;
+    inScopeTotal: number;
   };
   schemaCounts: {
     completeV2: number;
@@ -401,7 +408,8 @@ function summarizeShadowSubset(rows: ShadowLegLog[]) {
 
 export function computeShadowPerformanceReport(
   logsInput: ShadowLegLog[],
-  dateFilter: AnalyticsDateFilter = 'all'
+  dateFilter: AnalyticsDateFilter = 'all',
+  nowMs = Date.now()
 ): ShadowPerformanceReport {
   const cutoff = getCutoffDay(dateFilter);
   const logs = logsInput.filter((l) => {
@@ -448,8 +456,15 @@ export function computeShadowPerformanceReport(
     halfLowerSameBook: 0,
     bookmakerMismatch: 0,
     unavailable: 0,
+    otherUntypedCaptured: 0,
     snapshotMissing: 0,
+    monthlyQuotaExhausted: 0,
+    delegatedAuthStale: 0,
+    firestoreKeyLookupFailed: 0,
+    otherApiErrors: 0,
     pendingOrNoCloseYet: 0,
+    startedBeforeWatchedCount: 0,
+    inScopeTotal: 0,
   };
 
   const suggestedMultiIds = new Set<string>();
@@ -545,12 +560,45 @@ export function computeShadowPerformanceReport(
       clvProbDiffSum += l.clvProbDiff;
     }
 
-    if (l.closingMatchType === 'exact_same_book') closingDiagnostics.exactSameBook++;
-    else if (l.closingMatchType === 'half_lower_same_book') closingDiagnostics.halfLowerSameBook++;
-    else if (l.closingMatchType === 'bookmaker_mismatch') closingDiagnostics.bookmakerMismatch++;
-    else if (l.closingMatchType === 'unavailable') closingDiagnostics.unavailable++;
-    else if (l.closingMatchType === 'snapshot_missing') closingDiagnostics.snapshotMissing++;
-    else if (closingPrice == null) closingDiagnostics.pendingOrNoCloseYet++;
+    if (l.closingMatchType === 'exact_same_book') {
+      closingDiagnostics.exactSameBook++;
+    } else if (l.closingMatchType === 'half_lower_same_book') {
+      closingDiagnostics.halfLowerSameBook++;
+    } else if (l.closingMatchType === 'bookmaker_mismatch') {
+      closingDiagnostics.bookmakerMismatch++;
+    } else if (l.closingMatchType === 'unavailable') {
+      closingDiagnostics.unavailable++;
+    } else if (closingPrice != null) {
+      closingDiagnostics.otherUntypedCaptured++;
+    } else {
+      const startMs = l.start ? Date.parse(l.start) : NaN;
+      const hasValidStart = Number.isFinite(startMs) && startMs > 0;
+      const createdMs = l.selectionTs ?? l.createdAt ?? 0;
+      const reason = l.closingStatusReason || '';
+
+      if (hasValidStart && createdMs > 0 && createdMs > startMs) {
+        closingDiagnostics.startedBeforeWatchedCount++;
+      } else if (/monthly quota exhausted/i.test(reason)) {
+        closingDiagnostics.monthlyQuotaExhausted++;
+      } else if (/^delegated_auth_stale:/i.test(reason)) {
+        closingDiagnostics.delegatedAuthStale++;
+      } else if (/^firestore_key_lookup_failed:/i.test(reason)) {
+        closingDiagnostics.firestoreKeyLookupFailed++;
+      } else if (
+        /^(personal_key_missing:|quota_cache_unavailable:|Capture error:|Skipped: daily closing credit budget)/i.test(
+          reason
+        )
+      ) {
+        closingDiagnostics.otherApiErrors++;
+      } else if (
+        l.closingMatchType === 'snapshot_missing' ||
+        (hasValidStart && startMs < nowMs)
+      ) {
+        closingDiagnostics.snapshotMissing++;
+      } else {
+        closingDiagnostics.pendingOrNoCloseYet++;
+      }
+    }
 
     const hasModelProb = cleanProb(l.modelProb) != null;
     if ((l.schemaVersion ?? 1) >= 2 && hasModelProb) completeV2++;
@@ -577,6 +625,11 @@ export function computeShadowPerformanceReport(
       legacyUnavailableEdgeCount++;
     }
   });
+
+  closingDiagnostics.inScopeTotal = Math.max(
+    0,
+    logs.length - closingDiagnostics.startedBeforeWatchedCount
+  );
 
   const offerCoveragePct =
     marketCheckedCount > 0 ? (offeredCount / marketCheckedCount) * 100 : null;

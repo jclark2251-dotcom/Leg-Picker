@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS closing_watched_games (
   closing_status TEXT NOT NULL DEFAULT 'pending',
   closing_failure_reason TEXT NOT NULL DEFAULT '',
   in_flight_until INTEGER NOT NULL DEFAULT 0,
+  first_watched_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 
@@ -125,3 +126,26 @@ CREATE TABLE IF NOT EXISTS closing_cron_lock (
 
 INSERT OR IGNORE INTO closing_cron_lock (id, locked_until, run_id, last_status, updated_at)
 VALUES (1, 0, '', '', 0);
+
+-- Shared Odds API quota cache keyed strictly by hashed key identifier (never plaintext keys)
+CREATE TABLE IF NOT EXISTS odds_api_quota (
+  key_hash TEXT PRIMARY KEY,
+  requests_remaining INTEGER,
+  requests_used INTEGER,
+  requests_last INTEGER,
+  monthly_limit INTEGER,
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  last_success_at INTEGER NOT NULL DEFAULT 0,
+  last_error_code TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Daily Odds API request success/failure counters scoped globally and per owner UID
+CREATE TABLE IF NOT EXISTS odds_api_daily_stats (
+  day TEXT NOT NULL,
+  scope_uid TEXT NOT NULL DEFAULT '__global__',
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, scope_uid)
+);

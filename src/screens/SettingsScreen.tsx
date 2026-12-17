@@ -623,7 +623,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                           : apiMetrics?.oddsQuota?.keyStatus === 'firestore_key_lookup_failed'
                             ? 'Firestore key lookup failed — not falling back to old key'
                             : apiMetrics?.oddsQuota?.keyScope === 'personal'
-                              ? 'Your own 500/mo limit · 10 min shared cache'
+                              ? 'Your personal Odds API quota · 10 min shared cache'
                               : '10 min cache · fetches only needed stat markets'}
                       </div>
                     </div>
@@ -652,8 +652,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-slate-600 dark:text-slate-300 font-medium">
                           {apiMetrics.oddsQuota.keyScope === 'personal'
-                            ? `Your monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`
-                            : `Free-tier monthly credits (${apiMetrics.oddsQuota.monthlyLimit || 500}/mo)`}
+                            ? `Your monthly credits${apiMetrics.oddsQuota.monthlyLimit != null ? ` (${apiMetrics.oddsQuota.monthlyLimit}/mo)` : ''}`
+                            : `Monthly credits${apiMetrics.oddsQuota.monthlyLimit != null ? ` (${apiMetrics.oddsQuota.monthlyLimit}/mo)` : ''}`}
                         </span>
                         <span
                           className={`font-mono-num font-bold ${
@@ -662,12 +662,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                               : 'text-slate-900 dark:text-white'
                           }`}
                         >
-                          {apiMetrics.oddsQuota.remaining != null
-                            ? `${apiMetrics.oddsQuota.remaining} / ${apiMetrics.oddsQuota.monthlyLimit || 500} left`
-                            : 'Not called yet'}
+                          {apiMetrics.oddsQuota.quotaCacheStatus === 'unavailable'
+                            ? 'Unavailable (D1)'
+                            : apiMetrics.oddsQuota.remaining != null
+                              ? apiMetrics.oddsQuota.monthlyLimit != null
+                                ? `${apiMetrics.oddsQuota.remaining} / ${apiMetrics.oddsQuota.monthlyLimit} left`
+                                : `${apiMetrics.oddsQuota.remaining} left`
+                              : 'Not called yet'}
                         </span>
                       </div>
-                      {apiMetrics.oddsQuota.remaining != null && (
+                      {apiMetrics.oddsQuota.remaining != null && apiMetrics.oddsQuota.monthlyLimit != null && (
                         <svg
                           viewBox="0 0 100 4"
                           preserveAspectRatio="none"
@@ -684,7 +688,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                               Math.max(
                                 0,
                                 Math.round(
-                                  (apiMetrics.oddsQuota.remaining / (apiMetrics.oddsQuota.monthlyLimit || 500)) * 100
+                                  (apiMetrics.oddsQuota.remaining / apiMetrics.oddsQuota.monthlyLimit) * 100
                                 )
                               )
                             )}

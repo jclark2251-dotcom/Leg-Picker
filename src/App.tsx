@@ -1652,7 +1652,9 @@ export default function App() {
           : 'shared cache · 0 credits'
         : `${totalCreditsUsed} credit${totalCreditsUsed === 1 ? '' : 's'} used`;
       const remNote =
-        finalQuota?.remaining != null ? ` · ${finalQuota.remaining}/${finalQuota.monthlyLimit || 500} left` : '';
+        finalQuota?.remaining != null
+          ? ` · ${finalQuota.remaining}${finalQuota.monthlyLimit != null ? `/${finalQuota.monthlyLimit}` : ''} left`
+          : '';
       const adminCreditSuffix = isAdmin ? ` (${creditNote}${remNote})` : '';
       setOddsMsg(
         finalWarning
@@ -2629,6 +2631,12 @@ export default function App() {
     };
   }, [refreshLive]);
 
+  useEffect(() => {
+    if (stage === 4 && betsView === 'stats' && authUser?.emailVerified) {
+      void refreshApiMetrics();
+    }
+  }, [stage, betsView, authUser?.uid, authUser?.emailVerified, refreshApiMetrics]);
+
   const updateBet = useCallback(
     (id: number, fn: (bet: SavedBet) => void) => {
       let changedBet: SavedBet | undefined;
@@ -3268,6 +3276,7 @@ export default function App() {
             apiMetrics={apiMetrics}
             isDark={isDark}
             onExportShadowLog={() => downloadShadowLogCsv()}
+            onRefreshApiMetrics={() => void refreshApiMetrics()}
             syncReport={gameDaySyncReport}
             syncDay={syncCheckDay}
             onSelectSyncDay={(nextDay) => {

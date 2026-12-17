@@ -1,4 +1,5 @@
 import type { Bookmaker, OddsKeyResolutionStatus, OddsQuotaInfo } from '../src/types';
+import { type OddsApiQuotaRow, readQuotaFromD1, upsertQuotaToD1 } from './d1';
 import {
   FirestoreHttpError,
   getExpectedFirebaseDatabaseId,
@@ -10,8 +11,6 @@ import type { WorkerEnv } from './types';
 
 const ODDS_API_BASE = 'https://api.the-odds-api.com/v4/sports/basketball_nba';
 const ODDS_TTL_SECONDS = 600; // 10 minutes
-const ODDS_MONTHLY_LIMIT = 500;
-const QUOTA_TTL_SECONDS = 60 * 60 * 24 * 31;
 
 export const ALLOWED_ODDS_MARKETS = [
   'player_points_alternate',
@@ -45,12 +44,69 @@ interface CachedOddsEventEntry {
   updatedAt: number;
 }
 
-interface CachedQuotaRecord {
-  remaining: number | null;
-  used: number | null;
-  lastCost: number | null;
-  monthlyLimit: number;
-  updatedAt: number;
+function auDayIso(d = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney' }).format(d);
+}
+
+function resolveConfiguredMonthlyLimit(env?: WorkerEnv, headers?: Headers): number | null {
+  if (headers) {
+    const rawHeader =
+      headers.get('x-requests-limit') ?? headers.get('x-requests-monthly-limit');
+    if (rawHeader != null && rawHeader.trim() !== '') {
+      const n = Number(rawHeader);
+      if (Number.isFinite(n) && n > 0) return Math.round(n);
+    }
+  }
+  const envRaw = (env?.ODDS_MONTHLY_LIMIT || '').trim();
+  if (envRaw) {
+    const n = Number(envRaw);
+    if (Number.isFinite(n) && n > 0) return Math.round(n);
+  }
+  return null;
+}
+
+function formatCreditsLeftSuffix(remaining: number, monthlyLimit: number | null): string {
+  return monthlyLimit != null ? `${remaining}/${monthlyLimit}` : `${remaining}`;
+}
+
+function mapQuotaRowToInfo(
+  row: OddsApiQuotaRow | null,
+  params: {
+    keyScope: 'personal' | 'shared' | 'none';
+    keyLast4: string | null;
+    keyStatus: OddsKeyResolutionStatus;
+    keyError: string | null;
+    configuredMonthlyLimit: number | null;
+    quotaUnavailable: boolean;
+  }
+): OddsQuotaInfo {
+  const {
+    keyScope,
+    keyLast4,
+    keyStatus,
+    keyError,
+    configuredMonthlyLimit,
+    quotaUnavailable,
+  } = params;
+  return {
+    remaining: row?.requests_remaining ?? null,
+    used: row?.requests_used ?? null,
+    lastCost: row?.requests_last ?? null,
+    monthlyLimit: row?.monthly_limit ?? configuredMonthlyLimit ?? null,
+    updatedAt: row?.updated_at ?? 0,
+    lastCheckedAt: row && row.last_checked_at > 0 ? row.last_checked_at : null,
+    lastSuccessAt: row && row.last_success_at > 0 ? row.last_success_at : null,
+    lastErrorCode: row?.last_error_code
+      ? row.last_error_code
+      : quotaUnavailable
+        ? 'd1_unavailable'
+        : null,
+    quotaCacheStatus: quotaUnavailable ? 'unavailable' : 'ok',
+    keyScope,
+    keyLast4: keyScope === 'personal' ? keyLast4 : null,
+    keyStatus,
+    keyError,
+  };
 }
 
 function getEdgeCache(): Cache | null {
@@ -273,28 +329,24 @@ export async function resolveUserOddsKeyWorker(
 }
 
 export async function getQuotaForKeyWorker(
+  env: WorkerEnv,
   keyId: string,
   keyScope: 'personal' | 'shared' | 'none',
   keyLast4: string | null = null,
   keyMeta?: { status?: OddsKeyResolutionStatus; errorMessage?: string | null }
 ): Promise<OddsQuotaInfo> {
-  const existing =
-    keyId !== 'none'
-      ? await readCacheJson<CachedQuotaRecord>(`https://cache.legpicker.internal/odds-quota/${keyId}`)
-      : null;
   const keyStatus: OddsKeyResolutionStatus =
     keyMeta?.status ?? (keyScope === 'none' ? 'personal_key_missing' : 'ok');
-  return {
-    remaining: existing?.remaining ?? null,
-    used: existing?.used ?? null,
-    lastCost: existing?.lastCost ?? null,
-    monthlyLimit: existing?.monthlyLimit || ODDS_MONTHLY_LIMIT,
-    updatedAt: existing?.updatedAt || 0,
+  const configuredMonthlyLimit = resolveConfiguredMonthlyLimit(env);
+  const { row, unavailable } = await readQuotaFromD1(env.DB, keyId);
+  return mapQuotaRowToInfo(row, {
     keyScope,
-    keyLast4: keyScope === 'personal' ? keyLast4 : null,
+    keyLast4,
     keyStatus,
     keyError: keyMeta?.errorMessage ?? null,
-  };
+    configuredMonthlyLimit,
+    quotaUnavailable: unavailable && keyId !== 'none',
+  });
 }
 
 function mergeBookmakerMarkets(
@@ -341,16 +393,30 @@ export class OddsWorkerError extends Error {
   }
 }
 
-async function fetchOddsApiJsonWorker<T>(
-  url: string,
-  fallbackCost: number,
-  keyId: string,
-  keyScope: 'personal' | 'shared',
-  keyLast4: string | null = null
-): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
+async function fetchOddsApiJsonWorker<T>(params: {
+  env: WorkerEnv;
+  url: string;
+  fallbackCost: number;
+  keyId: string;
+  keyScope: 'personal' | 'shared';
+  keyLast4?: string | null;
+  ownerUid?: string;
+  checkedAtMs?: number;
+}): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
+  const {
+    env,
+    url,
+    fallbackCost,
+    keyId,
+    keyScope,
+    keyLast4 = null,
+    ownerUid,
+    checkedAtMs,
+  } = params;
   const res = await fetch(url, {
     headers: { 'User-Agent': 'LegPickerWorker/1.0' },
   });
+  const nowMs = checkedAtMs ?? Date.now();
 
   const remRaw = res.headers.get('x-requests-remaining');
   const usedRaw = res.headers.get('x-requests-used');
@@ -360,70 +426,93 @@ async function fetchOddsApiJsonWorker<T>(
   const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
   const lastNum = lastRaw != null && lastRaw !== '' ? Number(lastRaw) : NaN;
   const actualCost = Number.isFinite(lastNum) ? lastNum : fallbackCost;
+  const configuredLimit = resolveConfiguredMonthlyLimit(env, res.headers);
 
-  const prevQuota = await getQuotaForKeyWorker(keyId, keyScope, keyLast4);
-  let nextQuota = prevQuota;
-  if (Number.isFinite(remNum) || Number.isFinite(usedNum) || Number.isFinite(lastNum)) {
-    const record: CachedQuotaRecord = {
-      remaining: Number.isFinite(remNum) ? remNum : prevQuota.remaining,
-      used: Number.isFinite(usedNum) ? usedNum : prevQuota.used,
-      lastCost: actualCost,
-      monthlyLimit: ODDS_MONTHLY_LIMIT,
-      updatedAt: Date.now(),
-    };
-    await writeCacheJson(`https://cache.legpicker.internal/odds-quota/${keyId}`, record, QUOTA_TTL_SECONDS);
-    nextQuota = { ...record, keyScope, keyLast4: keyScope === 'personal' ? keyLast4 : null };
+  let bodyText = '';
+  if (!res.ok) {
+    bodyText = await res.text().catch(() => '');
   }
 
-  if (!res.ok) {
-    const bodyText = await res.text().catch(() => '');
-    const outOfCredits =
-      res.status === 429 ||
+  const outOfCredits =
+    !res.ok &&
+    (res.status === 429 ||
       /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
-      (res.status === 401 && remNum === 0);
+      (res.status === 401 && remNum === 0));
+  const invalidKey = !res.ok && !outOfCredits && (res.status === 401 || res.status === 403);
+  const errorCode = res.ok
+    ? ''
+    : outOfCredits
+      ? 'OUT_OF_USAGE_CREDITS'
+      : invalidKey
+        ? 'INVALID_KEY'
+        : `HTTP_${res.status}`;
+
+  const d1Write = await upsertQuotaToD1(env.DB, {
+    keyHash: keyId,
+    requestsRemaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+    requestsUsed: Number.isFinite(usedNum) ? usedNum : null,
+    requestsLast: Number.isFinite(lastNum) || res.ok ? actualCost : null,
+    monthlyLimit: configuredLimit,
+    lastCheckedAt: nowMs,
+    lastSuccessAt: res.ok ? nowMs : 0,
+    lastErrorCode: errorCode,
+    updatedAt: nowMs,
+    dailyStat: {
+      day: auDayIso(new Date(nowMs)),
+      ownerUid,
+      success: res.ok,
+    },
+  });
+
+  const authoritativeQuota = mapQuotaRowToInfo(
+    d1Write.row || {
+      key_hash: keyId,
+      requests_remaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+      requests_used: Number.isFinite(usedNum) ? usedNum : null,
+      requests_last: Number.isFinite(lastNum) || res.ok ? actualCost : null,
+      monthly_limit: configuredLimit,
+      last_checked_at: nowMs,
+      last_success_at: res.ok ? nowMs : 0,
+      last_error_code: errorCode,
+      updated_at: nowMs,
+    },
+    {
+      keyScope,
+      keyLast4,
+      keyStatus: 'ok',
+      keyError: null,
+      configuredMonthlyLimit: configuredLimit,
+      quotaUnavailable: !d1Write.ok,
+    }
+  );
+
+  if (!res.ok) {
     if (outOfCredits) {
-      const exhaustedRecord: CachedQuotaRecord = {
-        remaining: 0,
-        used: nextQuota.used,
-        lastCost: nextQuota.lastCost,
-        monthlyLimit: ODDS_MONTHLY_LIMIT,
-        updatedAt: Date.now(),
-      };
-      await writeCacheJson(
-        `https://cache.legpicker.internal/odds-quota/${keyId}`,
-        exhaustedRecord,
-        QUOTA_TTL_SECONDS
-      );
+      const limitLabel = authoritativeQuota.monthlyLimit != null ? `0/${authoritativeQuota.monthlyLimit}` : '0';
       throw new OddsWorkerError(
         429,
         keyScope === 'personal'
-          ? 'Your personal Odds API free-tier limit is reached (0/500 credits left). Type Sportsbet odds manually.'
-          : 'Monthly Odds API free-tier limit reached (0/500 credits left). Type Sportsbet odds manually.',
-        {
-          ...exhaustedRecord,
-          keyScope,
-          keyLast4: keyScope === 'personal' ? keyLast4 : null,
-          keyStatus: 'ok',
-          keyError: null,
-        }
+          ? `Your personal Odds API quota is exhausted (${limitLabel} credits left). Type Sportsbet odds manually.`
+          : `Monthly Odds API quota exhausted (${limitLabel} credits left). Type Sportsbet odds manually.`,
+        authoritativeQuota
       );
     }
-    if (res.status === 401 || res.status === 403) {
+    if (invalidKey) {
       throw new OddsWorkerError(
         401,
         keyScope === 'personal'
           ? 'Your personal Odds API key was rejected by The Odds API. Update it in Settings.'
           : 'Configured Odds API key was rejected by The Odds API.',
-        nextQuota
+        authoritativeQuota
       );
     }
-    throw new OddsWorkerError(502, `${res.status} upstream error`, nextQuota);
+    throw new OddsWorkerError(502, `${res.status} upstream error`, authoritativeQuota);
   }
 
   return {
     data: (await res.json()) as T,
     cost: actualCost,
-    quota: nextQuota,
+    quota: authoritativeQuota,
   };
 }
 
@@ -442,22 +531,28 @@ export async function verifyAndSaveUserOddsKeyWorker(
   const res = await fetch(`${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(cleanKey)}`, {
     headers: { 'User-Agent': 'LegPickerWorker/1.0' },
   });
+  const nowMs = Date.now();
 
   const remRaw = res.headers.get('x-requests-remaining');
   const usedRaw = res.headers.get('x-requests-used');
   const remNum = remRaw != null && remRaw !== '' ? Number(remRaw) : NaN;
   const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
+  const configuredLimit = resolveConfiguredMonthlyLimit(env, res.headers);
 
+  let outOfCredits = false;
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
-    const outOfCredits = /OUT_OF_USAGE_CREDITS/i.test(bodyText);
+    outOfCredits =
+      res.status === 429 ||
+      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
+      (res.status === 401 && remNum === 0);
     if (!outOfCredits && (res.status === 401 || res.status === 403 || res.status === 400)) {
       throw new OddsWorkerError(
         400,
         'The Odds API rejected that key — double-check that you copied the full key from your email.'
       );
     }
-    if (res.status >= 500) {
+    if (!outOfCredits) {
       throw new OddsWorkerError(
         502,
         'Could not reach The Odds API to verify your key right now. Please try again.'
@@ -467,36 +562,52 @@ export async function verifyAndSaveUserOddsKeyWorker(
 
   const keyId = await hashKeyId(cleanKey);
   const keyLast4 = cleanKey.slice(-4);
-  const prev = await getQuotaForKeyWorker(keyId, 'personal', keyLast4);
-  const outOfCredits = res.status === 429 || (res.status === 401 && remNum === 0);
-  const record: CachedQuotaRecord = {
-    remaining: Number.isFinite(remNum) ? remNum : outOfCredits ? 0 : prev.remaining,
-    used: Number.isFinite(usedNum) ? usedNum : prev.used,
-    lastCost: 0,
-    monthlyLimit: ODDS_MONTHLY_LIMIT,
-    updatedAt: Date.now(),
-  };
-  if (record.remaining !== null || record.used !== null) {
-    await writeCacheJson(
-      `https://cache.legpicker.internal/odds-quota/${keyId}`,
-      record,
-      QUOTA_TTL_SECONDS
-    );
-  }
+  const d1Write = await upsertQuotaToD1(env.DB, {
+    keyHash: keyId,
+    requestsRemaining: Number.isFinite(remNum) ? remNum : outOfCredits ? 0 : null,
+    requestsUsed: Number.isFinite(usedNum) ? usedNum : null,
+    requestsLast: 0,
+    monthlyLimit: configuredLimit,
+    lastCheckedAt: nowMs,
+    lastSuccessAt: res.ok ? nowMs : 0,
+    lastErrorCode: res.ok ? '' : 'OUT_OF_USAGE_CREDITS',
+    updatedAt: nowMs,
+    dailyStat: {
+      day: auDayIso(new Date(nowMs)),
+      ownerUid: params.uid,
+      success: res.ok,
+    },
+  });
 
   const projectId = getExpectedFirebaseProjectId(env);
   const databaseId = getExpectedFirebaseDatabaseId(env);
   await updateUserOddsApiKeyWithIdToken(projectId, databaseId, params.uid, cleanKey, params.idToken);
 
-  return {
-    configured: true,
-    quota: {
-      ...record,
+  const quota = mapQuotaRowToInfo(
+    d1Write.row || {
+      key_hash: keyId,
+      requests_remaining: Number.isFinite(remNum) ? remNum : outOfCredits ? 0 : null,
+      requests_used: Number.isFinite(usedNum) ? usedNum : null,
+      requests_last: 0,
+      monthly_limit: configuredLimit,
+      last_checked_at: nowMs,
+      last_success_at: res.ok ? nowMs : 0,
+      last_error_code: res.ok ? '' : 'OUT_OF_USAGE_CREDITS',
+      updated_at: nowMs,
+    },
+    {
       keyScope: 'personal',
       keyLast4,
       keyStatus: 'ok',
       keyError: null,
-    },
+      configuredMonthlyLimit: configuredLimit,
+      quotaUnavailable: !d1Write.ok,
+    }
+  );
+
+  return {
+    configured: true,
+    quota,
   };
 }
 
@@ -516,7 +627,7 @@ export async function clearUserOddsKeyWorker(
     },
     { skipFirestore: true }
   );
-  const quota = await getQuotaForKeyWorker(fallback.keyId, fallback.keyScope, fallback.keyLast4, {
+  const quota = await getQuotaForKeyWorker(env, fallback.keyId, fallback.keyScope, fallback.keyLast4, {
     status: fallback.status,
     errorMessage: fallback.errorMessage,
   });
@@ -548,10 +659,16 @@ export async function fetchLiveOddsWorker(
 }> {
   const { home, away, marketsParam, uid, email, idToken } = params;
   const resolved = await resolveUserOddsKeyWorker(env, { uid, email, idToken });
-  const userQuota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
-    status: resolved.status,
-    errorMessage: resolved.errorMessage,
-  });
+  const userQuota = await getQuotaForKeyWorker(
+    env,
+    resolved.keyId,
+    resolved.keyScope,
+    resolved.keyLast4,
+    {
+      status: resolved.status,
+      errorMessage: resolved.errorMessage,
+    }
+  );
   const requestedMarkets = parseRequestedMarkets(marketsParam);
 
   const now = Date.now();
@@ -586,7 +703,7 @@ export async function fetchLiveOddsWorker(
     );
   }
 
-  if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
+  if (userQuota.quotaCacheStatus === 'unavailable') {
     if (existing && existing.bookmakers.length) {
       return {
         bookmakers: existing.bookmakers,
@@ -595,13 +712,34 @@ export async function fetchLiveOddsWorker(
         creditsUsed: 0,
         creditsSaved: requestedMarkets.length,
         quota: userQuota,
-        warning: `Only ${userQuota.remaining}/500 credits left on your key — showing earlier cached prices.`,
+        warning: 'Shared D1 quota cache is temporarily unavailable — showing earlier cached prices.',
+        updatedAt: existing.updatedAt,
+      };
+    }
+    throw new OddsWorkerError(
+      503,
+      'quota_cache_unavailable: Shared D1 quota cache is temporarily unavailable. Please try again shortly.',
+      userQuota
+    );
+  }
+
+  if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
+    const remLabel = formatCreditsLeftSuffix(userQuota.remaining, userQuota.monthlyLimit);
+    if (existing && existing.bookmakers.length) {
+      return {
+        bookmakers: existing.bookmakers,
+        cached: true,
+        stale: true,
+        creditsUsed: 0,
+        creditsSaved: requestedMarkets.length,
+        quota: userQuota,
+        warning: `Only ${remLabel} credits left on your key — showing earlier cached prices.`,
         updatedAt: existing.updatedAt,
       };
     }
     throw new OddsWorkerError(
       429,
-      `Your Odds API limit is reached (${userQuota.remaining}/500 credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`,
+      `Your Odds API limit is reached (${remLabel} credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`,
       userQuota
     );
   }
@@ -612,13 +750,15 @@ export async function fetchLiveOddsWorker(
   if (eventsDoc && now - eventsDoc.updatedAt < ODDS_TTL_SECONDS * 1000) {
     events = eventsDoc.events;
   } else {
-    const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>(
-      `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
-      0,
-      resolved.keyId,
-      resolved.keyScope,
-      resolved.keyLast4
-    );
+    const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>({
+      env,
+      url: `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
+      fallbackCost: 0,
+      keyId: resolved.keyId,
+      keyScope: resolved.keyScope,
+      keyLast4: resolved.keyLast4,
+      ownerUid: uid,
+    });
     events = eventsRes.data;
     eventsDoc = { events, updatedAt: Date.now() };
     await writeCacheJson(eventsCacheUrl, eventsDoc, ODDS_TTL_SECONDS);
@@ -633,13 +773,15 @@ export async function fetchLiveOddsWorker(
     throw new OddsWorkerError(502, 'this game is not in the odds feed yet', userQuota);
   }
 
-  const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>(
-    `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
-    missingMarkets.length,
-    resolved.keyId,
-    resolved.keyScope,
-    resolved.keyLast4
-  );
+  const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>({
+    env,
+    url: `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
+    fallbackCost: missingMarkets.length,
+    keyId: resolved.keyId,
+    keyScope: resolved.keyScope,
+    keyLast4: resolved.keyLast4,
+    ownerUid: uid,
+  });
 
   const mergedBookmakers = mergeBookmakerMarkets(
     existing?.bookmakers || [],
@@ -673,6 +815,7 @@ export async function fetchLiveOddsWorker(
 }
 
 export async function fetchFreshEventOddsForClosingWorker(params: {
+  env: WorkerEnv;
   home: string;
   away: string;
   markets: AllowedOddsMarket[];
@@ -682,6 +825,7 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
     keyScope: 'personal' | 'shared';
     keyLast4: string | null;
   };
+  ownerUid?: string;
   cachedEvents?: OddsEventItem[] | null;
   onSubrequest?: (count?: number) => void;
 }): Promise<{
@@ -690,7 +834,7 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
   quota: OddsQuotaInfo;
   events: OddsEventItem[];
 }> {
-  const { home, away, markets, resolvedKey, cachedEvents, onSubrequest } = params;
+  const { env, home, away, markets, resolvedKey, ownerUid, cachedEvents, onSubrequest } = params;
   const now = Date.now();
   const normHome = normalizeTeamName(home);
   const normAway = normalizeTeamName(away);
@@ -703,13 +847,15 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
       events = eventsDoc.events;
     } else {
       onSubrequest?.(1);
-      const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>(
-        `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
-        0,
-        resolvedKey.keyId,
-        resolvedKey.keyScope,
-        resolvedKey.keyLast4
-      );
+      const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>({
+        env,
+        url: `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
+        fallbackCost: 0,
+        keyId: resolvedKey.keyId,
+        keyScope: resolvedKey.keyScope,
+        keyLast4: resolvedKey.keyLast4,
+        ownerUid,
+      });
       events = eventsRes.data;
       await writeCacheJson(
         eventsCacheUrl,
@@ -725,18 +871,25 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
     return (h === normHome && a === normAway) || (h === normAway && a === normHome);
   });
   if (!matched) {
-    const quota = await getQuotaForKeyWorker(resolvedKey.keyId, resolvedKey.keyScope, resolvedKey.keyLast4);
+    const quota = await getQuotaForKeyWorker(
+      env,
+      resolvedKey.keyId,
+      resolvedKey.keyScope,
+      resolvedKey.keyLast4
+    );
     throw new OddsWorkerError(502, `Game '${away} @ ${home}' not found in Odds API NBA feed`, quota);
   }
 
   onSubrequest?.(1);
-  const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>(
-    `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${markets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
-    markets.length,
-    resolvedKey.keyId,
-    resolvedKey.keyScope,
-    resolvedKey.keyLast4
-  );
+  const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>({
+    env,
+    url: `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${markets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
+    fallbackCost: markets.length,
+    keyId: resolvedKey.keyId,
+    keyScope: resolvedKey.keyScope,
+    keyLast4: resolvedKey.keyLast4,
+    ownerUid,
+  });
 
   return {
     bookmakers: oddsRes.data.bookmakers || [],

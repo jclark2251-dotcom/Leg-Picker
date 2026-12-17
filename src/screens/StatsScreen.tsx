@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, RefreshCw } from 'lucide-react';
 import { ApiMetricsSnapshot, SavedBet, SavedLeg, ShadowLegLog } from '../types';
 import {
   computeInsights,
@@ -8,7 +8,7 @@ import {
   getSettledSorted,
   plOf,
 } from '../lib/analytics';
-import { addDays, auDay } from '../lib/dates';
+import { addDays, auDay, fmtAuTimestamp } from '../lib/dates';
 import { buildMissSummaryLine } from '../lib/missReview';
 import {
   AnalyticsDateFilter,
@@ -27,6 +27,7 @@ interface StatsScreenProps {
   apiMetrics?: ApiMetricsSnapshot | null;
   isDark?: boolean;
   onExportShadowLog?: () => void;
+  onRefreshApiMetrics?: () => void;
   syncReport?: GameDaySyncReport;
   syncDay?: string;
   onSelectSyncDay?: (day: string) => void;
@@ -64,6 +65,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
   apiMetrics,
   isDark,
   onExportShadowLog,
+  onRefreshApiMetrics,
   syncReport,
   syncDay,
   onSelectSyncDay,
@@ -806,89 +808,443 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
         </div>
       )}
 
-      {/* Closing Price, CLV & Data Quality Diagnostics */}
-      {shadowReport.totalSelections > 0 && (
-        <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Closing Prices, CLV & Data Quality
+      {/* Closing Price, CLV & Selection-Level Breakdown */}
+      {shadowReport.totalSelections > 0 && (() => {
+        const sDiag = shadowReport.closingDiagnostics;
+        const selDenom = sDiag.inScopeTotal;
+        const fmtCountPct = (n: number, denom: number) =>
+          denom > 0 ? `${n} (${((n / denom) * 100).toFixed(1)}%)` : `${n}`;
+        const selCapturedCount =
+          sDiag.exactSameBook +
+          sDiag.halfLowerSameBook +
+          sDiag.bookmakerMismatch +
+          sDiag.unavailable +
+          sDiag.otherUntypedCaptured;
+        return (
+          <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Closing Prices, CLV & Selection Coverage
+              </div>
+              <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                {shadowReport.schemaCounts.completeV2} v2 complete · {shadowReport.schemaCounts.legacyV1} legacy v1
+              </span>
             </div>
-            <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
-              {shadowReport.schemaCounts.completeV2} v2 complete · {shadowReport.schemaCounts.legacyV1} legacy v1
-            </span>
-          </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
-              <div className="text-slate-500 dark:text-slate-400">Closing captured</div>
-              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
-                {shadowReport.closingCapturedCount} ({fmtPct(shadowReport.closingCoverageOfPricedPct)} of priced)
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Closing coverage (in-scope)</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {selCapturedCount}/{selDenom}{' '}
+                  ({selDenom > 0 ? `${((selCapturedCount / selDenom) * 100).toFixed(1)}%` : '—'})
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Avg CLV (price)</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {fmtSignedPct(shadowReport.avgClvPct, 2)} ({shadowReport.clvCount})
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Avg CLV (implied)</div>
+                <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                  {fmtSignedPct(shadowReport.avgClvProbDiffPct, 2)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                <div className="text-slate-500 dark:text-slate-400">Validation checks</div>
+                <div
+                  className={`font-bold font-mono-num mt-0.5 ${
+                    shadowReport.validationIssuesCount === 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {shadowReport.validationIssuesCount === 0
+                    ? 'All invariants passed'
+                    : `${shadowReport.validationIssuesCount} issue(s)`}
+                </div>
               </div>
             </div>
-            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
-              <div className="text-slate-500 dark:text-slate-400">Avg CLV (price)</div>
-              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
-                {fmtSignedPct(shadowReport.avgClvPct, 2)} ({shadowReport.clvCount})
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
-              <div className="text-slate-500 dark:text-slate-400">Avg CLV (implied)</div>
-              <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
-                {fmtSignedPct(shadowReport.avgClvProbDiffPct, 2)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
-              <div className="text-slate-500 dark:text-slate-400">Validation checks</div>
-              <div
-                className={`font-bold font-mono-num mt-0.5 ${
-                  shadowReport.validationIssuesCount === 0
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                {shadowReport.validationIssuesCount === 0
-                  ? 'All invariants passed'
-                  : `${shadowReport.validationIssuesCount} issue(s)`}
-              </div>
-            </div>
-          </div>
 
-          <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-1">
-            <span>Exact same book: {shadowReport.closingDiagnostics.exactSameBook}</span>
-            <span>0.5-lower same book: {shadowReport.closingDiagnostics.halfLowerSameBook}</span>
-            <span>Bookmaker mismatch: {shadowReport.closingDiagnostics.bookmakerMismatch}</span>
-            <span>Line unavailable at close: {shadowReport.closingDiagnostics.unavailable}</span>
-            <span>No closing snapshot: {shadowReport.closingDiagnostics.snapshotMissing + shadowReport.closingDiagnostics.pendingOrNoCloseYet}</span>
-            {apiMetrics?.dailyOddsBudget && (
-              <>
-                <span>
-                  Closing polls today: {apiMetrics.dailyOddsBudget.closingSnapshotsToday} ({apiMetrics.dailyOddsBudget.remainingToday}/{apiMetrics.dailyOddsBudget.limit} daily cap left)
-                </span>
-                <span>
-                  Watched: {apiMetrics.dailyOddsBudget.watchedGamesCount} ({apiMetrics.dailyOddsBudget.inWindowCount ?? 0} in 20m window)
-                </span>
-                {(apiMetrics.dailyOddsBudget.failedCount ?? 0) > 0 && (
-                  <span className="text-amber-600 dark:text-amber-400">
-                    Missed/error: {apiMetrics.dailyOddsBudget.failedCount}
-                  </span>
-                )}
-              </>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono-num pt-1 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Exact same-book</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.exactSameBook, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>0.5-lower same-book</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.halfLowerSameBook, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Bookmaker mismatch</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.bookmakerMismatch, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Line unavailable at close</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.unavailable, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Awaiting closing window</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.pendingOrNoCloseYet, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Passed window (no snap)</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.snapshotMissing, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Monthly quota exhausted</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.monthlyQuotaExhausted, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Delegated auth stale</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.delegatedAuthStale, selDenom)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span>Firestore key failed</span>
+                <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.firestoreKeyLookupFailed, selDenom)}</span>
+              </div>
+              {sDiag.otherApiErrors > 0 && (
+                <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                  <span>Other API errors</span>
+                  <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.otherApiErrors, selDenom)}</span>
+                </div>
+              )}
+              {sDiag.otherUntypedCaptured > 0 && (
+                <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                  <span>Other captured</span>
+                  <span className="font-bold text-slate-900 dark:text-white">{fmtCountPct(sDiag.otherUntypedCaptured, selDenom)}</span>
+                </div>
+              )}
+              {sDiag.startedBeforeWatchedCount > 0 && (
+                <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
+                  <span>Started before watched (excl.)</span>
+                  <span className="font-bold">{sDiag.startedBeforeWatchedCount}</span>
+                </div>
+              )}
+            </div>
+
+            {shadowReport.schemaCounts.legacyClearedEdgeCount > 0 && (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Preserved {shadowReport.schemaCounts.legacyV1} historical records; cleared {shadowReport.schemaCounts.legacyClearedEdgeCount} legacy outcome-leaked Edge value(s) rather than fabricating pre-match probabilities.
+              </div>
+            )}
+
+            {shadowReport.validationIssuesCount > 0 && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                {shadowReport.validationSampleMessages.join(' · ')}
+              </div>
             )}
           </div>
+        );
+      })()}
 
-          {shadowReport.schemaCounts.legacyClearedEdgeCount > 0 && (
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Preserved {shadowReport.schemaCounts.legacyV1} historical records; cleared {shadowReport.schemaCounts.legacyClearedEdgeCount} legacy outcome-leaked Edge value(s) rather than fabricating pre-match probabilities.
-            </div>
-          )}
+      {/* Odds API Monthly Quota, Watched-Game Closing Diagnostics & Worker Polling Diagnostics */}
+      {(() => {
+        const q = apiMetrics?.oddsQuota;
+        const b = apiMetrics?.dailyOddsBudget;
+        const gDiag = b?.closingDiagnostics;
+        const gDenom = gDiag?.inScopeTotal ?? 0;
+        const fmtGameCountPct = (n: number) =>
+          gDenom > 0 ? `${n} (${((n / gDenom) * 100).toFixed(1)}%)` : `${n}`;
 
-          {shadowReport.validationIssuesCount > 0 && (
-            <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-              {shadowReport.validationSampleMessages.join(' · ')}
+        const scopeLabel =
+          q?.keyScope === 'personal'
+            ? 'Personal Odds API Key'
+            : q?.keyScope === 'shared'
+              ? 'Shared Server Key'
+              : 'No Key Configured';
+
+        const quotaStatusLabel =
+          !q
+            ? 'Unavailable'
+            : q.quotaCacheStatus === 'unavailable'
+              ? 'Quota cache unavailable'
+              : q.keyStatus === 'delegated_auth_stale'
+                ? 'Delegated auth stale'
+                : q.keyStatus === 'firestore_key_lookup_failed'
+                  ? 'Firestore lookup failed'
+                  : q.keyStatus === 'personal_key_missing'
+                    ? 'No API key'
+                    : q.lastErrorCode === 'OUT_OF_USAGE_CREDITS' || q.remaining === 0
+                      ? 'Monthly quota exhausted'
+                      : q.lastErrorCode === 'INVALID_KEY'
+                        ? 'Invalid API key'
+                        : q.lastErrorCode
+                          ? `Error (${q.lastErrorCode})`
+                          : q.remaining != null || q.lastSuccessAt
+                            ? 'Healthy'
+                            : 'Not checked yet';
+
+        const quotaStatusTone =
+          quotaStatusLabel === 'Healthy'
+            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+            : quotaStatusLabel === 'Not checked yet' || quotaStatusLabel === 'Unavailable'
+              ? 'bg-slate-500/12 text-slate-600 dark:text-slate-300'
+              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
+
+        const authHealthLabel =
+          b?.delegatedAuthHealth === 'healthy'
+            ? 'Healthy'
+            : b?.delegatedAuthHealth === 'stale'
+              ? 'Stale (reopen app)'
+              : b?.delegatedAuthConfigured
+                ? 'Healthy'
+                : 'Not saved';
+
+        return (
+          <div className="space-y-3">
+            {/* PART 2: Odds API Monthly Quota */}
+            <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Odds API Monthly Quota
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono-num">
+                    {scopeLabel}
+                    {q?.keyLast4 ? ` · ••••${q.keyLast4}` : ''}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${quotaStatusTone}`}>
+                    {quotaStatusLabel}
+                  </span>
+                  {onRefreshApiMetrics && (
+                    <button
+                      type="button"
+                      onClick={onRefreshApiMetrics}
+                      className="text-xs font-semibold text-[#ff5a1f] inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Monthly allowance</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                    {q?.monthlyLimit != null ? q.monthlyLimit.toLocaleString() : 'Unavailable'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Credits used</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                    {q?.used != null ? q.used.toLocaleString() : 'Unavailable'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Credits remaining</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                    {q?.remaining != null ? q.remaining.toLocaleString() : 'Unavailable'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Last quota check (AU)</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5 text-[11px]">
+                    {fmtAuTimestamp(q?.lastCheckedAt ?? (q?.updatedAt ? q.updatedAt : null))}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Last successful request (AU)</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5 text-[11px]">
+                    {fmtAuTimestamp(q?.lastSuccessAt)}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                  <div className="text-slate-500 dark:text-slate-400">Last request cost</div>
+                  <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                    {q?.lastCost != null ? `${q.lastCost} credits` : 'Unavailable'}
+                  </div>
+                </div>
+              </div>
+
+              {q?.keyError && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                  {q.keyError}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      )}
+
+            {/* PART 3: Game-Level Closing Odds Diagnostics */}
+            {b && (
+              <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Closing Odds Diagnostics (Watched Games)
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Mutually exclusive breakdown over {gDenom} genuinely in-scope watched game(s).
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold font-mono-num text-slate-900 dark:text-white">
+                    Coverage:{' '}
+                    {gDiag && gDenom > 0
+                      ? `${((gDiag.captured / gDenom) * 100).toFixed(1)}%`
+                      : 'Unavailable'}
+                  </span>
+                </div>
+
+                {gDiag ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono-num">
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Successful snapshots</span>
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                        {fmtGameCountPct(gDiag.captured)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Awaiting capture window</span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {fmtGameCountPct(gDiag.awaitingWindow)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Passed window (no snap)</span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {fmtGameCountPct(gDiag.passedWindowMissing)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Monthly quota exhausted</span>
+                      <span className="font-bold text-amber-600 dark:text-amber-400">
+                        {fmtGameCountPct(gDiag.monthlyQuotaExhausted)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Delegated auth stale</span>
+                      <span className="font-bold text-amber-600 dark:text-amber-400">
+                        {fmtGameCountPct(gDiag.delegatedAuthStale)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Firestore key failed</span>
+                      <span className="font-bold text-amber-600 dark:text-amber-400">
+                        {fmtGameCountPct(gDiag.firestoreKeyLookupFailed)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-600 dark:text-slate-300">
+                      <span>Other API errors</span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {fmtGameCountPct(gDiag.otherApiErrors)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#f4f5f8] dark:bg-[#0b0e14] px-2.5 py-2 text-slate-500 dark:text-slate-400">
+                      <span>Started before watched (excl.)</span>
+                      <span className="font-bold">{gDiag.startedBeforeFirstWatched}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Game-level diagnostic counts unavailable.
+                  </div>
+                )}
+
+                {b.failureReasons && b.failureReasons.length > 0 && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Recent missed / failed games
+                    </div>
+                    {b.failureReasons.slice(0, 6).map((fr) => (
+                      <div
+                        key={fr.eid}
+                        className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2 flex-wrap"
+                      >
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {fr.game} ({fr.errorCode || fr.status})
+                        </span>
+                        <span className="truncate max-w-full text-slate-500 dark:text-slate-400">
+                          {fr.reason}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* PART 4: Worker Polling Diagnostics */}
+            {b && (
+              <div className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Worker Polling Diagnostics
+                  </div>
+                  <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                    Daily internal poll cap: {b.remainingToday}/{b.limit} left ({b.usedToday} used)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Last poll attempt (AU)</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5 text-[11px]">
+                      {fmtAuTimestamp(b.lastPollAt)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Last successful poll (AU)</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5 text-[11px]">
+                      {fmtAuTimestamp(b.lastSuccessAt)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Last poll status</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5 truncate">
+                      {b.lastPollStatus || 'Unavailable'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Odds API requests today</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                      {b.apiRequestsSuccessToday != null || b.apiRequestsFailedToday != null
+                        ? `${b.apiRequestsSuccessToday ?? 0} ok · ${b.apiRequestsFailedToday ?? 0} failed`
+                        : 'Unavailable'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Watched / in-window / future</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                      {b.watchedGamesCount} watched · {b.inWindowCount ?? 0} in 20m · {b.awaitingFutureWindowCount ?? 0} future
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14] p-2.5">
+                    <div className="text-slate-500 dark:text-slate-400">Captured / terminal fail</div>
+                    <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+                      {b.closingCapturedCount} captured · {b.terminalFailureCount ?? b.failedCount ?? 0} fail
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800 flex-wrap">
+                  <span>
+                    Delegated Firebase Auth:{' '}
+                    <strong
+                      className={
+                        authHealthLabel === 'Healthy'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : authHealthLabel.startsWith('Stale')
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-700 dark:text-slate-200'
+                      }
+                    >
+                      {authHealthLabel}
+                    </strong>
+                    {b.delegatedAuthError ? ` (${b.delegatedAuthError})` : ''}
+                  </span>
+                  <span>
+                    Polls today: {b.closingSnapshotsToday} captures · {b.skippedBudgetToday} cap-skipped
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 

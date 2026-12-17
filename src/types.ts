@@ -329,16 +329,38 @@ export type OddsKeyResolutionStatus =
   | 'firestore_key_lookup_failed'
   | 'personal_key_missing';
 
+export type OddsQuotaCacheStatus = 'ok' | 'unavailable';
+
 export interface OddsQuotaInfo {
   remaining: number | null;
   used: number | null;
   lastCost: number | null;
-  monthlyLimit: number;
+  monthlyLimit: number | null;
   updatedAt: number;
+  lastCheckedAt?: number | null;
+  lastSuccessAt?: number | null;
+  lastErrorCode?: string | null;
+  quotaCacheStatus?: OddsQuotaCacheStatus;
   keyScope?: 'personal' | 'shared' | 'none';
   keyLast4?: string | null;
   keyStatus?: OddsKeyResolutionStatus;
   keyError?: string | null;
+}
+
+export interface ClosingWatchedDiagnostics {
+  totalWatched: number;
+  startedBeforeFirstWatched: number;
+  inScopeTotal: number;
+  captured: number;
+  awaitingWindow: number;
+  awaitingFutureWindow: number;
+  inWindowNow: number;
+  passedWindowMissing: number;
+  monthlyQuotaExhausted: number;
+  delegatedAuthStale: number;
+  firestoreKeyLookupFailed: number;
+  otherApiErrors: number;
+  terminalFailure: number;
 }
 
 export interface ClosingSnapshotLogEntry {
@@ -366,13 +388,19 @@ export interface ApiMetricsSnapshot {
     closingCapturedCount: number;
     watchedGamesCount: number;
     inWindowCount?: number;
+    awaitingFutureWindowCount?: number;
+    terminalFailureCount?: number;
     failedCount?: number;
+    apiRequestsSuccessToday?: number | null;
+    apiRequestsFailedToday?: number | null;
     lastPollAt?: number | null;
     lastSuccessAt?: number | null;
     lastPollStatus?: string | null;
     delegatedAuthConfigured?: boolean;
     delegatedAuthStale?: boolean;
+    delegatedAuthHealth?: 'healthy' | 'stale' | 'not_saved';
     delegatedAuthError?: string | null;
+    closingDiagnostics?: ClosingWatchedDiagnostics;
     failureReasons?: Array<{
       eid: string;
       game: string;

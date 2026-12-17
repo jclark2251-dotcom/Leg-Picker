@@ -260,7 +260,9 @@ export const LegsScreen: React.FC<LegsScreenProps> = ({
                     oddsQuota.remaining <= 50 ? 'text-amber-600 dark:text-amber-400' : ''
                   }`}
                 >
-                  {oddsQuota.remaining}/{oddsQuota.monthlyLimit || 500}{' '}
+                  {oddsQuota.monthlyLimit != null
+                    ? `${oddsQuota.remaining}/${oddsQuota.monthlyLimit}`
+                    : `${oddsQuota.remaining}`}{' '}
                   {oddsQuota.keyScope === 'personal' ? 'your credits left' : 'monthly credits left'}
                 </span>
               )}

@@ -630,7 +630,7 @@ export default {
         email: decoded.email,
         idToken,
       });
-      const quota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+      const quota = await getQuotaForKeyWorker(env, resolved.keyId, resolved.keyScope, resolved.keyLast4, {
         status: resolved.status,
         errorMessage: resolved.errorMessage,
       });
@@ -973,6 +973,7 @@ export default {
           idToken,
         });
         const oddsQuota = await getQuotaForKeyWorker(
+          env,
           resolved.keyId,
           resolved.keyScope,
           resolved.keyLast4,

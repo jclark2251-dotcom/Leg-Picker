@@ -18,6 +18,21 @@ export function fmtAuDateTime(iso?: string): string {
   }).format(new Date(iso));
 }
 
+export function fmtAuTimestamp(ts?: number | null): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 'Unavailable';
+  return new Intl.DateTimeFormat('en-AU', {
+    timeZone: AU_TZ,
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+    timeZoneName: 'short',
+  }).format(new Date(ts));
+}
+
 export function shiftDateStr(dayStr: string, offsetDays: number): string {
   const d = new Date(`${dayStr}T12:00:00Z`);
   d.setUTCDate(d.getUTCDate() + offsetDays);

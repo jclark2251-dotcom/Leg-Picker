@@ -11,6 +11,7 @@ import type {
   BacktestCandidate,
   BoxPlayerStat,
   ClosingSnapshotLogEntry,
+  ClosingWatchedDiagnostics,
   GameLogEntry,
   OddsKeyResolutionStatus,
   OddsQuotaInfo,
@@ -182,10 +183,26 @@ interface WatchedGameEntry {
   markets: AllowedOddsMarket[];
   ownerUid?: string;
   ownerEmail?: string;
+  firstWatchedAt?: number;
   updatedAt: number;
 }
 
-const ODDS_MONTHLY_LIMIT = 500;
+function resolveServerConfiguredMonthlyLimit(headers?: Headers): number | null {
+  if (headers) {
+    const rawHeader =
+      headers.get('x-requests-limit') ?? headers.get('x-requests-monthly-limit');
+    if (rawHeader != null && rawHeader !== '') {
+      const n = Number(rawHeader);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  const envRaw = (process.env.ODDS_MONTHLY_LIMIT || '').trim();
+  if (envRaw) {
+    const n = Number(envRaw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
 
 interface SeasonGameEntry extends GameLogEntry {
   teamId?: string;
@@ -218,8 +235,12 @@ interface PersistedCacheState {
   researchCandidates: BacktestCandidate[];
   metrics: Record<string, DailyApiMetrics>;
   snapshotMetrics: Record<string, DailySnapshotMetrics>;
+  apiRequestStats?: Record<string, Record<string, { success: number; failed: number }>>;
   closingCreditLogs: ClosingSnapshotLogEntry[];
   closingFailureReasons: Record<string, string>;
+  lastClosingPollAt?: number;
+  lastClosingSuccessAt?: number;
+  lastClosingPollStatus?: string;
   config: {
     dailyOddsCreditBudget: number;
   };
@@ -245,8 +266,12 @@ const cacheState: PersistedCacheState = {
   researchCandidates: [],
   metrics: {},
   snapshotMetrics: {},
+  apiRequestStats: {},
   closingCreditLogs: [],
   closingFailureReasons: {},
+  lastClosingPollAt: 0,
+  lastClosingSuccessAt: 0,
+  lastClosingPollStatus: '',
   config: {
     dailyOddsCreditBudget: DEFAULT_DAILY_ODDS_BUDGET,
   },
@@ -2091,6 +2116,19 @@ async function resolveUserOddsKey(
   };
 }
 
+function recordApiRequestStat(day: string, ownerUid: string | undefined, success: boolean): void {
+  if (!cacheState.apiRequestStats) cacheState.apiRequestStats = {};
+  const byDay = (cacheState.apiRequestStats[day] ||= {});
+  const globalEntry = (byDay['__global__'] ||= { success: 0, failed: 0 });
+  if (success) globalEntry.success += 1;
+  else globalEntry.failed += 1;
+  if (ownerUid) {
+    const userEntry = (byDay[ownerUid] ||= { success: 0, failed: 0 });
+    if (success) userEntry.success += 1;
+    else userEntry.failed += 1;
+  }
+}
+
 function getQuotaForKey(
   keyId: string,
   keyScope: 'personal' | 'shared' | 'none',
@@ -2100,12 +2138,20 @@ function getQuotaForKey(
   const existing = keyId !== 'none' ? cacheState.oddsQuotaByKey[keyId] : undefined;
   const keyStatus: OddsKeyResolutionStatus =
     keyMeta?.status ?? (keyScope === 'none' ? 'personal_key_missing' : 'ok');
+  const configuredLimit = resolveServerConfiguredMonthlyLimit();
+  const monthlyLimit = existing?.monthlyLimit ?? configuredLimit ?? null;
+  const lastCheckedAt = existing?.lastCheckedAt ?? (existing?.updatedAt ? existing.updatedAt : null);
+  const lastSuccessAt = existing?.lastSuccessAt ?? null;
   return {
     remaining: existing?.remaining ?? null,
     used: existing?.used ?? null,
     lastCost: existing?.lastCost ?? null,
-    monthlyLimit: existing?.monthlyLimit || ODDS_MONTHLY_LIMIT,
+    monthlyLimit,
     updatedAt: existing?.updatedAt || 0,
+    lastCheckedAt,
+    lastSuccessAt,
+    lastErrorCode: existing?.lastErrorCode ?? null,
+    quotaCacheStatus: 'ok',
     keyScope,
     keyLast4: keyScope === 'personal' ? keyLast4 : null,
     keyStatus,
@@ -2136,16 +2182,60 @@ function findMatchingEidFromCache(normHome: string, normAway: string): { eid: st
   return null;
 }
 
+function writeServerQuotaGuarded(
+  keyId: string,
+  next: {
+    remaining: number | null;
+    used: number | null;
+    lastCost: number | null;
+    monthlyLimit: number | null;
+    checkedAt: number;
+    successAt: number | null;
+    errorCode: string;
+  }
+): void {
+  const prev = cacheState.oddsQuotaByKey[keyId];
+  if (prev) {
+    const prevChecked = prev.lastCheckedAt || prev.updatedAt || 0;
+    if (next.checkedAt < prevChecked) return;
+    if (
+      next.checkedAt - prevChecked < 60_000 &&
+      next.errorCode === '' &&
+      ((next.used != null && prev.used != null && next.used < prev.used) ||
+        (next.remaining != null && prev.remaining != null && next.remaining > prev.remaining))
+    ) {
+      return;
+    }
+  }
+  cacheState.oddsQuotaByKey[keyId] = {
+    remaining: next.remaining ?? prev?.remaining ?? null,
+    used: next.used ?? prev?.used ?? null,
+    lastCost: next.lastCost ?? prev?.lastCost ?? null,
+    monthlyLimit: next.monthlyLimit ?? prev?.monthlyLimit ?? null,
+    updatedAt: Math.max(prev?.updatedAt || 0, next.checkedAt),
+    lastCheckedAt: Math.max(prev?.lastCheckedAt || 0, next.checkedAt),
+    lastSuccessAt:
+      Math.max(prev?.lastSuccessAt || 0, next.successAt || 0) > 0
+        ? Math.max(prev?.lastSuccessAt || 0, next.successAt || 0)
+        : null,
+    lastErrorCode: next.errorCode || null,
+    quotaCacheStatus: 'ok',
+  };
+  scheduleSaveCache();
+}
+
 async function fetchOddsApiJson<T>(
   url: string,
   fallbackCost: number,
   keyId: string,
   keyScope: 'personal' | 'shared',
-  keyLast4: string | null = null
+  keyLast4: string | null = null,
+  ownerUid?: string
 ): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
   const res = await fetch(url, {
     headers: { 'User-Agent': 'LegPickerCache/1.0' },
   });
+  const nowMs = Date.now();
 
   const remRaw = res.headers.get('x-requests-remaining');
   const usedRaw = res.headers.get('x-requests-used');
@@ -2155,44 +2245,51 @@ async function fetchOddsApiJson<T>(
   const usedNum = usedRaw != null && usedRaw !== '' ? Number(usedRaw) : NaN;
   const lastNum = lastRaw != null && lastRaw !== '' ? Number(lastRaw) : NaN;
   const actualCost = Number.isFinite(lastNum) ? lastNum : fallbackCost;
+  const configuredLimit = resolveServerConfiguredMonthlyLimit(res.headers);
 
-  const prevQuota = getQuotaForKey(keyId, keyScope, keyLast4);
-  if (Number.isFinite(remNum) || Number.isFinite(usedNum) || Number.isFinite(lastNum)) {
-    cacheState.oddsQuotaByKey[keyId] = {
-      remaining: Number.isFinite(remNum) ? remNum : prevQuota.remaining,
-      used: Number.isFinite(usedNum) ? usedNum : prevQuota.used,
-      lastCost: actualCost,
-      monthlyLimit: ODDS_MONTHLY_LIMIT,
-      updatedAt: Date.now(),
-    };
-    scheduleSaveCache();
+  let bodyText = '';
+  if (!res.ok) {
+    bodyText = await res.text().catch(() => '');
   }
 
+  const outOfCredits =
+    !res.ok &&
+    (res.status === 429 ||
+      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
+      (res.status === 401 && remNum === 0));
+  const invalidKey = !res.ok && !outOfCredits && (res.status === 401 || res.status === 403);
+  const errorCode = res.ok
+    ? ''
+    : outOfCredits
+      ? 'OUT_OF_USAGE_CREDITS'
+      : invalidKey
+        ? 'INVALID_KEY'
+        : `HTTP_${res.status}`;
+
+  writeServerQuotaGuarded(keyId, {
+    remaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+    used: Number.isFinite(usedNum) ? usedNum : null,
+    lastCost: Number.isFinite(lastNum) || res.ok ? actualCost : null,
+    monthlyLimit: configuredLimit,
+    checkedAt: nowMs,
+    successAt: res.ok ? nowMs : null,
+    errorCode,
+  });
+
+  recordApiRequestStat(auDay(new Date(nowMs)), ownerUid, res.ok);
   if (actualCost > 0) {
     recordOddsLive(actualCost);
   }
 
   if (!res.ok) {
-    const bodyText = await res.text().catch(() => '');
-    const outOfCredits =
-      res.status === 429 ||
-      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
-      (res.status === 401 && remNum === 0);
     if (outOfCredits) {
-      cacheState.oddsQuotaByKey[keyId] = {
-        ...getQuotaForKey(keyId, keyScope, keyLast4),
-        remaining: 0,
-        monthlyLimit: ODDS_MONTHLY_LIMIT,
-        updatedAt: Date.now(),
-      };
-      scheduleSaveCache();
       throw new Error(
         keyScope === 'personal'
-          ? 'Your personal Odds API free-tier limit is reached (0/500 credits left). Type Sportsbet odds manually.'
-          : 'Monthly Odds API free-tier limit reached (0/500 credits left). Type Sportsbet odds manually.'
+          ? 'Your personal Odds API monthly quota is exhausted (0 credits left). Type Sportsbet odds manually.'
+          : 'Odds API monthly quota exhausted (0 credits left). Type Sportsbet odds manually.'
       );
     }
-    if (res.status === 401 || res.status === 403) {
+    if (invalidKey) {
       throw new Error(
         keyScope === 'personal'
           ? 'Your personal Odds API key was rejected by The Odds API. Update it in Settings.'
@@ -2288,7 +2385,7 @@ async function fetchOddsServer(
     throw new Error(resolved.errorMessage || 'ODDS_API_KEY is not configured on the server');
   }
 
-  // Protect this user's 500/month key quota independently from other users
+  // Protect this user's monthly key quota independently from other users
   if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
     if (existing && existing.bookmakers.length) {
       return {
@@ -2298,12 +2395,12 @@ async function fetchOddsServer(
         creditsUsed: 0,
         creditsSaved: requestedMarkets.length,
         quota: userQuota,
-        warning: `Only ${userQuota.remaining}/500 credits left on your key — showing earlier cached prices.`,
+        warning: `Only ${userQuota.remaining} credits left on your key — showing earlier cached prices.`,
         updatedAt: existing.updatedAt,
       };
     }
     throw new Error(
-      `Your Odds API limit is reached (${userQuota.remaining}/500 credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`
+      `Your Odds API monthly quota is exhausted (${userQuota.remaining} credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`
     );
   }
 
@@ -2317,7 +2414,8 @@ async function fetchOddsServer(
       0,
       resolved.keyId,
       resolved.keyScope,
-      resolved.keyLast4
+      resolved.keyLast4,
+      userPrincipal.uid
     );
     events = eventsRes.data;
     cacheState.oddsEvents = { events, updatedAt: Date.now() };
@@ -2339,7 +2437,8 @@ async function fetchOddsServer(
     missingMarkets.length,
     resolved.keyId,
     resolved.keyScope,
-    resolved.keyLast4
+    resolved.keyLast4,
+    userPrincipal.uid
   );
 
   const mergedBookmakers = mergeBookmakerMarkets(
@@ -2418,9 +2517,12 @@ export function canTakeClosingSnapshotToday(neededCredits: number): { allowed: b
 async function pollClosingOddsSnapshots(): Promise<void> {
   if (closingPollInFlight) return;
   closingPollInFlight = true;
+  let capturedCount = 0;
+  let errorsCount = 0;
   try {
     const now = Date.now();
     const today = auDay();
+    cacheState.lastClosingPollAt = now;
     for (const w of Object.values(cacheState.watchedGames)) {
       if (!(w.pendingBetsCount >= 1 || w.shadowLegsCount >= 1)) continue;
       if (cacheState.oddsSnapshots[w.eid]?.closingCapturedAt) continue;
@@ -2493,6 +2595,7 @@ async function pollClosingOddsSnapshots(): Promise<void> {
 
       const keyOwner = await resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
       if (!keyOwner.apiKey || keyOwner.keyScope === 'none') {
+        errorsCount++;
         cacheState.closingFailureReasons[w.eid] =
           keyOwner.errorMessage || 'personal_key_missing: no Odds API key configured in background poller memory';
         scheduleSaveCache();
@@ -2503,6 +2606,7 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         errorMessage: keyOwner.errorMessage,
       });
       if (quota.remaining !== null && quota.remaining < markets.length) {
+        errorsCount++;
         cacheState.closingFailureReasons[w.eid] =
           `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
         scheduleSaveCache();
@@ -2524,6 +2628,8 @@ async function pollClosingOddsSnapshots(): Promise<void> {
             top3Legs: top3,
           }
         );
+        capturedCount++;
+        cacheState.lastClosingSuccessAt = Date.now();
         delete cacheState.closingFailureReasons[w.eid];
         const m = ensureSnapshotMetric(today);
         m.closingSnapshots += 1;
@@ -2548,10 +2654,20 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         }
         scheduleSaveCache();
       } catch (err) {
+        errorsCount++;
         cacheState.closingFailureReasons[w.eid] = `Capture error: ${((err as Error)?.message || 'Odds API request failed').slice(0, 120)}`;
         scheduleSaveCache();
       }
     }
+    cacheState.lastClosingPollStatus =
+      errorsCount > 0
+        ? capturedCount > 0
+          ? `partial:cap=${capturedCount}:err=${errorsCount}`
+          : `error:err=${errorsCount}`
+        : capturedCount > 0
+          ? `ok:cap=${capturedCount}`
+          : 'ok:idle';
+    scheduleSaveCache();
   } finally {
     closingPollInFlight = false;
   }
@@ -2902,15 +3018,130 @@ async function startServer(): Promise<void> {
 
   app.get('/api/metrics/api-calls', requireAuth, async (req: AuthedRequest, res: Response) => {
     const today = auDay();
+    const nowMs = Date.now();
     ensureDayMetric(today);
     const snapToday = ensureSnapshotMetric(today);
     const resolved = await resolveUserOddsKey(req);
+    const isAdmin = isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true);
     const closingUsedToday = snapToday.closingCreditsUsed || 0;
     const limit = Math.max(0, cacheState.config.dailyOddsCreditBudget);
+
+    const activeWatched = Object.values(cacheState.watchedGames).filter((w) => {
+      if (!(w.pendingBetsCount >= 1 || w.shadowLegsCount >= 1)) return false;
+      return isAdmin || w.ownerUid === req.uid;
+    });
+
+    const diag: ClosingWatchedDiagnostics = {
+      totalWatched: activeWatched.length,
+      startedBeforeFirstWatched: 0,
+      inScopeTotal: 0,
+      captured: 0,
+      awaitingWindow: 0,
+      awaitingFutureWindow: 0,
+      inWindowNow: 0,
+      passedWindowMissing: 0,
+      monthlyQuotaExhausted: 0,
+      delegatedAuthStale: 0,
+      firestoreKeyLookupFailed: 0,
+      otherApiErrors: 0,
+      terminalFailure: 0,
+    };
+
+    const failureReasons: Array<{
+      eid: string;
+      game: string;
+      start?: string;
+      status: string;
+      errorCode?: string;
+      reason: string;
+    }> = [];
+    let inWindowCount = 0;
+    const watchedEids = new Set<string>();
+
+    for (const w of activeWatched) {
+      watchedEids.add(w.eid);
+      const capturedAt = cacheState.oddsSnapshots[w.eid]?.closingCapturedAt || 0;
+      const startMs = w.start ? Date.parse(w.start) : NaN;
+      const validStartMs = Number.isFinite(startMs) && startMs > 0 ? startMs : 0;
+      const firstWatchedMs = w.firstWatchedAt || 0;
+
+      if (capturedAt > 0) {
+        diag.captured++;
+        continue;
+      }
+      if (firstWatchedMs > 0 && validStartMs > 0 && firstWatchedMs > validStartMs) {
+        diag.startedBeforeFirstWatched++;
+        continue;
+      }
+
+      const msToTip = validStartMs > 0 ? validStartMs - nowMs : null;
+      if (msToTip != null && msToTip >= 0 && msToTip <= 20 * 60 * 1000) {
+        inWindowCount++;
+      }
+
+      const reason = cacheState.closingFailureReasons[w.eid] || '';
+      const errorCode = reason.startsWith('delegated_auth_stale:')
+        ? 'delegated_auth_stale'
+        : reason.startsWith('firestore_key_lookup_failed:')
+          ? 'firestore_key_lookup_failed'
+          : reason.startsWith('personal_key_missing:')
+            ? 'personal_key_missing'
+            : /monthly quota exhausted/i.test(reason)
+              ? 'monthly_quota_exhausted'
+              : reason.startsWith('Capture error:') || reason.startsWith('Skipped:')
+                ? 'error'
+                : 'snapshot_missing';
+
+      if (errorCode === 'monthly_quota_exhausted') {
+        diag.monthlyQuotaExhausted++;
+        diag.terminalFailure++;
+      } else if (errorCode === 'delegated_auth_stale') {
+        diag.delegatedAuthStale++;
+        diag.terminalFailure++;
+      } else if (errorCode === 'firestore_key_lookup_failed') {
+        diag.firestoreKeyLookupFailed++;
+        diag.terminalFailure++;
+      } else if (reason && (errorCode === 'personal_key_missing' || errorCode === 'error')) {
+        diag.otherApiErrors++;
+        diag.terminalFailure++;
+      } else if (msToTip != null && msToTip < 0) {
+        diag.passedWindowMissing++;
+        diag.terminalFailure++;
+      } else {
+        diag.awaitingWindow++;
+        if (msToTip != null && msToTip >= 0 && msToTip <= 20 * 60 * 1000) {
+          diag.inWindowNow++;
+        } else {
+          diag.awaitingFutureWindow++;
+        }
+      }
+
+      if ((reason || (msToTip != null && msToTip < 0)) && failureReasons.length < 15) {
+        failureReasons.push({
+          eid: w.eid,
+          game: w.game || w.eid,
+          start: w.start || undefined,
+          status: msToTip != null && msToTip < 0 ? 'snapshot_missing' : 'error',
+          errorCode,
+          reason: reason || 'Passed closing window without snapshot',
+        });
+      }
+    }
+    diag.inScopeTotal = Math.max(0, diag.totalWatched - diag.startedBeforeFirstWatched);
+
+    const dayReqStats = cacheState.apiRequestStats?.[today]?.[isAdmin ? '__global__' : req.uid || '__global__'];
+    const globalCaptured = Object.values(cacheState.oddsSnapshots).filter((s) => Boolean(s.closingCapturedAt)).length;
+    const scopedRecentLogs = (isAdmin
+      ? cacheState.closingCreditLogs
+      : cacheState.closingCreditLogs.filter((entry) => watchedEids.has(entry.eid))
+    )
+      .slice(-15)
+      .reverse();
+
     res.json({
       today,
       days: cacheState.metrics,
-      isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true),
+      isAdmin,
       oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
         status: resolved.status,
         errorMessage: resolved.errorMessage,
@@ -2922,11 +3153,29 @@ async function startServer(): Promise<void> {
         closingSnapshotsToday: snapToday.closingSnapshots,
         closingCreditsUsedToday: closingUsedToday,
         skippedBudgetToday: snapToday.skippedBudget,
-        closingCapturedCount: Object.values(cacheState.oddsSnapshots).filter((s) => Boolean(s.closingCapturedAt)).length,
-        watchedGamesCount: Object.values(cacheState.watchedGames).filter(
-          (w) => w.pendingBetsCount >= 1 || w.shadowLegsCount >= 1
-        ).length,
-        recentClosingLogs: cacheState.closingCreditLogs.slice(-15).reverse(),
+        closingCapturedCount: isAdmin ? globalCaptured : diag.captured,
+        watchedGamesCount: activeWatched.length,
+        inWindowCount,
+        awaitingFutureWindowCount: diag.awaitingFutureWindow,
+        terminalFailureCount: diag.terminalFailure,
+        failedCount: diag.terminalFailure,
+        apiRequestsSuccessToday: dayReqStats?.success ?? 0,
+        apiRequestsFailedToday: dayReqStats?.failed ?? 0,
+        lastPollAt: cacheState.lastClosingPollAt || null,
+        lastSuccessAt: cacheState.lastClosingSuccessAt || null,
+        lastPollStatus: cacheState.lastClosingPollStatus || null,
+        delegatedAuthConfigured: Boolean(req.uid && inMemoryPersonalOddsKeys.has(req.uid)),
+        delegatedAuthStale: resolved.status === 'delegated_auth_stale',
+        delegatedAuthHealth:
+          resolved.status === 'delegated_auth_stale'
+            ? 'stale'
+            : req.uid && inMemoryPersonalOddsKeys.has(req.uid)
+              ? 'healthy'
+              : 'not_saved',
+        delegatedAuthError: resolved.errorMessage || null,
+        closingDiagnostics: diag,
+        failureReasons,
+        recentClosingLogs: scopedRecentLogs,
       },
       scheduler: {
         lastDaily6amDay: cacheState.lastDaily6amDay || null,
@@ -3031,18 +3280,19 @@ async function startServer(): Promise<void> {
 
       const keyId = hashKeyId(cleanKey);
       const keyLast4 = cleanKey.slice(-4);
-      const prev = getQuotaForKey(keyId, 'personal', keyLast4);
+      const verifyNow = Date.now();
       const verifyOutOfCredits = verifyRes.status === 429 || (verifyRes.status === 401 && remNum === 0);
-      if (Number.isFinite(remNum) || Number.isFinite(usedNum) || verifyOutOfCredits) {
-        cacheState.oddsQuotaByKey[keyId] = {
-          remaining: Number.isFinite(remNum) ? remNum : verifyOutOfCredits ? 0 : prev.remaining,
-          used: Number.isFinite(usedNum) ? usedNum : prev.used,
-          lastCost: 0,
-          monthlyLimit: ODDS_MONTHLY_LIMIT,
-          updatedAt: Date.now(),
-        };
-        scheduleSaveCache();
-      }
+      const configuredLimit = resolveServerConfiguredMonthlyLimit(verifyRes.headers);
+      recordApiRequestStat(auDay(new Date(verifyNow)), uid, verifyRes.ok);
+      writeServerQuotaGuarded(keyId, {
+        remaining: Number.isFinite(remNum) ? remNum : verifyOutOfCredits ? 0 : null,
+        used: Number.isFinite(usedNum) ? usedNum : null,
+        lastCost: 0,
+        monthlyLimit: configuredLimit,
+        checkedAt: verifyNow,
+        successAt: verifyRes.ok ? verifyNow : null,
+        errorCode: verifyRes.ok ? '' : 'OUT_OF_USAGE_CREDITS',
+      });
 
       await updateUserOddsApiKeyWithIdToken(
         FIREBASE_PROJECT_ID,
@@ -3230,6 +3480,7 @@ async function startServer(): Promise<void> {
         markets: mergedMarkets,
         ownerUid: canSetOwner ? req.uid || prev?.ownerUid : prev?.ownerUid,
         ownerEmail: canSetOwner ? req.email || prev?.ownerEmail : prev?.ownerEmail,
+        firstWatchedAt: prev?.firstWatchedAt && prev.firstWatchedAt > 0 ? prev.firstWatchedAt : now,
         updatedAt: now,
       };
       cacheState.watchedGames[g.eid] = savedWatch;

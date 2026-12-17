@@ -1,6 +1,7 @@
 import type {
   ApiMetricsSnapshot,
   ClosingSnapshotLogEntry,
+  ClosingWatchedDiagnostics,
   OddsKeyResolutionStatus,
   OddsQuotaInfo,
   OddsSnapshotCapture,
@@ -23,7 +24,12 @@ import {
   VALID_EID_RE,
 } from './closingLogic';
 import { decryptUserSecret, encryptUserSecret } from './crypto';
-import { type ClosingUserRow, safeParseJsonRecord, upsertClosingUserAuth } from './d1';
+import {
+  type ClosingUserRow,
+  readOddsApiDailyStatsD1,
+  safeParseJsonRecord,
+  upsertClosingUserAuth,
+} from './d1';
 import {
   exchangeFirebaseRefreshToken,
   FirebaseTokenExchangeError,
@@ -68,6 +74,7 @@ export interface WatchedGameRow {
   markets_json: string;
   owner_uid: string;
   owner_email: string;
+  first_watched_at?: number;
   closing_captured_at: number;
   closing_status: string;
   closing_failure_reason: string;
@@ -661,7 +668,7 @@ export async function syncResearchStateWorker(params: {
       db
         .prepare(
           `SELECT eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
-                  markets_json, owner_uid, owner_email, closing_captured_at, closing_status,
+                  markets_json, owner_uid, owner_email, first_watched_at, closing_captured_at, closing_status,
                   closing_failure_reason, in_flight_until, updated_at
            FROM closing_watched_games
            WHERE eid IN (${gameEids.map(() => '?').join(', ')})`
@@ -764,14 +771,17 @@ export async function syncResearchStateWorker(params: {
         ? 'captured'
         : prev?.closing_status || 'pending';
 
+    const firstWatchedAt =
+      prev?.first_watched_at && prev.first_watched_at > 0 ? prev.first_watched_at : now;
+
     writeStmts.push(
       db
         .prepare(
           `INSERT INTO closing_watched_games (
             eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
-            markets_json, owner_uid, owner_email, closing_captured_at, closing_status,
+            markets_json, owner_uid, owner_email, first_watched_at, closing_captured_at, closing_status,
             closing_failure_reason, in_flight_until, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
           ON CONFLICT(eid) DO UPDATE SET
             game = CASE WHEN excluded.game != '' THEN excluded.game ELSE closing_watched_games.game END,
             start = CASE WHEN excluded.start != '' THEN excluded.start ELSE closing_watched_games.start END,
@@ -783,6 +793,10 @@ export async function syncResearchStateWorker(params: {
             markets_json = excluded.markets_json,
             owner_uid = CASE WHEN excluded.owner_uid != '' THEN excluded.owner_uid ELSE closing_watched_games.owner_uid END,
             owner_email = CASE WHEN excluded.owner_email != '' THEN excluded.owner_email ELSE closing_watched_games.owner_email END,
+            first_watched_at = CASE
+              WHEN closing_watched_games.first_watched_at > 0 THEN closing_watched_games.first_watched_at
+              ELSE excluded.first_watched_at
+            END,
             closing_captured_at = MAX(closing_watched_games.closing_captured_at, excluded.closing_captured_at),
             closing_status = CASE
               WHEN MAX(closing_watched_games.closing_captured_at, excluded.closing_captured_at) > 0 THEN 'captured'
@@ -802,6 +816,7 @@ export async function syncResearchStateWorker(params: {
           JSON.stringify(mergedMarkets),
           ownerUid,
           ownerEmail,
+          firstWatchedAt,
           closingCapturedAt,
           closingStatus,
           prev?.closing_failure_reason || '',
@@ -1054,31 +1069,32 @@ export async function getClosingMetricsSummaryWorker(params: {
   const { env, db, uid, email, idToken, isCallerAdmin = false, nowMs = Date.now() } = params;
   const today = auDayWorker(new Date(nowMs));
   const resolved = await resolveUserOddsKeyWorker(env, { uid, email, idToken });
-  const oddsQuota: OddsQuotaInfo = await getQuotaForKeyWorker(
-    resolved.keyId,
-    resolved.keyScope,
-    resolved.keyLast4,
-    { status: resolved.status, errorMessage: resolved.errorMessage }
-  );
+  const [oddsQuota, dailyStats] = await Promise.all([
+    getQuotaForKeyWorker(env, resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+      status: resolved.status,
+      errorMessage: resolved.errorMessage,
+    }),
+    readOddsApiDailyStatsD1(db, today, isCallerAdmin ? '__global__' : uid),
+  ]);
 
   const watchedStmt = isCallerAdmin
     ? db.prepare(
         `SELECT eid, game, start, start_ms, pending_bets_count, shadow_legs_count,
-                closing_captured_at, closing_status, closing_failure_reason
+                first_watched_at, closing_captured_at, closing_status, closing_failure_reason
          FROM closing_watched_games
          WHERE pending_bets_count >= 1 OR shadow_legs_count >= 1
          ORDER BY updated_at DESC
-         LIMIT 100`
+         LIMIT 500`
       )
     : db
         .prepare(
           `SELECT eid, game, start, start_ms, pending_bets_count, shadow_legs_count,
-                  closing_captured_at, closing_status, closing_failure_reason
+                  first_watched_at, closing_captured_at, closing_status, closing_failure_reason
            FROM closing_watched_games
            WHERE (pending_bets_count >= 1 OR shadow_legs_count >= 1)
              AND owner_uid = ?
            ORDER BY updated_at DESC
-           LIMIT 100`
+           LIMIT 500`
         )
         .bind(uid);
 
@@ -1115,7 +1131,7 @@ export async function getClosingMetricsSummaryWorker(params: {
   const cfg = (cfgRes.results?.[0] as unknown as ClosingConfigRow | undefined) || undefined;
   const budgetRow =
     (budgetRes.results?.[0] as unknown as ClosingDailyBudgetRow | undefined) || undefined;
-  const capturedCount =
+  const globalSnapCount =
     Number((snapCountRes.results?.[0] as { total?: number } | undefined)?.total) || 0;
   const watchedRows = (watchedRes.results || []) as unknown as Array<{
     eid: string;
@@ -1124,6 +1140,7 @@ export async function getClosingMetricsSummaryWorker(params: {
     start_ms: number;
     pending_bets_count: number;
     shadow_legs_count: number;
+    first_watched_at?: number;
     closing_captured_at: number;
     closing_status: string;
     closing_failure_reason: string;
@@ -1136,7 +1153,6 @@ export async function getClosingMetricsSummaryWorker(params: {
   const recentLogs = safeParseJsonArray<ClosingSnapshotLogEntry>(cfg?.recent_logs_json);
 
   let inWindowCount = 0;
-  let failedCount = 0;
   const failureReasons: Array<{
     eid: string;
     game: string;
@@ -1150,42 +1166,105 @@ export async function getClosingMetricsSummaryWorker(params: {
     if (reason.startsWith('delegated_auth_stale:')) return 'delegated_auth_stale';
     if (reason.startsWith('firestore_key_lookup_failed:')) return 'firestore_key_lookup_failed';
     if (reason.startsWith('personal_key_missing:')) return 'personal_key_missing';
+    if (reason.startsWith('quota_cache_unavailable:')) return 'quota_cache_unavailable';
     if (/monthly quota exhausted/i.test(reason)) return 'monthly_quota_exhausted';
     if (status === 'budget_skipped') return 'daily_budget_exhausted';
     if (status === 'snapshot_missing') return 'snapshot_missing';
     return status || 'error';
   };
 
+  const diag: ClosingWatchedDiagnostics = {
+    totalWatched: watchedRows.length,
+    startedBeforeFirstWatched: 0,
+    inScopeTotal: 0,
+    captured: 0,
+    awaitingWindow: 0,
+    awaitingFutureWindow: 0,
+    inWindowNow: 0,
+    passedWindowMissing: 0,
+    monthlyQuotaExhausted: 0,
+    delegatedAuthStale: 0,
+    firestoreKeyLookupFailed: 0,
+    otherApiErrors: 0,
+    terminalFailure: 0,
+  };
+
+  const watchedEidSet = new Set<string>();
   for (const w of watchedRows) {
-    if (w.closing_captured_at > 0) continue;
+    watchedEidSet.add(w.eid);
     const startMs = w.start_ms > 0 ? w.start_ms : parseStartMs(w.start);
-    if (startMs > 0) {
-      const msToTip = startMs - nowMs;
-      if (msToTip >= 0 && msToTip <= CLOSING_WINDOW_MS) {
-        inWindowCount++;
+    const firstWatchedMs = Number(w.first_watched_at) || 0;
+
+    if (w.closing_captured_at > 0) {
+      diag.captured++;
+      continue;
+    }
+
+    if (firstWatchedMs > 0 && startMs > 0 && firstWatchedMs > startMs) {
+      diag.startedBeforeFirstWatched++;
+      continue;
+    }
+
+    const msToTip = startMs > 0 ? startMs - nowMs : null;
+    if (msToTip != null && msToTip >= 0 && msToTip <= CLOSING_WINDOW_MS) {
+      inWindowCount++;
+    }
+
+    const reason = w.closing_failure_reason || '';
+    const status = w.closing_status || '';
+    const errorCode = classifyErrorCode(status, reason);
+
+    const isExplicitApiFailure =
+      errorCode === 'monthly_quota_exhausted' ||
+      errorCode === 'delegated_auth_stale' ||
+      errorCode === 'firestore_key_lookup_failed' ||
+      errorCode === 'personal_key_missing' ||
+      errorCode === 'quota_cache_unavailable' ||
+      errorCode === 'daily_budget_exhausted' ||
+      status === 'error' ||
+      status === 'budget_skipped' ||
+      reason.startsWith('Capture error:');
+
+    if (errorCode === 'monthly_quota_exhausted') {
+      diag.monthlyQuotaExhausted++;
+      diag.terminalFailure++;
+    } else if (errorCode === 'delegated_auth_stale') {
+      diag.delegatedAuthStale++;
+      diag.terminalFailure++;
+    } else if (errorCode === 'firestore_key_lookup_failed') {
+      diag.firestoreKeyLookupFailed++;
+      diag.terminalFailure++;
+    } else if (isExplicitApiFailure) {
+      diag.otherApiErrors++;
+      diag.terminalFailure++;
+    } else if (status === 'snapshot_missing' || (msToTip != null && msToTip < 0)) {
+      diag.passedWindowMissing++;
+      diag.terminalFailure++;
+    } else {
+      diag.awaitingWindow++;
+      if (msToTip != null && msToTip >= 0 && msToTip <= CLOSING_WINDOW_MS) {
+        diag.inWindowNow++;
+      } else {
+        diag.awaitingFutureWindow++;
       }
     }
+
     if (
-      w.closing_failure_reason ||
-      w.closing_status === 'snapshot_missing' ||
-      w.closing_status === 'budget_skipped' ||
-      w.closing_status === 'error'
+      (isExplicitApiFailure || status === 'snapshot_missing' || (msToTip != null && msToTip < 0)) &&
+      failureReasons.length < 15
     ) {
-      failedCount++;
-      if (failureReasons.length < 10) {
-        const reason = w.closing_failure_reason || w.closing_status || 'Capture missed or failed';
-        const status = w.closing_status || 'error';
-        failureReasons.push({
-          eid: w.eid,
-          game: w.game || w.eid,
-          start: w.start || undefined,
-          status,
-          errorCode: classifyErrorCode(status, reason),
-          reason,
-        });
-      }
+      failureReasons.push({
+        eid: w.eid,
+        game: w.game || w.eid,
+        start: w.start || undefined,
+        status: status || 'snapshot_missing',
+        errorCode,
+        reason: reason || status || 'Passed closing window without snapshot',
+      });
     }
   }
+
+  diag.inScopeTotal = Math.max(0, diag.totalWatched - diag.startedBeforeFirstWatched);
 
   const cuAuth =
     (authCuRes.results?.[0] as
@@ -1197,6 +1276,20 @@ export async function getClosingMetricsSummaryWorker(params: {
       | undefined) || undefined;
   const effectiveAuth =
     cuAuth && (cuAuth.encrypted_refresh_token || cuAuth.auth_stale) ? cuAuth : wuAuth;
+
+  const delegatedAuthHealth: 'healthy' | 'stale' | 'not_saved' =
+    effectiveAuth?.auth_stale === 1
+      ? 'stale'
+      : effectiveAuth?.encrypted_refresh_token
+        ? 'healthy'
+        : 'not_saved';
+
+  const scopedRecentLogs = (isCallerAdmin
+    ? recentLogs
+    : recentLogs.filter((entry) => watchedEidSet.has(entry.eid))
+  )
+    .slice(-15)
+    .reverse();
 
   return {
     today,
@@ -1219,18 +1312,24 @@ export async function getClosingMetricsSummaryWorker(params: {
       closingSnapshotsToday,
       closingCreditsUsedToday: usedToday,
       skippedBudgetToday,
-      closingCapturedCount: capturedCount,
+      closingCapturedCount: isCallerAdmin ? globalSnapCount : diag.captured,
       watchedGamesCount: watchedRows.length,
       inWindowCount,
-      failedCount,
+      awaitingFutureWindowCount: diag.awaitingFutureWindow,
+      terminalFailureCount: diag.terminalFailure,
+      failedCount: diag.terminalFailure,
+      apiRequestsSuccessToday: dailyStats.unavailable ? null : dailyStats.successCount,
+      apiRequestsFailedToday: dailyStats.unavailable ? null : dailyStats.failedCount,
       lastPollAt: cfg?.last_poll_at && cfg.last_poll_at > 0 ? cfg.last_poll_at : null,
       lastSuccessAt: cfg?.last_success_at && cfg.last_success_at > 0 ? cfg.last_success_at : null,
       lastPollStatus: cfg?.last_poll_status || null,
       delegatedAuthConfigured: Boolean(effectiveAuth?.encrypted_refresh_token),
       delegatedAuthStale: Boolean(effectiveAuth?.auth_stale === 1),
+      delegatedAuthHealth,
       delegatedAuthError: effectiveAuth?.last_error || null,
+      closingDiagnostics: diag,
       failureReasons,
-      recentClosingLogs: recentLogs.slice(-15).reverse(),
+      recentClosingLogs: scopedRecentLogs,
     },
   };
 }
@@ -1368,19 +1467,19 @@ export async function pollClosingOddsWorker(
   });
 
   if (!hasPastTipToFinalize && !hasDueOrMissingTeams) {
-    // Fast idle path: 1 D1 update so push cycle keeps 42+ subrequests
+    // Fast idle path: 1 D1 update so push cycle keeps 42+ subrequests (never updates last_success_at)
     budget.used += 1;
     await db
       .prepare(
         `INSERT INTO closing_config (
           id, daily_limit, last_poll_at, last_success_at, last_poll_status, recent_logs_json, updated_at
-        ) VALUES (1, ?, ?, ?, 'ok:idle', '[]', ?)
+        ) VALUES (1, ?, ?, 0, 'ok:idle', '[]', ?)
         ON CONFLICT(id) DO UPDATE SET
           last_poll_at = excluded.last_poll_at,
           last_poll_status = 'ok:idle',
           updated_at = excluded.updated_at`
       )
-      .bind(dailyLimit, nowMs, lastSuccessAt, nowMs)
+      .bind(dailyLimit, nowMs, nowMs)
       .run();
 
     return {
@@ -1690,11 +1789,26 @@ export async function pollClosingOddsWorker(
       }
 
       const quota = await getQuotaForKeyWorker(
+        env,
         keyResult.keyId,
         keyResult.keyScope,
         keyResult.keyLast4,
         { status: keyResult.status }
       );
+      if (quota.quotaCacheStatus === 'unavailable') {
+        errorsCount++;
+        const reason = 'quota_cache_unavailable: shared D1 quota store unavailable — skipping request to protect quota';
+        budget.used += 1;
+        await db
+          .prepare(
+            `UPDATE closing_watched_games
+             SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+             WHERE eid = ? AND closing_captured_at = 0`
+          )
+          .bind(reason.slice(0, 200), nowMs, w.eid)
+          .run();
+        continue;
+      }
       if (quota.remaining !== null && quota.remaining < markets.length) {
         errorsCount++;
         const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
@@ -1723,10 +1837,12 @@ export async function pollClosingOddsWorker(
 
       try {
         const resOdds = await fetchFreshEventOddsForClosingWorker({
+          env,
           home: w.home,
           away: w.away,
           markets,
           resolvedKey: keyResult,
+          ownerUid: w.owner_uid || undefined,
           cachedEvents: cachedOddsEvents,
           onSubrequest: (n = 1) => {
             budget.used += n;
@@ -1932,6 +2048,9 @@ export async function pollClosingOddsWorker(
     };
   } finally {
     const finishMs = nowMs + Math.max(0, Date.now() - wallStartMs);
+    if (!finalStatus.startsWith('partial:') && errorsCount > 0) {
+      finalStatus = capturedCount > 0 ? 'partial' : 'error';
+    }
     budget.used += 1;
     await db
       .batch([
@@ -1964,7 +2083,7 @@ export async function pollClosingOddsWorker(
             dailyLimit,
             finishMs,
             lastSuccessAt,
-            `${finalStatus}:cap=${capturedCount}:inWin=${inWindowCount}`.slice(0, 120),
+            `${finalStatus}:cap=${capturedCount}:err=${errorsCount}:inWin=${inWindowCount}`.slice(0, 120),
             JSON.stringify(recentLogs),
             finishMs
           ),
