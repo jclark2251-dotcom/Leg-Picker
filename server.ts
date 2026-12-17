@@ -3893,6 +3893,11 @@ async function startServer(): Promise<void> {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    if (fs.existsSync(distDir)) {
+      app.use('/assets', express.static(path.join(distDir, 'assets')));
+      app.use(express.static(distDir, { index: false }));
+    }
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
