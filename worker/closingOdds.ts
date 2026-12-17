@@ -1,6 +1,7 @@
 import type {
   ApiMetricsSnapshot,
   ClosingSnapshotLogEntry,
+  OddsKeyResolutionStatus,
   OddsQuotaInfo,
   OddsSnapshotCapture,
   OddsSnapshotDoc,
@@ -202,22 +203,24 @@ async function fetchEspnScoreboardEventsByDate(
   return out;
 }
 
-interface ResolvedCronKeySuccess {
+export interface ResolvedCronKeySuccess {
   ok: true;
+  status: 'ok';
   apiKey: string;
   keyId: string;
   keyScope: 'personal' | 'shared';
   keyLast4: string | null;
 }
 
-interface ResolvedCronKeyFailure {
+export interface ResolvedCronKeyFailure {
   ok: false;
+  status: Exclude<OddsKeyResolutionStatus, 'ok'>;
   reason: string;
 }
 
-type ResolvedCronKeyResult = ResolvedCronKeySuccess | ResolvedCronKeyFailure;
+export type ResolvedCronKeyResult = ResolvedCronKeySuccess | ResolvedCronKeyFailure;
 
-async function resolveClosingOddsKeyForOwner(params: {
+export async function resolveClosingOddsKeyForOwner(params: {
   env: WorkerEnv;
   db: WorkerD1Database;
   ownerUid: string;
@@ -236,207 +239,311 @@ async function resolveClosingOddsKeyForOwner(params: {
     return res;
   };
 
-  let specificFailure = '';
   const encryptionKey = (env.TOKEN_ENCRYPTION_KEY || '').trim();
   const webApiKey = getFirebaseWebApiKey(env);
   const projectId = getExpectedFirebaseProjectId(env);
   const databaseId = getExpectedFirebaseDatabaseId(env);
+  let personalLookupSucceeded = false;
 
   if (ownerUid) {
     if (!encryptionKey) {
-      specificFailure = 'Skipped: TOKEN_ENCRYPTION_KEY secret not configured on Worker';
-    } else if (!webApiKey) {
-      specificFailure = 'Skipped: FIREBASE_WEB_API_KEY not configured on Worker';
-    } else {
-      // Load from closing_users first, then fall back to worker_users (push registration)
-      budget.used += 1;
-      const [cuRes, wuRes] = await db.batch([
-        db
+      return remember({
+        ok: false,
+        status: 'firestore_key_lookup_failed',
+        reason: 'firestore_key_lookup_failed: TOKEN_ENCRYPTION_KEY secret not configured on Worker',
+      });
+    }
+    if (!webApiKey) {
+      return remember({
+        ok: false,
+        status: 'firestore_key_lookup_failed',
+        reason: 'firestore_key_lookup_failed: FIREBASE_WEB_API_KEY not configured on Worker',
+      });
+    }
+
+    // Load from closing_users first, then fall back to worker_users (push registration)
+    budget.used += 1;
+    const [cuRes, wuRes] = await db.batch([
+      db
+        .prepare(
+          `SELECT uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
+                  auth_stale, last_error, updated_at
+           FROM closing_users
+           WHERE uid = ?`
+        )
+        .bind(ownerUid),
+      db
+        .prepare(
+          `SELECT uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
+                  auth_stale, last_error, updated_at
+           FROM worker_users
+           WHERE uid = ? AND auth_stale = 0`
+        )
+        .bind(ownerUid),
+    ]);
+    const cuRow = (cuRes.results?.[0] as unknown as ClosingUserRow | undefined) || undefined;
+    const wuRow = (wuRes.results?.[0] as unknown as ClosingUserRow | undefined) || undefined;
+    const authRow =
+      cuRow && (cuRow.encrypted_refresh_token || cuRow.encrypted_id_token)
+        ? cuRow
+        : wuRow;
+
+    if (!authRow) {
+      return remember({
+        ok: false,
+        status: 'delegated_auth_stale',
+        reason:
+          'delegated_auth_stale: no delegated background Firebase token saved — reopen app while signed in',
+      });
+    }
+    if (authRow.auth_stale === 1 && !authRow.encrypted_refresh_token) {
+      return remember({
+        ok: false,
+        status: 'delegated_auth_stale',
+        reason: `delegated_auth_stale: delegated Firebase session expired (${authRow.last_error || 'stale'}) — reopen app while signed in`,
+      });
+    }
+
+    let idToken = '';
+    let usedCachedIdToken = false;
+    if (
+      authRow.encrypted_id_token &&
+      Number(authRow.id_token_expires_at) > nowMs + TOKEN_REFRESH_BUFFER_MS
+    ) {
+      try {
+        idToken = await decryptUserSecret(authRow.encrypted_id_token, encryptionKey, ownerUid);
+        usedCachedIdToken = Boolean(idToken);
+      } catch {
+        idToken = '';
+      }
+    }
+
+    let refreshFailure: ResolvedCronKeyFailure | null = null;
+    const refreshIdToken = async (): Promise<string | null> => {
+      if (!authRow.encrypted_refresh_token) {
+        refreshFailure = {
+          ok: false,
+          status: 'delegated_auth_stale',
+          reason:
+            'delegated_auth_stale: delegated ID token expired and no refresh token stored — reopen app while signed in',
+        };
+        return null;
+      }
+      if (budget.used >= budget.limit) {
+        refreshFailure = {
+          ok: false,
+          status: 'firestore_key_lookup_failed',
+          reason: 'firestore_key_lookup_failed: Worker subrequest cap reached before token refresh',
+        };
+        return null;
+      }
+      let refreshToken = '';
+      try {
+        refreshToken = await decryptUserSecret(
+          authRow.encrypted_refresh_token,
+          encryptionKey,
+          ownerUid
+        );
+      } catch {
+        budget.used += 1;
+        await db
           .prepare(
-            `SELECT uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
-                    auth_stale, last_error, updated_at
-             FROM closing_users
+            `UPDATE closing_users
+             SET auth_stale = 1, last_error = 'decrypt_refresh_failed', updated_at = ?
              WHERE uid = ?`
           )
-          .bind(ownerUid),
-        db
-          .prepare(
-            `SELECT uid, encrypted_refresh_token, encrypted_id_token, id_token_expires_at,
-                    auth_stale, last_error, updated_at
-             FROM worker_users
-             WHERE uid = ? AND auth_stale = 0`
-          )
-          .bind(ownerUid),
-      ]);
-      const cuRow = (cuRes.results?.[0] as unknown as ClosingUserRow | undefined) || undefined;
-      const wuRow = (wuRes.results?.[0] as unknown as ClosingUserRow | undefined) || undefined;
-      const authRow =
-        cuRow && (cuRow.encrypted_refresh_token || cuRow.encrypted_id_token)
-          ? cuRow
-          : wuRow;
-
-      if (!authRow) {
-        specificFailure =
-          'Skipped: no delegated background Firebase token saved — reopen app while signed in';
-      } else if (authRow.auth_stale === 1 && !authRow.encrypted_refresh_token) {
-        specificFailure = `Skipped: delegated Firebase session expired (${authRow.last_error || 'stale'}) — reopen app while signed in`;
-      } else {
-        let idToken = '';
-        let usedCachedIdToken = false;
-        if (
-          authRow.encrypted_id_token &&
-          Number(authRow.id_token_expires_at) > nowMs + TOKEN_REFRESH_BUFFER_MS
-        ) {
-          try {
-            idToken = await decryptUserSecret(authRow.encrypted_id_token, encryptionKey, ownerUid);
-            usedCachedIdToken = Boolean(idToken);
-          } catch {
-            idToken = '';
-          }
-        }
-
-        const refreshIdToken = async (): Promise<string | null> => {
-          if (!authRow.encrypted_refresh_token) {
-            specificFailure =
-              'Skipped: delegated ID token expired and no refresh token stored — reopen app while signed in';
-            return null;
-          }
-          if (budget.used >= budget.limit) {
-            specificFailure = 'Skipped: Worker subrequest cap reached before token refresh';
-            return null;
-          }
-          let refreshToken = '';
-          try {
-            refreshToken = await decryptUserSecret(
-              authRow.encrypted_refresh_token,
-              encryptionKey,
-              ownerUid
-            );
-          } catch {
-            budget.used += 1;
-            await db
-              .prepare(
-                `UPDATE closing_users
-                 SET auth_stale = 1, last_error = 'decrypt_refresh_failed', updated_at = ?
-                 WHERE uid = ?`
-              )
-              .bind(nowMs, ownerUid)
-              .run();
-            specificFailure = 'Skipped: failed to decrypt delegated refresh token';
-            return null;
-          }
-
-          budget.used += 1;
-          try {
-            const refreshed = await exchangeFirebaseRefreshToken({
-              refreshToken,
-              apiKey: webApiKey,
-              expectedUid: ownerUid,
-            });
-            const [encRefresh, encId] = await Promise.all([
-              encryptUserSecret(refreshed.refreshToken, encryptionKey, ownerUid),
-              encryptUserSecret(refreshed.idToken, encryptionKey, ownerUid),
-            ]);
-            budget.used += 1;
-            await upsertClosingUserAuth(db, {
-              uid: ownerUid,
-              encryptedRefreshToken: encRefresh,
-              encryptedIdToken: encId,
-              idTokenExpiresAt: refreshed.expiresAtMs,
-              nowMs,
-            });
-            return refreshed.idToken;
-          } catch (err) {
-            if (err instanceof FirebaseTokenExchangeError && err.permanentRevoked) {
-              budget.used += 1;
-              await db
-                .prepare(
-                  `UPDATE closing_users
-                   SET encrypted_refresh_token = NULL, encrypted_id_token = NULL,
-                       id_token_expires_at = 0, auth_stale = 1, last_error = ?, updated_at = ?
-                   WHERE uid = ?`
-                )
-                .bind(err.code.slice(0, 64), nowMs, ownerUid)
-                .run();
-              specificFailure = `Skipped: Firebase session revoked (${err.code}) — reopen app while signed in`;
-            } else {
-              specificFailure = 'Skipped: temporary Firebase token exchange failure';
-            }
-            return null;
-          }
+          .bind(nowMs, ownerUid)
+          .run();
+        refreshFailure = {
+          ok: false,
+          status: 'delegated_auth_stale',
+          reason: 'delegated_auth_stale: failed to decrypt delegated refresh token — reopen app while signed in',
         };
+        return null;
+      }
 
-        if (!idToken) {
-          const fresh = await refreshIdToken();
-          if (fresh) {
-            idToken = fresh;
-            usedCachedIdToken = false;
-          }
-        }
-
-        if (idToken && budget.used < budget.limit) {
-          const readProfile = async (token: string) => {
-            budget.used += 1;
-            return getUserProfileWithIdToken(projectId, databaseId, ownerUid, token);
+      budget.used += 1;
+      try {
+        const refreshed = await exchangeFirebaseRefreshToken({
+          refreshToken,
+          apiKey: webApiKey,
+          expectedUid: ownerUid,
+        });
+        const [encRefresh, encId] = await Promise.all([
+          encryptUserSecret(refreshed.refreshToken, encryptionKey, ownerUid),
+          encryptUserSecret(refreshed.idToken, encryptionKey, ownerUid),
+        ]);
+        budget.used += 1;
+        await upsertClosingUserAuth(db, {
+          uid: ownerUid,
+          encryptedRefreshToken: encRefresh,
+          encryptedIdToken: encId,
+          idTokenExpiresAt: refreshed.expiresAtMs,
+          nowMs,
+        });
+        return refreshed.idToken;
+      } catch (err) {
+        if (err instanceof FirebaseTokenExchangeError && err.permanentRevoked) {
+          budget.used += 1;
+          await db
+            .prepare(
+              `UPDATE closing_users
+               SET encrypted_refresh_token = NULL, encrypted_id_token = NULL,
+                   id_token_expires_at = 0, auth_stale = 1, last_error = ?, updated_at = ?
+               WHERE uid = ?`
+            )
+            .bind(err.code.slice(0, 64), nowMs, ownerUid)
+            .run();
+          refreshFailure = {
+            ok: false,
+            status: 'delegated_auth_stale',
+            reason: `delegated_auth_stale: Firebase session revoked (${err.code}) — reopen app while signed in`,
           };
-          try {
-            let profile = await readProfile(idToken);
-            const userKey =
-              typeof profile?.data?.oddsApiKey === 'string'
-                ? profile.data.oddsApiKey.trim()
-                : '';
-            if (userKey && ODDS_API_KEY_RE.test(userKey)) {
+        } else {
+          refreshFailure = {
+            ok: false,
+            status: 'delegated_auth_stale',
+            reason: 'delegated_auth_stale: temporary Firebase token exchange failure — reopen app while signed in',
+          };
+        }
+        return null;
+      }
+    };
+
+    if (!idToken) {
+      const fresh = await refreshIdToken();
+      if (fresh) {
+        idToken = fresh;
+        usedCachedIdToken = false;
+      }
+    }
+
+    if (!idToken) {
+      return remember(
+        refreshFailure || {
+          ok: false,
+          status: 'delegated_auth_stale',
+          reason: 'delegated_auth_stale: delegated Firebase token unavailable — reopen app while signed in',
+        }
+      );
+    }
+
+    if (budget.used >= budget.limit) {
+      return remember({
+        ok: false,
+        status: 'firestore_key_lookup_failed',
+        reason: 'firestore_key_lookup_failed: Worker subrequest cap reached before Firestore key lookup',
+      });
+    }
+
+    const readProfile = async (token: string) => {
+      budget.used += 1;
+      return getUserProfileWithIdToken(projectId, databaseId, ownerUid, token);
+    };
+    const classifyLookupError = (err: unknown): ResolvedCronKeyFailure => {
+      if (err instanceof FirestoreHttpError && (err.status === 401 || err.status === 403)) {
+        return {
+          ok: false,
+          status: 'delegated_auth_stale',
+          reason: `delegated_auth_stale: Firestore rejected delegated Firebase auth (${err.status}) — reopen app while signed in`,
+        };
+      }
+      return {
+        ok: false,
+        status: 'firestore_key_lookup_failed',
+        reason:
+          err instanceof Error
+            ? `firestore_key_lookup_failed: ${err.message.slice(0, 120)}`
+            : 'firestore_key_lookup_failed: Firestore profile lookup failed',
+      };
+    };
+
+    try {
+      const profile = await readProfile(idToken);
+      const rawUserKey =
+        typeof profile?.data?.oddsApiKey === 'string'
+          ? profile.data.oddsApiKey.trim()
+          : '';
+      if (rawUserKey) {
+        if (ODDS_API_KEY_RE.test(rawUserKey)) {
+          return remember({
+            ok: true,
+            status: 'ok',
+            apiKey: rawUserKey,
+            keyId: await hashKeyId(rawUserKey),
+            keyScope: 'personal',
+            keyLast4: rawUserKey.slice(-4),
+          });
+        }
+        return remember({
+          ok: false,
+          status: 'personal_key_missing',
+          reason: 'personal_key_missing: saved personal Odds API key in Firestore profile is invalid',
+        });
+      }
+      personalLookupSucceeded = true;
+    } catch (err) {
+      if (err instanceof FirestoreHttpError && err.status === 401 && usedCachedIdToken) {
+        const fresh = await refreshIdToken();
+        if (!fresh) {
+          return remember(
+            refreshFailure || {
+              ok: false,
+              status: 'delegated_auth_stale',
+              reason: 'delegated_auth_stale: Firebase ID token expired and refresh failed — reopen app while signed in',
+            }
+          );
+        }
+        if (budget.used >= budget.limit) {
+          return remember({
+            ok: false,
+            status: 'firestore_key_lookup_failed',
+            reason: 'firestore_key_lookup_failed: Worker subrequest cap reached before Firestore retry',
+          });
+        }
+        try {
+          const profile = await readProfile(fresh);
+          const rawUserKey =
+            typeof profile?.data?.oddsApiKey === 'string'
+              ? profile.data.oddsApiKey.trim()
+              : '';
+          if (rawUserKey) {
+            if (ODDS_API_KEY_RE.test(rawUserKey)) {
               return remember({
                 ok: true,
-                apiKey: userKey,
-                keyId: await hashKeyId(userKey),
+                status: 'ok',
+                apiKey: rawUserKey,
+                keyId: await hashKeyId(rawUserKey),
                 keyScope: 'personal',
-                keyLast4: userKey.slice(-4),
+                keyLast4: rawUserKey.slice(-4),
               });
             }
-            specificFailure =
-              'Skipped: no valid personal Odds API key saved in Firestore profile';
-          } catch (err) {
-            if (err instanceof FirestoreHttpError && err.status === 401 && usedCachedIdToken) {
-              const fresh = await refreshIdToken();
-              if (fresh && budget.used < budget.limit) {
-                try {
-                  const profile = await readProfile(fresh);
-                  const userKey =
-                    typeof profile?.data?.oddsApiKey === 'string'
-                      ? profile.data.oddsApiKey.trim()
-                      : '';
-                  if (userKey && ODDS_API_KEY_RE.test(userKey)) {
-                    return remember({
-                      ok: true,
-                      apiKey: userKey,
-                      keyId: await hashKeyId(userKey),
-                      keyScope: 'personal',
-                      keyLast4: userKey.slice(-4),
-                    });
-                  }
-                  specificFailure =
-                    'Skipped: no valid personal Odds API key saved in Firestore profile';
-                } catch (retryErr) {
-                  specificFailure =
-                    retryErr instanceof Error
-                      ? `Skipped: Firestore profile lookup failed (${retryErr.message.slice(0, 80)})`
-                      : 'Skipped: Firestore profile lookup failed';
-                }
-              }
-            } else {
-              specificFailure =
-                err instanceof Error
-                  ? `Skipped: Firestore profile lookup failed (${err.message.slice(0, 80)})`
-                  : 'Skipped: Firestore profile lookup failed';
-            }
+            return remember({
+              ok: false,
+              status: 'personal_key_missing',
+              reason: 'personal_key_missing: saved personal Odds API key in Firestore profile is invalid',
+            });
           }
+          personalLookupSucceeded = true;
+        } catch (retryErr) {
+          return remember(classifyLookupError(retryErr));
         }
+      } else {
+        return remember(classifyLookupError(err));
       }
     }
   }
 
-  // Fallback cleanly to Cloudflare Worker secrets ODDS_API_KEYS / ODDS_API_KEY
+  // Only reach shared Worker secrets when no ownerUid exists OR Firestore lookup
+  // definitively succeeded and confirmed the user has no personal Odds API key saved.
+  if (ownerUid && !personalLookupSucceeded) {
+    return remember({
+      ok: false,
+      status: 'firestore_key_lookup_failed',
+      reason: 'firestore_key_lookup_failed: personal Odds API key lookup did not complete',
+    });
+  }
+
   const { byPrincipal, fallback } = parseConfiguredOddsKeys(env);
   const emailLower = ownerEmail.trim().toLowerCase();
   const uidLower = ownerUid.trim().toLowerCase();
@@ -445,6 +552,7 @@ async function resolveClosingOddsKeyForOwner(params: {
   if (mappedPersonal && ODDS_API_KEY_RE.test(mappedPersonal)) {
     return remember({
       ok: true,
+      status: 'ok',
       apiKey: mappedPersonal,
       keyId: await hashKeyId(mappedPersonal),
       keyScope: 'personal',
@@ -454,6 +562,7 @@ async function resolveClosingOddsKeyForOwner(params: {
   if (fallback && ODDS_API_KEY_RE.test(fallback)) {
     return remember({
       ok: true,
+      status: 'ok',
       apiKey: fallback,
       keyId: await hashKeyId(fallback),
       keyScope: 'shared',
@@ -463,9 +572,9 @@ async function resolveClosingOddsKeyForOwner(params: {
 
   return remember({
     ok: false,
+    status: 'personal_key_missing',
     reason:
-      specificFailure ||
-      'Skipped: no personal Odds API key in Firestore profile and no ODDS_API_KEY secret configured',
+      'personal_key_missing: no personal Odds API key in Firestore profile and no shared ODDS_API_KEY secret configured',
   });
 }
 
@@ -948,7 +1057,8 @@ export async function getClosingMetricsSummaryWorker(params: {
   const oddsQuota: OddsQuotaInfo = await getQuotaForKeyWorker(
     resolved.keyId,
     resolved.keyScope,
-    resolved.keyLast4
+    resolved.keyLast4,
+    { status: resolved.status, errorMessage: resolved.errorMessage }
   );
 
   const watchedStmt = isCallerAdmin
@@ -1032,8 +1142,19 @@ export async function getClosingMetricsSummaryWorker(params: {
     game: string;
     start?: string;
     status: string;
+    errorCode?: string;
     reason: string;
   }> = [];
+
+  const classifyErrorCode = (status: string, reason: string): string => {
+    if (reason.startsWith('delegated_auth_stale:')) return 'delegated_auth_stale';
+    if (reason.startsWith('firestore_key_lookup_failed:')) return 'firestore_key_lookup_failed';
+    if (reason.startsWith('personal_key_missing:')) return 'personal_key_missing';
+    if (/monthly quota exhausted/i.test(reason)) return 'monthly_quota_exhausted';
+    if (status === 'budget_skipped') return 'daily_budget_exhausted';
+    if (status === 'snapshot_missing') return 'snapshot_missing';
+    return status || 'error';
+  };
 
   for (const w of watchedRows) {
     if (w.closing_captured_at > 0) continue;
@@ -1052,12 +1173,15 @@ export async function getClosingMetricsSummaryWorker(params: {
     ) {
       failedCount++;
       if (failureReasons.length < 10) {
+        const reason = w.closing_failure_reason || w.closing_status || 'Capture missed or failed';
+        const status = w.closing_status || 'error';
         failureReasons.push({
           eid: w.eid,
           game: w.game || w.eid,
           start: w.start || undefined,
-          status: w.closing_status || 'error',
-          reason: w.closing_failure_reason || w.closing_status || 'Capture missed or failed',
+          status,
+          errorCode: classifyErrorCode(status, reason),
+          reason,
         });
       }
     }
@@ -1568,7 +1692,8 @@ export async function pollClosingOddsWorker(
       const quota = await getQuotaForKeyWorker(
         keyResult.keyId,
         keyResult.keyScope,
-        keyResult.keyLast4
+        keyResult.keyLast4,
+        { status: keyResult.status }
       );
       if (quota.remaining !== null && quota.remaining < markets.length) {
         errorsCount++;

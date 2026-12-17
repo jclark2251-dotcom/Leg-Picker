@@ -618,17 +618,32 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         )
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400">
-                        {apiMetrics?.oddsQuota?.keyScope === 'personal'
-                          ? 'Your own 500/mo limit · 10 min shared cache'
-                          : '10 min cache · fetches only needed stat markets'}
+                        {apiMetrics?.oddsQuota?.keyStatus === 'delegated_auth_stale'
+                          ? 'Sign-in refresh needed before reading your personal key'
+                          : apiMetrics?.oddsQuota?.keyStatus === 'firestore_key_lookup_failed'
+                            ? 'Firestore key lookup failed — not falling back to old key'
+                            : apiMetrics?.oddsQuota?.keyScope === 'personal'
+                              ? 'Your own 500/mo limit · 10 min shared cache'
+                              : '10 min cache · fetches only needed stat markets'}
                       </div>
                     </div>
                     <span
                       className={`text-sm font-semibold ${
-                        oddsServerConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+                        oddsServerConfigured
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : apiMetrics?.oddsQuota?.keyStatus === 'delegated_auth_stale' ||
+                              apiMetrics?.oddsQuota?.keyStatus === 'firestore_key_lookup_failed'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      {oddsServerConfigured ? 'Configured ✓' : 'Not configured'}
+                      {oddsServerConfigured
+                        ? 'Configured ✓'
+                        : apiMetrics?.oddsQuota?.keyStatus === 'delegated_auth_stale'
+                          ? 'Auth stale'
+                          : apiMetrics?.oddsQuota?.keyStatus === 'firestore_key_lookup_failed'
+                            ? 'Lookup failed'
+                            : 'Not configured'}
                     </span>
                   </div>
 

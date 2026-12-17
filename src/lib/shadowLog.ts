@@ -131,6 +131,10 @@ export function sanitizeShadowLog(l: ShadowLegLog): ShadowLegLog {
     clv,
     clvProbDiff,
     oddsStatus,
+    ...(typeof l.alreadyBet === 'boolean' ? { alreadyBet: l.alreadyBet } : {}),
+    ...(typeof l.placementExclusionReason === 'string' && l.placementExclusionReason.trim()
+      ? { placementExclusionReason: l.placementExclusionReason.trim().slice(0, 160) }
+      : {}),
     marketChecked: Boolean(l.marketChecked || l.marketLookupTs != null || offered !== undefined || buildPrice != null),
     selectionTs: l.selectionTs ?? l.createdAt,
     schemaVersion: l.schemaVersion ?? (modelProb != null ? 2 : 1),
@@ -378,16 +382,41 @@ export function recordShadowBuildOutcome(
 
     const multiId = multiLegToId.get(id) ?? null;
     const includedInMulti = Boolean(multiId);
-    const exclusionReason = ev.eligible
-      ? includedInMulti
-        ? null
-        : existing.exclusionReason || 'Not selected in generated multi combinations'
-      : ev.exclusionReason || 'Excluded by filter';
+    const hasOriginalEligibility = typeof existing.eligible === 'boolean';
+
+    const evaluatedOriginalEligible =
+      ev.exclusionCode === 'already_bet' && typeof ev.originalEligible === 'boolean'
+        ? ev.originalEligible
+        : ev.eligible;
+    const evaluatedOriginalReason =
+      ev.exclusionCode === 'already_bet'
+        ? ev.originalExclusionReason ?? null
+        : ev.eligible
+          ? includedInMulti
+            ? null
+            : 'Not selected in generated multi combinations'
+          : ev.exclusionReason || 'Excluded by filter';
+
+    const nextEligible = hasOriginalEligibility ? existing.eligible : evaluatedOriginalEligible;
+    const nextExclusionReason = hasOriginalEligibility
+      ? existing.exclusionReason ?? null
+      : evaluatedOriginalReason;
+
+    const isAlreadyBet =
+      existing.alreadyBet === true ||
+      ev.alreadyBet === true ||
+      ev.exclusionCode === 'already_bet';
+    const nextPlacementReason =
+      existing.placementExclusionReason ??
+      ev.placementExclusionReason ??
+      (ev.exclusionCode === 'already_bet' ? ev.exclusionReason ?? null : null);
 
     const next: ShadowLegLog = sanitizeShadowLog({
       ...existing,
-      eligible: ev.eligible,
-      exclusionReason,
+      eligible: nextEligible,
+      exclusionReason: nextExclusionReason,
+      ...(isAlreadyBet ? { alreadyBet: true } : {}),
+      ...(nextPlacementReason ? { placementExclusionReason: nextPlacementReason } : {}),
       includedInMulti: existing.includedInMulti || includedInMulti,
       suggestedMultiId: existing.suggestedMultiId || multiId,
     });
@@ -421,9 +450,10 @@ export function recordShadowBetPlaced(bet: SavedBet, fallbackEid?: string): void
         ...existing,
         placed: true,
         placedBetId: bet.id,
+        alreadyBet: true,
         includedInMulti: true,
-        eligible: existing.eligible ?? true,
-        exclusionReason: null,
+        eligible: typeof existing.eligible === 'boolean' ? existing.eligible : existing.eligible ?? null,
+        exclusionReason: existing.exclusionReason ?? null,
         priceAtBuild: nextPriceAtBuild,
         odds: cleanPrice(existing.odds) ?? cleanPrice(leg.odds),
         offered: nextPriceAtBuild != null ? true : existing.offered,
@@ -756,8 +786,22 @@ export function mergeShadowLogsFromServer(serverLogs: ShadowLegLog[]): boolean {
       gameMargin: s.gameMargin ?? prev.gameMargin,
       marketChecked: Boolean(prev.marketChecked || s.marketChecked),
       marketLookupTs: prev.marketLookupTs ?? s.marketLookupTs,
-      eligible: prev.eligible ?? s.eligible,
-      exclusionReason: prev.exclusionReason ?? s.exclusionReason,
+      eligible:
+        typeof prev.eligible === 'boolean'
+          ? prev.eligible
+          : typeof s.eligible === 'boolean'
+            ? s.eligible
+            : prev.eligible ?? s.eligible,
+      exclusionReason:
+        typeof prev.eligible === 'boolean'
+          ? prev.exclusionReason ?? null
+          : typeof s.eligible === 'boolean'
+            ? s.exclusionReason ?? null
+            : prev.exclusionReason ?? s.exclusionReason,
+      ...(prev.alreadyBet === true || s.alreadyBet === true ? { alreadyBet: true } : {}),
+      ...(prev.placementExclusionReason ?? s.placementExclusionReason
+        ? { placementExclusionReason: prev.placementExclusionReason ?? s.placementExclusionReason }
+        : {}),
       includedInMulti: prev.includedInMulti ?? s.includedInMulti,
       suggestedMultiId: prev.suggestedMultiId ?? s.suggestedMultiId,
       placed: prev.placed ?? s.placed,
@@ -837,6 +881,8 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       'Closing Captured At',
       'Settled At',
       'Schema Version',
+      'Already Bet',
+      'Placement Exclusion Reason',
     ],
   ];
   logs.forEach((l) => {
@@ -897,6 +943,8 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       fmtTs(l.closingCapturedAt),
       fmtTs(l.settledAt),
       l.schemaVersion ?? 1,
+      l.alreadyBet ? 'Yes' : l.placed ? 'Yes' : 'No',
+      l.placementExclusionReason ?? '',
     ]);
   });
   return rows.map((r) => r.map(q).join(',')).join('\n');

@@ -615,26 +615,30 @@ export default {
       if (!idToken) {
         return jsonResponse({ error: 'Authentication required' }, 401);
       }
+      let decoded: Awaited<ReturnType<typeof verifyFirebaseIdToken>>;
       try {
         const projectId = getExpectedFirebaseProjectId(env);
-        const decoded = await verifyFirebaseIdToken(idToken, projectId);
-        if (!decoded.emailVerified) {
-          return jsonResponse({ error: 'Verified email required' }, 403);
-        }
-        const resolved = await resolveUserOddsKeyWorker(env, {
-          uid: decoded.uid,
-          email: decoded.email,
-          idToken,
-        });
-        const quota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4);
-        return jsonResponse({
-          configured: Boolean(resolved.apiKey),
-          quota,
-          isAdmin: isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified),
-        });
+        decoded = await verifyFirebaseIdToken(idToken, projectId);
       } catch {
         return jsonResponse({ error: 'Invalid or expired auth token' }, 401);
       }
+      if (!decoded.emailVerified) {
+        return jsonResponse({ error: 'Verified email required' }, 403);
+      }
+      const resolved = await resolveUserOddsKeyWorker(env, {
+        uid: decoded.uid,
+        email: decoded.email,
+        idToken,
+      });
+      const quota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+        status: resolved.status,
+        errorMessage: resolved.errorMessage,
+      });
+      return jsonResponse({
+        configured: Boolean(resolved.apiKey),
+        quota,
+        isAdmin: isAdminEmail(decoded.email, env.ADMIN_EMAILS, decoded.emailVerified),
+      });
     }
 
     if (url.pathname === '/api/live/odds/key' && request.method === 'POST') {
@@ -971,7 +975,8 @@ export default {
         const oddsQuota = await getQuotaForKeyWorker(
           resolved.keyId,
           resolved.keyScope,
-          resolved.keyLast4
+          resolved.keyLast4,
+          { status: resolved.status, errorMessage: resolved.errorMessage }
         );
         const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney' }).format(
           new Date()

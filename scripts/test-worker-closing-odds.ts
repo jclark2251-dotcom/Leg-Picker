@@ -705,8 +705,12 @@ async function main() {
   let secureTokenCalls = 0;
   let firestoreProfileReads = 0;
   let firestoreRevokeMode = false;
+  let firestoreProfileHttpStatus = 200;
   let userPersonalKeyInFirestore = PERSONAL_ODDS_KEY;
   let oddsRemainingHeader = 480;
+  let oddsEventsForceStatus = 200;
+  let oddsEventsForceBody = '';
+  let observedOddsApiKeys: string[] = [];
   let totalSubrequestsInLastRun = 0;
 
   const originalFetch = globalThis.fetch;
@@ -762,11 +766,17 @@ async function main() {
         return new Response(JSON.stringify({ documents: [] }), { status: 200 });
       }
       firestoreProfileReads++;
+      if (firestoreProfileHttpStatus !== 200) {
+        return new Response(
+          JSON.stringify({ error: { code: firestoreProfileHttpStatus, message: 'Injected Firestore error' } }),
+          { status: firestoreProfileHttpStatus, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify({
           name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${USER_UID}`,
           fields: {
-            oddsApiKey: { stringValue: userPersonalKeyInFirestore },
+            ...(userPersonalKeyInFirestore ? { oddsApiKey: { stringValue: userPersonalKeyInFirestore } } : {}),
             alertsOn: { booleanValue: true },
           },
         }),
@@ -817,7 +827,14 @@ async function main() {
     if (url.startsWith('https://api.the-odds-api.com/v4/sports/basketball_nba/events?')) {
       totalSubrequestsInLastRun++;
       oddsEventsCalls++;
-      assert.ok(url.includes(`apiKey=${encodeURIComponent(userPersonalKeyInFirestore)}`), 'Expected user personal Odds API key');
+      const reqApiKey = new URL(url).searchParams.get('apiKey') || '';
+      observedOddsApiKeys.push(reqApiKey);
+      if (oddsEventsForceStatus !== 200) {
+        return new Response(oddsEventsForceBody || JSON.stringify({ message: 'Error' }), {
+          status: oddsEventsForceStatus,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(
         JSON.stringify([
           { id: 'odds_evt_lakers_celtics', home_team: 'Los Angeles Lakers', away_team: 'Boston Celtics' },
@@ -842,8 +859,9 @@ async function main() {
       const marketCount = markets.split(',').filter(Boolean).length;
       oddsRemainingHeader = Math.max(0, oddsRemainingHeader - marketCount);
       const eventId = u.pathname.split('/').slice(-2)[0];
+      const reqApiKey = u.searchParams.get('apiKey') || '';
+      observedOddsApiKeys.push(reqApiKey);
       oddsDetailCalls.push({ eid: eventId, markets });
-      assert.ok(url.includes(`apiKey=${encodeURIComponent(userPersonalKeyInFirestore)}`), 'Expected user personal Odds API key');
 
       return new Response(
         JSON.stringify({
@@ -1559,6 +1577,350 @@ async function main() {
       };
       assert.equal(metricsJsonB.dailyOddsBudget.watchedGamesCount, 0);
       assert.equal(metricsJsonB.dailyOddsBudget.failureReasons.length, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 10: API Key Fallback Prevention (5 scenarios) + End-to-End D1 Eligibility Immutability
+    // ------------------------------------------------------------------
+    {
+      const SHARED_FALLBACK_KEY = 'old_exhausted_shared_worker_key_99999';
+      const envWithSharedFallback: WorkerEnv = {
+        ...baseEnv,
+        ODDS_API_KEY: SHARED_FALLBACK_KEY,
+        ODDS_API_KEYS: `user@legpicker.test=${SHARED_FALLBACK_KEY}`,
+      };
+
+      const syncInWindowGame = async (eid: string, envArg: WorkerEnv) => {
+        const tipSoon = new Date(Date.now() + 9 * 60_000).toISOString();
+        const { ctx, drain } = makeCtx();
+        await freshWorker.fetch(
+          new Request('https://legpicker.test/api/research/sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              watchedGames: [
+                {
+                  eid,
+                  game: 'BOS @ LAL',
+                  start: tipSoon,
+                  home: 'Los Angeles Lakers',
+                  away: 'Boston Celtics',
+                  pendingBetsCount: 1,
+                  shadowLegsCount: 1,
+                  markets: ['player_points_alternate'],
+                },
+              ],
+              shadowLogs: [],
+            }),
+          }),
+          envArg,
+          ctx
+        );
+        await drain();
+      };
+
+      // API Key Test 1: Personal Firestore key is authoritative even when shared ODDS_API_KEY exists
+      {
+        observedOddsApiKeys = [];
+        userPersonalKeyInFirestore = PERSONAL_ODDS_KEY;
+        firestoreProfileHttpStatus = 200;
+        const { ctx, drain } = makeCtx();
+        const statusRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/status', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          envWithSharedFallback,
+          ctx
+        );
+        await drain();
+        assert.equal(statusRes.status, 200);
+        const statusJson = (await statusRes.json()) as {
+          configured: boolean;
+          quota: { keyScope: string; keyLast4: string | null; keyStatus: string };
+        };
+        assert.equal(statusJson.configured, true);
+        assert.equal(statusJson.quota.keyScope, 'personal');
+        assert.equal(statusJson.quota.keyLast4, PERSONAL_ODDS_KEY.slice(-4));
+        assert.equal(statusJson.quota.keyStatus, 'ok');
+      }
+
+      // API Key Test 2: Firestore lookup fails (HTTP 500) -> MUST NOT fall back to ODDS_API_KEY / ODDS_API_KEYS
+      {
+        observedOddsApiKeys = [];
+        firestoreProfileHttpStatus = 500;
+        cacheStore.clear(); // force fresh /events call if any key leaked
+        const beforeOddsCalls = oddsDetailCalls.length;
+        await syncInWindowGame('401800010', envWithSharedFallback);
+        const { ctx: ctxCron, drain: drainCron } = makeCtx();
+        await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, envWithSharedFallback, ctxCron);
+        await drainCron();
+
+        assert.equal(oddsDetailCalls.length, beforeOddsCalls, 'Firestore 500 must NOT spend credits on fallback key');
+        assert.ok(!observedOddsApiKeys.includes(SHARED_FALLBACK_KEY), 'Firestore 500 must NEVER use fallback ODDS_API_KEY');
+        const wg = db.tables.closing_watched_games.get('401800010')!;
+        assert.equal(wg.closing_status, 'error');
+        assert.ok(String(wg.closing_failure_reason).startsWith('firestore_key_lookup_failed:'));
+        assert.ok(!/monthly quota exhausted/i.test(String(wg.closing_failure_reason)));
+
+        // Interactive status, /api/live/odds, and /api/metrics/api-calls also refuse silent fallback
+        const statusErrRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/status', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          envWithSharedFallback,
+          makeCtx().ctx
+        );
+        const statusErrJson = (await statusErrRes.json()) as {
+          configured: boolean;
+          quota: { keyScope: string; keyStatus: string };
+        };
+        assert.equal(statusErrJson.configured, false);
+        assert.equal(statusErrJson.quota.keyScope, 'none');
+        assert.equal(statusErrJson.quota.keyStatus, 'firestore_key_lookup_failed');
+
+        const liveErrRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds?home=Los%20Angeles%20Lakers&away=Boston%20Celtics&markets=player_points_alternate', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          envWithSharedFallback,
+          makeCtx().ctx
+        );
+        assert.equal(liveErrRes.status, 503);
+        const liveErrJson = (await liveErrRes.json()) as { error: string; quota: { keyStatus: string } };
+        assert.ok(liveErrJson.error.includes('firestore_key_lookup_failed'));
+        assert.equal(liveErrJson.quota.keyStatus, 'firestore_key_lookup_failed');
+        assert.ok(!observedOddsApiKeys.includes(SHARED_FALLBACK_KEY));
+
+        const metricsErrRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/metrics/api-calls', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
+          envWithSharedFallback,
+          makeCtx().ctx
+        );
+        const metricsErrJson = (await metricsErrRes.json()) as {
+          oddsQuota: { keyScope: string; keyStatus: string };
+          dailyOddsBudget: { failureReasons: Array<{ eid: string; errorCode?: string }> };
+        };
+        assert.equal(metricsErrJson.oddsQuota.keyStatus, 'firestore_key_lookup_failed');
+        assert.equal(
+          metricsErrJson.dailyOddsBudget.failureReasons.find((f) => f.eid === '401800010')?.errorCode,
+          'firestore_key_lookup_failed'
+        );
+        // Mark 401800010 captured so later tests don't re-evaluate it
+        db.tables.closing_watched_games.get('401800010')!.closing_captured_at = Date.now();
+        firestoreProfileHttpStatus = 200;
+      }
+
+      // API Key Test 3: Delegated Firebase auth stale / revoked -> MUST NOT fall back to ODDS_API_KEY
+      {
+        observedOddsApiKeys = [];
+        const { ctx: ctxSync, drain: drainSync } = makeCtx();
+        await freshWorker.fetch(
+          new Request('https://legpicker.test/api/research/sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              watchedGames: [
+                {
+                  eid: '401800011',
+                  game: 'BOS @ LAL',
+                  start: new Date(Date.now() + 25 * 60_000).toISOString(),
+                  home: 'Los Angeles Lakers',
+                  away: 'Boston Celtics',
+                  pendingBetsCount: 1,
+                  shadowLegsCount: 1,
+                  markets: ['player_points_alternate'],
+                },
+              ],
+              shadowLogs: [],
+            }),
+          }),
+          envWithSharedFallback,
+          ctxSync
+        );
+        await drainSync();
+
+        firestoreRevokeMode = true;
+        const cu = db.tables.closing_users.get(USER_UID)!;
+        cu.id_token_expires_at = Date.now() - 60_000; // force refresh token exchange -> TOKEN_EXPIRED
+        const wu = db.tables.worker_users.get(USER_UID);
+        if (wu) wu.id_token_expires_at = Date.now() - 60_000;
+        const beforeOddsCalls = oddsDetailCalls.length;
+        const { ctx, drain } = makeCtx();
+        await freshWorker.scheduled(
+          { scheduledTime: Date.now() + 12 * 60_000, cron: '*/2 * * * *' },
+          envWithSharedFallback,
+          ctx
+        );
+        await drain();
+
+        assert.equal(oddsDetailCalls.length, beforeOddsCalls, 'Revoked delegated auth must NOT call Odds API with shared key');
+        assert.ok(!observedOddsApiKeys.includes(SHARED_FALLBACK_KEY), 'Revoked delegated auth must NEVER fall back to ODDS_API_KEY');
+        const wg = db.tables.closing_watched_games.get('401800011')!;
+        assert.equal(wg.closing_status, 'error');
+        assert.ok(String(wg.closing_failure_reason).startsWith('delegated_auth_stale:'));
+        assert.ok(!/monthly quota exhausted/i.test(String(wg.closing_failure_reason)));
+
+        // Interactive Firestore 401 also returns delegated_auth_stale without fallback
+        firestoreProfileHttpStatus = 401;
+        const statusStaleRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/status', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          envWithSharedFallback,
+          makeCtx().ctx
+        );
+        const statusStaleJson = (await statusStaleRes.json()) as {
+          configured: boolean;
+          quota: { keyStatus: string; keyScope: string };
+        };
+        assert.equal(statusStaleJson.configured, false);
+        assert.equal(statusStaleJson.quota.keyScope, 'none');
+        assert.equal(statusStaleJson.quota.keyStatus, 'delegated_auth_stale');
+
+        firestoreProfileHttpStatus = 200;
+        firestoreRevokeMode = false;
+        db.tables.closing_watched_games.get('401800011')!.closing_captured_at = Date.now();
+
+        // Re-arm closing_users cleanly for subsequent tests
+        await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/key', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+          }),
+          baseEnv,
+          makeCtx().ctx
+        );
+      }
+
+      // API Key Test 4: User explicitly has NO personal key in Firestore (200 OK empty) -> shared Worker key works ONLY when explicitly configured, otherwise personal_key_missing
+      {
+        userPersonalKeyInFirestore = '';
+        const sharedOnlyEnv: WorkerEnv = {
+          ...baseEnv,
+          ODDS_API_KEY: SHARED_FALLBACK_KEY,
+        };
+        const statusSharedRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/status', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          sharedOnlyEnv,
+          makeCtx().ctx
+        );
+        const statusSharedJson = (await statusSharedRes.json()) as {
+          configured: boolean;
+          quota: { keyScope: string; keyStatus: string };
+        };
+        assert.equal(statusSharedJson.configured, true);
+        assert.equal(statusSharedJson.quota.keyScope, 'shared');
+        assert.equal(statusSharedJson.quota.keyStatus, 'ok');
+
+        // Without any shared secret configured -> personal_key_missing
+        const statusNoneRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds/status', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          baseEnv,
+          makeCtx().ctx
+        );
+        const statusNoneJson = (await statusNoneRes.json()) as {
+          configured: boolean;
+          quota: { keyScope: string; keyStatus: string };
+        };
+        assert.equal(statusNoneJson.configured, false);
+        assert.equal(statusNoneJson.quota.keyScope, 'none');
+        assert.equal(statusNoneJson.quota.keyStatus, 'personal_key_missing');
+
+        userPersonalKeyInFirestore = PERSONAL_ODDS_KEY;
+      }
+
+      // API Key Test 5: Non-quota 401 rejected key is NOT misclassified as monthly quota exhaustion; genuine OUT_OF_USAGE_CREDITS IS
+      {
+        cacheStore.clear();
+        oddsEventsForceStatus = 401;
+        oddsEventsForceBody = JSON.stringify({ message: 'Invalid API key', error_code: 'INVALID_KEY' });
+        const invalidKeyRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds?home=Los%20Angeles%20Lakers&away=Boston%20Celtics&markets=player_points_alternate', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          baseEnv,
+          makeCtx().ctx
+        );
+        assert.equal(invalidKeyRes.status, 401, 'Non-quota 401 must stay 401, not 429 quota exhausted');
+        const invalidKeyJson = (await invalidKeyRes.json()) as { error: string; quota: { remaining: number | null } };
+        assert.ok(invalidKeyJson.error.includes('rejected by The Odds API'));
+        assert.notEqual(invalidKeyJson.quota.remaining, 0, 'Non-quota 401 must NOT overwrite remaining quota to 0');
+
+        oddsEventsForceStatus = 401;
+        oddsEventsForceBody = JSON.stringify({ message: 'Usage quota has been reached', error_code: 'OUT_OF_USAGE_CREDITS' });
+        const exhaustedRes = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/live/odds?home=Los%20Angeles%20Lakers&away=Boston%20Celtics&markets=player_points_alternate', {
+            headers: { Authorization: `Bearer ${userToken}` },
+          }),
+          baseEnv,
+          makeCtx().ctx
+        );
+        assert.equal(exhaustedRes.status, 429, 'OUT_OF_USAGE_CREDITS must return 429');
+        const exhaustedJson = (await exhaustedRes.json()) as { quota: { remaining: number | null } };
+        assert.equal(exhaustedJson.quota.remaining, 0);
+
+        oddsEventsForceStatus = 200;
+        oddsEventsForceBody = '';
+      }
+
+      // End-to-End Worker D1 Eligibility Immutability via /api/research/sync
+      {
+        const origLog = {
+          ...syncLogs[0],
+          id: 'log-eligibility-immutable',
+          eligible: true,
+          exclusionReason: null,
+        };
+        const { ctx: c1, drain: d1 } = makeCtx();
+        const r1 = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/research/sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ watchedGames: [], shadowLogs: [origLog] }),
+          }),
+          baseEnv,
+          c1
+        );
+        await d1();
+        assert.equal(r1.status, 200);
+
+        // Stale client later sends already_bet false eligibility -> D1 preserves true & records alreadyBet separately
+        const { ctx: c2, drain: d2 } = makeCtx();
+        const r2 = await freshWorker.fetch(
+          new Request('https://legpicker.test/api/research/sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              watchedGames: [],
+              shadowLogs: [
+                {
+                  ...origLog,
+                  eligible: false,
+                  exclusionReason: 'Player already included in a saved bet on this slate',
+                },
+              ],
+            }),
+          }),
+          baseEnv,
+          c2
+        );
+        await d2();
+        assert.equal(r2.status, 200);
+        const stored = JSON.parse(
+          String(db.tables.closing_shadow_logs.get(`${USER_UID}::log-eligibility-immutable`)!.payload_json)
+        );
+        assert.equal(stored.eligible, true);
+        assert.equal(stored.exclusionReason, null);
+        assert.equal(stored.alreadyBet, true);
+        assert.equal(stored.placementExclusionReason, 'Player already included in a saved bet on this slate');
+      }
     }
 
     const allLogsJoined = loggedLines.join('\n');

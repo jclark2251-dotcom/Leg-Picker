@@ -233,6 +233,10 @@ export function sanitizeShadowLogWorker(raw: ShadowLegLog, nowMs = Date.now()): 
     eligible: typeof raw.eligible === 'boolean' ? raw.eligible : null,
     exclusionReason:
       typeof raw.exclusionReason === 'string' ? raw.exclusionReason.slice(0, 160) : null,
+    ...(typeof raw.alreadyBet === 'boolean' ? { alreadyBet: raw.alreadyBet } : {}),
+    ...(typeof raw.placementExclusionReason === 'string' && raw.placementExclusionReason.trim()
+      ? { placementExclusionReason: raw.placementExclusionReason.trim().slice(0, 160) }
+      : {}),
     includedInMulti: typeof raw.includedInMulti === 'boolean' ? raw.includedInMulti : null,
     suggestedMultiId:
       typeof raw.suggestedMultiId === 'string' ? raw.suggestedMultiId.slice(0, 80) : null,
@@ -535,8 +539,47 @@ export function mergeIncomingShadowLogWorker(
       marketChecked: Boolean(existing.marketChecked || incoming.marketChecked),
       marketLookupTs: existing.marketLookupTs ?? incoming.marketLookupTs,
       oddsStatus: incoming.oddsStatus ?? existing.oddsStatus,
-      eligible: incoming.eligible ?? existing.eligible,
-      exclusionReason: incoming.exclusionReason ?? existing.exclusionReason,
+      eligible:
+        typeof existing.eligible === 'boolean'
+          ? existing.eligible
+          : typeof incoming.eligible === 'boolean'
+            ? incoming.eligible === false &&
+              typeof incoming.exclusionReason === 'string' &&
+              /already included in a saved bet/i.test(incoming.exclusionReason)
+              ? null
+              : incoming.eligible
+            : existing.eligible ?? null,
+      exclusionReason:
+        typeof existing.eligible === 'boolean'
+          ? existing.exclusionReason ?? null
+          : typeof incoming.eligible === 'boolean'
+            ? incoming.eligible === false &&
+              typeof incoming.exclusionReason === 'string' &&
+              /already included in a saved bet/i.test(incoming.exclusionReason)
+              ? null
+              : incoming.exclusionReason ?? null
+            : existing.exclusionReason ?? null,
+      ...(existing.alreadyBet === true ||
+      incoming.alreadyBet === true ||
+      (incoming.eligible === false &&
+        typeof incoming.exclusionReason === 'string' &&
+        /already included in a saved bet/i.test(incoming.exclusionReason))
+        ? { alreadyBet: true }
+        : {}),
+      ...(existing.placementExclusionReason ??
+      incoming.placementExclusionReason ??
+      (incoming.eligible === false &&
+      typeof incoming.exclusionReason === 'string' &&
+      /already included in a saved bet/i.test(incoming.exclusionReason)
+        ? incoming.exclusionReason
+        : undefined)
+        ? {
+            placementExclusionReason:
+              existing.placementExclusionReason ??
+              incoming.placementExclusionReason ??
+              incoming.exclusionReason,
+          }
+        : {}),
       includedInMulti: existing.includedInMulti || incoming.includedInMulti || null,
       suggestedMultiId: existing.suggestedMultiId || incoming.suggestedMultiId,
       placed: existing.placed || incoming.placed || null,

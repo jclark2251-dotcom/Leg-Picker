@@ -565,6 +565,10 @@ export interface CandidateEvaluation {
   eligible: boolean;
   exclusionCode?: CandidateExclusionCode;
   exclusionReason?: string;
+  alreadyBet?: boolean;
+  placementExclusionReason?: string;
+  originalEligible?: boolean;
+  originalExclusionReason?: string | null;
 }
 
 export interface AutoMultiBuildSummary {
@@ -678,11 +682,20 @@ export function buildAutoMultis(
       Boolean(c.eid && usedByEid.get(c.eid)?.has(c.pid));
     if (alreadyInSavedBet) {
       alreadyBetCount++;
+      const flags = learn ? getCandidateFlags(c, ins) : [];
+      const originalEligible = flags.length === 0;
+      const originalExclusionReason =
+        flags.length > 0 ? `History filter: ${flags.map((f) => f.lab).join(', ')}` : null;
+      const placementReason = 'Player already included in a saved bet on this slate';
       evaluations.push({
         cand: c,
         eligible: false,
         exclusionCode: 'already_bet',
-        exclusionReason: 'Player already included in a saved bet on this slate',
+        exclusionReason: placementReason,
+        alreadyBet: true,
+        placementExclusionReason: placementReason,
+        originalEligible,
+        originalExclusionReason,
       });
       continue;
     }

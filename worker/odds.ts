@@ -1,5 +1,6 @@
-import type { Bookmaker, OddsQuotaInfo } from '../src/types';
+import type { Bookmaker, OddsKeyResolutionStatus, OddsQuotaInfo } from '../src/types';
 import {
+  FirestoreHttpError,
   getExpectedFirebaseDatabaseId,
   getExpectedFirebaseProjectId,
   getUserProfileWithIdToken,
@@ -153,16 +154,31 @@ async function hashKeyId(apiKey: string): Promise<string> {
   return hex;
 }
 
-export async function resolveUserOddsKeyWorker(
-  env: WorkerEnv,
-  principal: { uid?: string; email?: string; idToken?: string }
-): Promise<{
+export interface ResolvedUserOddsKeyResult {
   apiKey: string;
   keyId: string;
   keyScope: 'personal' | 'shared' | 'none';
   keyLast4: string | null;
-}> {
-  if (principal.uid && principal.idToken) {
+  status: OddsKeyResolutionStatus;
+  errorMessage?: string | null;
+}
+
+export async function resolveUserOddsKeyWorker(
+  env: WorkerEnv,
+  principal: { uid?: string; email?: string; idToken?: string },
+  options: { skipFirestore?: boolean } = {}
+): Promise<ResolvedUserOddsKeyResult> {
+  if (!options.skipFirestore && principal.uid) {
+    if (!principal.idToken) {
+      return {
+        apiKey: '',
+        keyId: 'none',
+        keyScope: 'none',
+        keyLast4: null,
+        status: 'delegated_auth_stale',
+        errorMessage: 'delegated_auth_stale: Missing Firebase auth token for personal Odds API key lookup',
+      };
+    }
     try {
       const projectId = getExpectedFirebaseProjectId(env);
       const databaseId = getExpectedFirebaseDatabaseId(env);
@@ -172,18 +188,53 @@ export async function resolveUserOddsKeyWorker(
         principal.uid,
         principal.idToken
       );
-      const userKey =
+      const rawUserKey =
         typeof profile?.data?.oddsApiKey === 'string' ? profile.data.oddsApiKey.trim() : '';
-      if (userKey && ODDS_API_KEY_RE.test(userKey)) {
+      if (rawUserKey) {
+        if (ODDS_API_KEY_RE.test(rawUserKey)) {
+          return {
+            apiKey: rawUserKey,
+            keyId: await hashKeyId(rawUserKey),
+            keyScope: 'personal',
+            keyLast4: rawUserKey.slice(-4),
+            status: 'ok',
+            errorMessage: null,
+          };
+        }
         return {
-          apiKey: userKey,
-          keyId: await hashKeyId(userKey),
-          keyScope: 'personal',
-          keyLast4: userKey.slice(-4),
+          apiKey: '',
+          keyId: 'none',
+          keyScope: 'none',
+          keyLast4: null,
+          status: 'personal_key_missing',
+          errorMessage: 'personal_key_missing: Saved personal Odds API key in profile has an invalid format',
         };
       }
-    } catch {
-      // Fall back cleanly to server env keys if Firestore lookup fails transiently
+      // Firestore lookup succeeded and user explicitly has no personal key saved;
+      // safe to check shared Worker secrets below if configured.
+    } catch (err) {
+      if (err instanceof FirestoreHttpError && (err.status === 401 || err.status === 403)) {
+        return {
+          apiKey: '',
+          keyId: 'none',
+          keyScope: 'none',
+          keyLast4: null,
+          status: 'delegated_auth_stale',
+          errorMessage: 'delegated_auth_stale: Firebase auth token expired or rejected during Firestore key lookup',
+        };
+      }
+      const msg =
+        err instanceof Error
+          ? err.message.slice(0, 120)
+          : 'Firestore profile lookup failed';
+      return {
+        apiKey: '',
+        keyId: 'none',
+        keyScope: 'none',
+        keyLast4: null,
+        status: 'firestore_key_lookup_failed',
+        errorMessage: `firestore_key_lookup_failed: ${msg}`,
+      };
     }
   }
 
@@ -191,34 +242,48 @@ export async function resolveUserOddsKeyWorker(
   const email = (principal.email || '').trim().toLowerCase();
   const uid = (principal.uid || '').trim().toLowerCase();
   const personal = (email && byPrincipal.get(email)) || (uid && byPrincipal.get(uid)) || '';
-  if (personal) {
+  if (personal && ODDS_API_KEY_RE.test(personal)) {
     return {
       apiKey: personal,
       keyId: await hashKeyId(personal),
       keyScope: 'personal',
       keyLast4: personal.slice(-4),
+      status: 'ok',
+      errorMessage: null,
     };
   }
-  if (fallback) {
+  if (fallback && ODDS_API_KEY_RE.test(fallback)) {
     return {
       apiKey: fallback,
       keyId: await hashKeyId(fallback),
       keyScope: 'shared',
       keyLast4: null,
+      status: 'ok',
+      errorMessage: null,
     };
   }
-  return { apiKey: '', keyId: 'none', keyScope: 'none', keyLast4: null };
+  return {
+    apiKey: '',
+    keyId: 'none',
+    keyScope: 'none',
+    keyLast4: null,
+    status: 'personal_key_missing',
+    errorMessage: 'personal_key_missing: No personal Odds API key saved and no shared Worker key configured',
+  };
 }
 
 export async function getQuotaForKeyWorker(
   keyId: string,
   keyScope: 'personal' | 'shared' | 'none',
-  keyLast4: string | null = null
+  keyLast4: string | null = null,
+  keyMeta?: { status?: OddsKeyResolutionStatus; errorMessage?: string | null }
 ): Promise<OddsQuotaInfo> {
   const existing =
     keyId !== 'none'
       ? await readCacheJson<CachedQuotaRecord>(`https://cache.legpicker.internal/odds-quota/${keyId}`)
       : null;
+  const keyStatus: OddsKeyResolutionStatus =
+    keyMeta?.status ?? (keyScope === 'none' ? 'personal_key_missing' : 'ok');
   return {
     remaining: existing?.remaining ?? null,
     used: existing?.used ?? null,
@@ -227,6 +292,8 @@ export async function getQuotaForKeyWorker(
     updatedAt: existing?.updatedAt || 0,
     keyScope,
     keyLast4: keyScope === 'personal' ? keyLast4 : null,
+    keyStatus,
+    keyError: keyMeta?.errorMessage ?? null,
   };
 }
 
@@ -310,7 +377,11 @@ async function fetchOddsApiJsonWorker<T>(
 
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
-    if (res.status === 401 || res.status === 429 || /OUT_OF_USAGE_CREDITS/i.test(bodyText)) {
+    const outOfCredits =
+      res.status === 429 ||
+      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
+      (res.status === 401 && remNum === 0);
+    if (outOfCredits) {
       const exhaustedRecord: CachedQuotaRecord = {
         remaining: 0,
         used: nextQuota.used,
@@ -328,7 +399,22 @@ async function fetchOddsApiJsonWorker<T>(
         keyScope === 'personal'
           ? 'Your personal Odds API free-tier limit is reached (0/500 credits left). Type Sportsbet odds manually.'
           : 'Monthly Odds API free-tier limit reached (0/500 credits left). Type Sportsbet odds manually.',
-        { ...exhaustedRecord, keyScope, keyLast4: keyScope === 'personal' ? keyLast4 : null }
+        {
+          ...exhaustedRecord,
+          keyScope,
+          keyLast4: keyScope === 'personal' ? keyLast4 : null,
+          keyStatus: 'ok',
+          keyError: null,
+        }
+      );
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new OddsWorkerError(
+        401,
+        keyScope === 'personal'
+          ? 'Your personal Odds API key was rejected by The Odds API. Update it in Settings.'
+          : 'Configured Odds API key was rejected by The Odds API.',
+        nextQuota
       );
     }
     throw new OddsWorkerError(502, `${res.status} upstream error`, nextQuota);
@@ -382,8 +468,9 @@ export async function verifyAndSaveUserOddsKeyWorker(
   const keyId = await hashKeyId(cleanKey);
   const keyLast4 = cleanKey.slice(-4);
   const prev = await getQuotaForKeyWorker(keyId, 'personal', keyLast4);
+  const outOfCredits = res.status === 429 || (res.status === 401 && remNum === 0);
   const record: CachedQuotaRecord = {
-    remaining: Number.isFinite(remNum) ? remNum : res.status === 429 ? 0 : prev.remaining,
+    remaining: Number.isFinite(remNum) ? remNum : outOfCredits ? 0 : prev.remaining,
     used: Number.isFinite(usedNum) ? usedNum : prev.used,
     lastCost: 0,
     monthlyLimit: ODDS_MONTHLY_LIMIT,
@@ -407,6 +494,8 @@ export async function verifyAndSaveUserOddsKeyWorker(
       ...record,
       keyScope: 'personal',
       keyLast4,
+      keyStatus: 'ok',
+      keyError: null,
     },
   };
 }
@@ -419,11 +508,18 @@ export async function clearUserOddsKeyWorker(
   const databaseId = getExpectedFirebaseDatabaseId(env);
   await updateUserOddsApiKeyWithIdToken(projectId, databaseId, params.uid, '', params.idToken);
 
-  const fallback = await resolveUserOddsKeyWorker(env, {
-    uid: params.uid,
-    email: params.email,
+  const fallback = await resolveUserOddsKeyWorker(
+    env,
+    {
+      uid: params.uid,
+      email: params.email,
+    },
+    { skipFirestore: true }
+  );
+  const quota = await getQuotaForKeyWorker(fallback.keyId, fallback.keyScope, fallback.keyLast4, {
+    status: fallback.status,
+    errorMessage: fallback.errorMessage,
   });
-  const quota = await getQuotaForKeyWorker(fallback.keyId, fallback.keyScope, fallback.keyLast4);
   return {
     configured: Boolean(fallback.apiKey),
     quota,
@@ -452,7 +548,10 @@ export async function fetchLiveOddsWorker(
 }> {
   const { home, away, marketsParam, uid, email, idToken } = params;
   const resolved = await resolveUserOddsKeyWorker(env, { uid, email, idToken });
-  const userQuota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4);
+  const userQuota = await getQuotaForKeyWorker(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+    status: resolved.status,
+    errorMessage: resolved.errorMessage,
+  });
   const requestedMarkets = parseRequestedMarkets(marketsParam);
 
   const now = Date.now();
@@ -479,9 +578,10 @@ export async function fetchLiveOddsWorker(
   }
 
   if (!resolved.apiKey || resolved.keyScope === 'none') {
+    const status = resolved.status === 'delegated_auth_stale' ? 401 : 503;
     throw new OddsWorkerError(
-      503,
-      'ODDS_API_KEY is not configured on the server',
+      status,
+      resolved.errorMessage || 'ODDS_API_KEY is not configured on the server',
       userQuota
     );
   }

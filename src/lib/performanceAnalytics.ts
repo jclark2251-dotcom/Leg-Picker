@@ -519,6 +519,9 @@ export function computeShadowPerformanceReport(
       else if (/already included|saved bet/i.test(reason)) excludedAlreadyBetCount++;
       else if (/out|susp|player status/i.test(reason)) excludedRuledOutCount++;
     }
+    if (l.alreadyBet === true && !(l.eligible === false && /already included|saved bet/i.test(l.exclusionReason || ''))) {
+      excludedAlreadyBetCount++;
+    }
 
     if (l.includedInMulti || l.suggestedMultiId) {
       includedInMultiCount++;

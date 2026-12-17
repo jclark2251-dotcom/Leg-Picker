@@ -269,6 +269,8 @@ export interface ShadowLegLog {
   oddsStatus?: ShadowOddsStatus;
   eligible?: boolean | null;
   exclusionReason?: string | null;
+  alreadyBet?: boolean | null;
+  placementExclusionReason?: string | null;
   includedInMulti?: boolean | null;
   suggestedMultiId?: string | null;
   placed?: boolean | null;
@@ -321,6 +323,12 @@ export interface DailyApiMetrics {
   oddsCached: number;
 }
 
+export type OddsKeyResolutionStatus =
+  | 'ok'
+  | 'delegated_auth_stale'
+  | 'firestore_key_lookup_failed'
+  | 'personal_key_missing';
+
 export interface OddsQuotaInfo {
   remaining: number | null;
   used: number | null;
@@ -329,6 +337,8 @@ export interface OddsQuotaInfo {
   updatedAt: number;
   keyScope?: 'personal' | 'shared' | 'none';
   keyLast4?: string | null;
+  keyStatus?: OddsKeyResolutionStatus;
+  keyError?: string | null;
 }
 
 export interface ClosingSnapshotLogEntry {
@@ -368,6 +378,7 @@ export interface ApiMetricsSnapshot {
       game: string;
       start?: string;
       status: string;
+      errorCode?: OddsKeyResolutionStatus | string;
       reason: string;
     }>;
     recentClosingLogs?: ClosingSnapshotLogEntry[];

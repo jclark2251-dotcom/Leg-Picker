@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
@@ -11,6 +12,7 @@ import type {
   BoxPlayerStat,
   ClosingSnapshotLogEntry,
   GameLogEntry,
+  OddsKeyResolutionStatus,
   OddsQuotaInfo,
   OddsSnapshotCapture,
   OddsSnapshotDoc,
@@ -34,6 +36,7 @@ import { buildLegMissReview } from './src/lib/missReview';
 import {
   DEFAULT_FIREBASE_DATABASE_ID,
   DEFAULT_FIREBASE_PROJECT_ID,
+  FirestoreHttpError,
   getUserProfileWithIdToken,
   updateUserOddsApiKeyWithIdToken,
 } from './worker/firestore';
@@ -1421,6 +1424,10 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
     eligible: typeof raw.eligible === 'boolean' ? raw.eligible : null,
     exclusionReason:
       typeof raw.exclusionReason === 'string' ? raw.exclusionReason.slice(0, 160) : null,
+    ...(typeof raw.alreadyBet === 'boolean' ? { alreadyBet: raw.alreadyBet } : {}),
+    ...(typeof raw.placementExclusionReason === 'string' && raw.placementExclusionReason.trim()
+      ? { placementExclusionReason: raw.placementExclusionReason.trim().slice(0, 160) }
+      : {}),
     includedInMulti: typeof raw.includedInMulti === 'boolean' ? raw.includedInMulti : null,
     suggestedMultiId:
       typeof raw.suggestedMultiId === 'string' ? raw.suggestedMultiId.slice(0, 80) : null,
@@ -1955,41 +1962,98 @@ async function resolveUserOddsKey(
   keyId: string;
   keyScope: 'personal' | 'shared' | 'none';
   keyLast4: string | null;
+  status: OddsKeyResolutionStatus;
+  errorMessage?: string | null;
 }> {
-  if (!options.skipFirestore && req.uid && req.idToken && FIREBASE_PROJECT_ID && FIREBASE_DATABASE_ID) {
-    try {
-      const profile = await getUserProfileWithIdToken(
-        FIREBASE_PROJECT_ID,
-        FIREBASE_DATABASE_ID,
-        req.uid,
-        req.idToken
-      );
-      const userKey =
-        typeof profile?.data?.oddsApiKey === 'string' ? profile.data.oddsApiKey.trim() : '';
-      if (userKey && ODDS_API_KEY_RE.test(userKey)) {
-        inMemoryPersonalOddsKeys.set(req.uid, userKey);
+  let personalLookupConfirmedEmpty = false;
+
+  if (!options.skipFirestore && req.uid) {
+    if (req.idToken && FIREBASE_PROJECT_ID && FIREBASE_DATABASE_ID) {
+      try {
+        const profile = await getUserProfileWithIdToken(
+          FIREBASE_PROJECT_ID,
+          FIREBASE_DATABASE_ID,
+          req.uid,
+          req.idToken
+        );
+        const rawUserKey =
+          typeof profile?.data?.oddsApiKey === 'string' ? profile.data.oddsApiKey.trim() : '';
+        if (rawUserKey) {
+          if (ODDS_API_KEY_RE.test(rawUserKey)) {
+            inMemoryPersonalOddsKeys.set(req.uid, rawUserKey);
+            return {
+              apiKey: rawUserKey,
+              keyId: hashKeyId(rawUserKey),
+              keyScope: 'personal',
+              keyLast4: rawUserKey.slice(-4),
+              status: 'ok',
+              errorMessage: null,
+            };
+          }
+          return {
+            apiKey: '',
+            keyId: 'none',
+            keyScope: 'none',
+            keyLast4: null,
+            status: 'personal_key_missing',
+            errorMessage: 'personal_key_missing: Saved personal Odds API key in profile has an invalid format',
+          };
+        }
+        inMemoryPersonalOddsKeys.delete(req.uid);
+        personalLookupConfirmedEmpty = true;
+      } catch (err) {
+        if (err instanceof FirestoreHttpError && (err.status === 401 || err.status === 403)) {
+          return {
+            apiKey: '',
+            keyId: 'none',
+            keyScope: 'none',
+            keyLast4: null,
+            status: 'delegated_auth_stale',
+            errorMessage: 'delegated_auth_stale: Firebase auth token expired or rejected during Firestore key lookup',
+          };
+        }
+        const msg =
+          err instanceof Error ? err.message.slice(0, 120) : 'Firestore profile lookup failed';
         return {
-          apiKey: userKey,
-          keyId: hashKeyId(userKey),
-          keyScope: 'personal',
-          keyLast4: userKey.slice(-4),
+          apiKey: '',
+          keyId: 'none',
+          keyScope: 'none',
+          keyLast4: null,
+          status: 'firestore_key_lookup_failed',
+          errorMessage: `firestore_key_lookup_failed: ${msg}`,
         };
       }
-      if (profile && !userKey) {
-        inMemoryPersonalOddsKeys.delete(req.uid);
+    } else {
+      const cachedPersonal = inMemoryPersonalOddsKeys.get(req.uid) || '';
+      if (cachedPersonal && ODDS_API_KEY_RE.test(cachedPersonal)) {
+        return {
+          apiKey: cachedPersonal,
+          keyId: hashKeyId(cachedPersonal),
+          keyScope: 'personal',
+          keyLast4: cachedPersonal.slice(-4),
+          status: 'ok',
+          errorMessage: null,
+        };
       }
-    } catch {
-      // Fall back to in-memory / env keys on transient Firestore failure
+      return {
+        apiKey: '',
+        keyId: 'none',
+        keyScope: 'none',
+        keyLast4: null,
+        status: 'delegated_auth_stale',
+        errorMessage: 'delegated_auth_stale: No personal key or auth token available in server memory — reopen app while signed in',
+      };
     }
   }
 
-  const cachedPersonal = !options.skipFirestore && req.uid ? inMemoryPersonalOddsKeys.get(req.uid) || '' : '';
-  if (cachedPersonal && ODDS_API_KEY_RE.test(cachedPersonal)) {
+  if (req.uid && !options.skipFirestore && !personalLookupConfirmedEmpty) {
     return {
-      apiKey: cachedPersonal,
-      keyId: hashKeyId(cachedPersonal),
-      keyScope: 'personal',
-      keyLast4: cachedPersonal.slice(-4),
+      apiKey: '',
+      keyId: 'none',
+      keyScope: 'none',
+      keyLast4: null,
+      status: 'firestore_key_lookup_failed',
+      errorMessage: 'firestore_key_lookup_failed: Personal Odds API key lookup did not complete',
     };
   }
 
@@ -1997,31 +2061,45 @@ async function resolveUserOddsKey(
   const email = (req.email || '').trim().toLowerCase();
   const uid = (req.uid || '').trim().toLowerCase();
   const personal = (email && byPrincipal.get(email)) || (uid && byPrincipal.get(uid)) || '';
-  if (personal) {
+  if (personal && ODDS_API_KEY_RE.test(personal)) {
     return {
       apiKey: personal,
       keyId: hashKeyId(personal),
       keyScope: 'personal',
       keyLast4: personal.slice(-4),
+      status: 'ok',
+      errorMessage: null,
     };
   }
-  if (fallback) {
+  if (fallback && ODDS_API_KEY_RE.test(fallback)) {
     return {
       apiKey: fallback,
       keyId: hashKeyId(fallback),
       keyScope: 'shared',
       keyLast4: null,
+      status: 'ok',
+      errorMessage: null,
     };
   }
-  return { apiKey: '', keyId: 'none', keyScope: 'none', keyLast4: null };
+  return {
+    apiKey: '',
+    keyId: 'none',
+    keyScope: 'none',
+    keyLast4: null,
+    status: 'personal_key_missing',
+    errorMessage: 'personal_key_missing: No personal Odds API key saved and no shared server key configured',
+  };
 }
 
 function getQuotaForKey(
   keyId: string,
   keyScope: 'personal' | 'shared' | 'none',
-  keyLast4: string | null = null
+  keyLast4: string | null = null,
+  keyMeta?: { status?: OddsKeyResolutionStatus; errorMessage?: string | null }
 ): OddsQuotaInfo {
   const existing = keyId !== 'none' ? cacheState.oddsQuotaByKey[keyId] : undefined;
+  const keyStatus: OddsKeyResolutionStatus =
+    keyMeta?.status ?? (keyScope === 'none' ? 'personal_key_missing' : 'ok');
   return {
     remaining: existing?.remaining ?? null,
     used: existing?.used ?? null,
@@ -2030,6 +2108,8 @@ function getQuotaForKey(
     updatedAt: existing?.updatedAt || 0,
     keyScope,
     keyLast4: keyScope === 'personal' ? keyLast4 : null,
+    keyStatus,
+    keyError: keyMeta?.errorMessage ?? null,
   };
 }
 
@@ -2094,7 +2174,11 @@ async function fetchOddsApiJson<T>(
 
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
-    if (res.status === 401 || res.status === 429 || /OUT_OF_USAGE_CREDITS/i.test(bodyText)) {
+    const outOfCredits =
+      res.status === 429 ||
+      /OUT_OF_USAGE_CREDITS/i.test(bodyText) ||
+      (res.status === 401 && remNum === 0);
+    if (outOfCredits) {
       cacheState.oddsQuotaByKey[keyId] = {
         ...getQuotaForKey(keyId, keyScope, keyLast4),
         remaining: 0,
@@ -2106,6 +2190,13 @@ async function fetchOddsApiJson<T>(
         keyScope === 'personal'
           ? 'Your personal Odds API free-tier limit is reached (0/500 credits left). Type Sportsbet odds manually.'
           : 'Monthly Odds API free-tier limit reached (0/500 credits left). Type Sportsbet odds manually.'
+      );
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        keyScope === 'personal'
+          ? 'Your personal Odds API key was rejected by The Odds API. Update it in Settings.'
+          : 'Configured Odds API key was rejected by The Odds API.'
       );
     }
     throw new Error(`${res.status} upstream error`);
@@ -2143,7 +2234,10 @@ async function fetchOddsServer(
   capture?: OddsSnapshotCapture | null;
 }> {
   const resolved = await resolveUserOddsKey(userPrincipal);
-  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4);
+  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+    status: resolved.status,
+    errorMessage: resolved.errorMessage,
+  });
 
   const now = Date.now();
   const normHome = normalizeTeamName(home);
@@ -2191,7 +2285,7 @@ async function fetchOddsServer(
   }
 
   if (!resolved.apiKey || resolved.keyScope === 'none') {
-    throw new Error('ODDS_API_KEY is not configured on the server');
+    throw new Error(resolved.errorMessage || 'ODDS_API_KEY is not configured on the server');
   }
 
   // Protect this user's 500/month key quota independently from other users
@@ -2400,11 +2494,14 @@ async function pollClosingOddsSnapshots(): Promise<void> {
       const keyOwner = await resolveUserOddsKey({ uid: w.ownerUid, email: w.ownerEmail });
       if (!keyOwner.apiKey || keyOwner.keyScope === 'none') {
         cacheState.closingFailureReasons[w.eid] =
-          'Skipped: no Odds API key configured in background poller memory';
+          keyOwner.errorMessage || 'personal_key_missing: no Odds API key configured in background poller memory';
         scheduleSaveCache();
         continue;
       }
-      const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope, keyOwner.keyLast4);
+      const quota = getQuotaForKey(keyOwner.keyId, keyOwner.keyScope, keyOwner.keyLast4, {
+        status: keyOwner.status,
+        errorMessage: keyOwner.errorMessage,
+      });
       if (quota.remaining !== null && quota.remaining < markets.length) {
         cacheState.closingFailureReasons[w.eid] =
           `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
@@ -2814,7 +2911,10 @@ async function startServer(): Promise<void> {
       today,
       days: cacheState.metrics,
       isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true),
-      oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
+      oddsQuota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+        status: resolved.status,
+        errorMessage: resolved.errorMessage,
+      }),
       dailyOddsBudget: {
         limit,
         usedToday: closingUsedToday,
@@ -2879,7 +2979,10 @@ async function startServer(): Promise<void> {
     const resolved = await resolveUserOddsKey(req);
     res.json({
       configured: Boolean(resolved.apiKey),
-      quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
+      quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+        status: resolved.status,
+        errorMessage: resolved.errorMessage,
+      }),
       isAdmin: isAdminEmail(req.email, process.env.ADMIN_EMAILS, req.emailVerified === true),
     });
   });
@@ -2929,9 +3032,10 @@ async function startServer(): Promise<void> {
       const keyId = hashKeyId(cleanKey);
       const keyLast4 = cleanKey.slice(-4);
       const prev = getQuotaForKey(keyId, 'personal', keyLast4);
-      if (Number.isFinite(remNum) || Number.isFinite(usedNum) || verifyRes.status === 429) {
+      const verifyOutOfCredits = verifyRes.status === 429 || (verifyRes.status === 401 && remNum === 0);
+      if (Number.isFinite(remNum) || Number.isFinite(usedNum) || verifyOutOfCredits) {
         cacheState.oddsQuotaByKey[keyId] = {
-          remaining: Number.isFinite(remNum) ? remNum : verifyRes.status === 429 ? 0 : prev.remaining,
+          remaining: Number.isFinite(remNum) ? remNum : verifyOutOfCredits ? 0 : prev.remaining,
           used: Number.isFinite(usedNum) ? usedNum : prev.used,
           lastCost: 0,
           monthlyLimit: ODDS_MONTHLY_LIMIT,
@@ -2979,7 +3083,10 @@ async function startServer(): Promise<void> {
       res.json({
         ok: true,
         configured: Boolean(fallback.apiKey),
-        quota: getQuotaForKey(fallback.keyId, fallback.keyScope, fallback.keyLast4),
+        quota: getQuotaForKey(fallback.keyId, fallback.keyScope, fallback.keyLast4, {
+          status: fallback.status,
+          errorMessage: fallback.errorMessage,
+        }),
       });
     } catch {
       res.status(500).json({ error: 'Failed to remove Odds API key' });
@@ -3008,14 +3115,22 @@ async function startServer(): Promise<void> {
       res.json(result);
     } catch (e) {
       const msg = (e as Error).message || 'Failed to fetch odds';
-      const status = msg.includes('not configured')
-        ? 503
-        : msg.includes('limit')
-          ? 429
-          : 502;
+      const status =
+        msg.startsWith('delegated_auth_stale:') || msg.includes('rejected by The Odds API')
+          ? 401
+          : msg.includes('not configured') ||
+              msg.startsWith('firestore_key_lookup_failed:') ||
+              msg.startsWith('personal_key_missing:')
+            ? 503
+            : msg.includes('limit')
+              ? 429
+              : 502;
       res.status(status).json({
         error: msg,
-        quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4),
+        quota: getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+          status: resolved.status,
+          errorMessage: resolved.errorMessage,
+        }),
       });
     }
   });
@@ -3168,8 +3283,42 @@ async function startServer(): Promise<void> {
             marketChecked: Boolean(existing.marketChecked || l.marketChecked),
             marketLookupTs: existing.marketLookupTs ?? l.marketLookupTs,
             oddsStatus: l.oddsStatus ?? existing.oddsStatus,
-            eligible: l.eligible ?? existing.eligible,
-            exclusionReason: l.exclusionReason ?? existing.exclusionReason,
+            eligible:
+              typeof existing.eligible === 'boolean'
+                ? existing.eligible
+                : typeof l.eligible === 'boolean'
+                  ? l.eligible === false &&
+                    typeof l.exclusionReason === 'string' &&
+                    /already included in a saved bet/i.test(l.exclusionReason)
+                    ? null
+                    : l.eligible
+                  : existing.eligible ?? null,
+            exclusionReason:
+              typeof existing.eligible === 'boolean'
+                ? existing.exclusionReason ?? null
+                : typeof l.eligible === 'boolean'
+                  ? l.eligible === false &&
+                    typeof l.exclusionReason === 'string' &&
+                    /already included in a saved bet/i.test(l.exclusionReason)
+                    ? null
+                    : l.exclusionReason ?? null
+                  : existing.exclusionReason ?? null,
+            alreadyBet:
+              existing.alreadyBet === true ||
+              l.alreadyBet === true ||
+              (l.eligible === false &&
+                typeof l.exclusionReason === 'string' &&
+                /already included in a saved bet/i.test(l.exclusionReason))
+                ? true
+                : existing.alreadyBet ?? l.alreadyBet,
+            placementExclusionReason:
+              existing.placementExclusionReason ??
+              l.placementExclusionReason ??
+              (l.eligible === false &&
+              typeof l.exclusionReason === 'string' &&
+              /already included in a saved bet/i.test(l.exclusionReason)
+                ? l.exclusionReason
+                : undefined),
             includedInMulti: existing.includedInMulti || l.includedInMulti || null,
             suggestedMultiId: existing.suggestedMultiId || l.suggestedMultiId,
             placed: existing.placed || l.placed || null,
@@ -3424,6 +3573,7 @@ async function startServer(): Promise<void> {
     }
   });
 
+  const httpServer = http.createServer(app);
   const distDir = path.join(ROOT_DIR, 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
 
@@ -3435,13 +3585,17 @@ async function startServer(): Promise<void> {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Leg Picker server running on http://0.0.0.0:${PORT}`);
   });
 }
