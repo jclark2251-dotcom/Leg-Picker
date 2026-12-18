@@ -233,6 +233,9 @@ export function sanitizeShadowLogWorker(raw: ShadowLegLog, nowMs = Date.now()): 
     eligible: typeof raw.eligible === 'boolean' ? raw.eligible : null,
     exclusionReason:
       typeof raw.exclusionReason === 'string' ? raw.exclusionReason.slice(0, 160) : null,
+    ...(typeof raw.multiNonSelectionReason === 'string' && raw.multiNonSelectionReason.trim()
+      ? { multiNonSelectionReason: raw.multiNonSelectionReason.trim().slice(0, 160) }
+      : {}),
     ...(typeof raw.alreadyBet === 'boolean' ? { alreadyBet: raw.alreadyBet } : {}),
     ...(typeof raw.placementExclusionReason === 'string' && raw.placementExclusionReason.trim()
       ? { placementExclusionReason: raw.placementExclusionReason.trim().slice(0, 160) }
@@ -515,6 +518,67 @@ export function mergeIncomingShadowLogWorker(
   const incomingValidClosing =
     cleanPrice(incoming.closingPrice) != null && incoming.closingMatchType !== 'bookmaker_mismatch';
 
+  const isUnpricedReason = (r?: string | null) =>
+    typeof r === 'string' && /^unpriced\b/i.test(r.trim());
+  const isLegacyAlreadyBetReason = (r?: string | null) =>
+    typeof r === 'string' && /already included.*saved bet/i.test(r);
+  const isMultiNonSelReason = (r?: string | null) =>
+    typeof r === 'string' && /not selected in generated multi/i.test(r);
+
+  const existingUnpriced =
+    existing.eligible === false && isUnpricedReason(existing.exclusionReason);
+  const incomingValidEval =
+    typeof incoming.eligible === 'boolean' &&
+    !(incoming.eligible === false && isUnpricedReason(incoming.exclusionReason)) &&
+    !(incoming.eligible === false && isLegacyAlreadyBetReason(incoming.exclusionReason));
+  const adoptIncomingEval = existingUnpriced
+    ? incomingValidEval
+    : typeof existing.eligible !== 'boolean' &&
+      typeof incoming.eligible === 'boolean' &&
+      !(incoming.eligible === false && isLegacyAlreadyBetReason(incoming.exclusionReason));
+
+  const nextEligible = adoptIncomingEval
+    ? incoming.eligible
+    : typeof existing.eligible === 'boolean'
+      ? existing.eligible
+      : existing.eligible ?? null;
+  let nextExclusionReason = adoptIncomingEval
+    ? incoming.exclusionReason ?? null
+    : typeof existing.eligible === 'boolean'
+      ? existing.exclusionReason ?? null
+      : existing.exclusionReason ?? null;
+
+  const nextPlaced = Boolean(
+    existing.placed ||
+      incoming.placed ||
+      existing.placedBetId != null ||
+      incoming.placedBetId != null
+  );
+  const nextPlacedBetId = existing.placedBetId ?? incoming.placedBetId ?? null;
+  const nextSuggestedMultiId =
+    (typeof existing.suggestedMultiId === 'string' && existing.suggestedMultiId.trim()
+      ? existing.suggestedMultiId
+      : null) ||
+    (typeof incoming.suggestedMultiId === 'string' && incoming.suggestedMultiId.trim()
+      ? incoming.suggestedMultiId
+      : null);
+  const nextIncludedInMulti = nextSuggestedMultiId
+    ? true
+    : nextPlaced
+      ? false
+      : existing.includedInMulti ?? incoming.includedInMulti ?? null;
+
+  let nextMultiNonSelectionReason =
+    existing.multiNonSelectionReason ?? incoming.multiNonSelectionReason ?? null;
+  if (
+    nextEligible === true &&
+    isMultiNonSelReason(nextExclusionReason) &&
+    (nextPlaced || nextIncludedInMulti)
+  ) {
+    nextMultiNonSelectionReason = nextMultiNonSelectionReason ?? nextExclusionReason;
+    nextExclusionReason = null;
+  }
+
   const merged = sanitizeShadowLogWorker(
     {
       ...existing,
@@ -539,38 +603,17 @@ export function mergeIncomingShadowLogWorker(
       marketChecked: Boolean(existing.marketChecked || incoming.marketChecked),
       marketLookupTs: existing.marketLookupTs ?? incoming.marketLookupTs,
       oddsStatus: incoming.oddsStatus ?? existing.oddsStatus,
-      eligible:
-        typeof existing.eligible === 'boolean'
-          ? existing.eligible
-          : typeof incoming.eligible === 'boolean'
-            ? incoming.eligible === false &&
-              typeof incoming.exclusionReason === 'string' &&
-              /already included in a saved bet/i.test(incoming.exclusionReason)
-              ? null
-              : incoming.eligible
-            : existing.eligible ?? null,
-      exclusionReason:
-        typeof existing.eligible === 'boolean'
-          ? existing.exclusionReason ?? null
-          : typeof incoming.eligible === 'boolean'
-            ? incoming.eligible === false &&
-              typeof incoming.exclusionReason === 'string' &&
-              /already included in a saved bet/i.test(incoming.exclusionReason)
-              ? null
-              : incoming.exclusionReason ?? null
-            : existing.exclusionReason ?? null,
+      eligible: nextEligible,
+      exclusionReason: nextExclusionReason,
+      ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
       ...(existing.alreadyBet === true ||
       incoming.alreadyBet === true ||
-      (incoming.eligible === false &&
-        typeof incoming.exclusionReason === 'string' &&
-        /already included in a saved bet/i.test(incoming.exclusionReason))
+      (incoming.eligible === false && isLegacyAlreadyBetReason(incoming.exclusionReason))
         ? { alreadyBet: true }
         : {}),
       ...(existing.placementExclusionReason ??
       incoming.placementExclusionReason ??
-      (incoming.eligible === false &&
-      typeof incoming.exclusionReason === 'string' &&
-      /already included in a saved bet/i.test(incoming.exclusionReason)
+      (incoming.eligible === false && isLegacyAlreadyBetReason(incoming.exclusionReason)
         ? incoming.exclusionReason
         : undefined)
         ? {
@@ -580,10 +623,10 @@ export function mergeIncomingShadowLogWorker(
               incoming.exclusionReason,
           }
         : {}),
-      includedInMulti: existing.includedInMulti || incoming.includedInMulti || null,
-      suggestedMultiId: existing.suggestedMultiId || incoming.suggestedMultiId,
-      placed: existing.placed || incoming.placed || null,
-      placedBetId: existing.placedBetId ?? incoming.placedBetId,
+      includedInMulti: nextIncludedInMulti,
+      suggestedMultiId: nextSuggestedMultiId,
+      placed: nextPlaced ? true : null,
+      placedBetId: nextPlacedBetId,
       closingCapturedAt: existingValidClosing
         ? existing.closingCapturedAt
         : incomingValidClosing

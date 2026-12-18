@@ -47,6 +47,75 @@ export function bookmakersMatch(
   );
 }
 
+export function isUnpricedExclusionReason(reason?: string | null): boolean {
+  return typeof reason === 'string' && /^unpriced\b/i.test(reason.trim());
+}
+
+export function isMultiNonSelectionReason(reason?: string | null): boolean {
+  return typeof reason === 'string' && /not selected in generated multi/i.test(reason);
+}
+
+export function isAlreadyBetExclusionReason(reason?: string | null): boolean {
+  return typeof reason === 'string' && /already included.*saved bet/i.test(reason);
+}
+
+export function isShadowLegPlaced(
+  l: Pick<ShadowLegLog, 'placed' | 'placedBetId'>
+): boolean {
+  return Boolean(l.placed || l.placedBetId != null);
+}
+
+export function isShadowLegIncludedInMulti(
+  l: Pick<ShadowLegLog, 'includedInMulti' | 'suggestedMultiId' | 'placed' | 'placedBetId'>
+): boolean {
+  if (typeof l.suggestedMultiId === 'string' && l.suggestedMultiId.trim().length > 0) {
+    return true;
+  }
+  if (isShadowLegPlaced(l)) {
+    return false;
+  }
+  return Boolean(l.includedInMulti);
+}
+
+export function isShadowLegAlreadyBetExcluded(
+  l: Pick<
+    ShadowLegLog,
+    'alreadyBet' | 'placementExclusionReason' | 'eligible' | 'exclusionReason' | 'placed' | 'placedBetId'
+  >
+): boolean {
+  if (typeof l.placementExclusionReason === 'string' && l.placementExclusionReason.trim().length > 0) {
+    return true;
+  }
+  if (l.eligible === false && isAlreadyBetExclusionReason(l.exclusionReason)) {
+    return true;
+  }
+  if (l.alreadyBet === true && !isShadowLegPlaced(l)) {
+    return true;
+  }
+  return false;
+}
+
+export function getShadowEffectiveExclusionReason(
+  l: Pick<
+    ShadowLegLog,
+    'eligible' | 'exclusionReason' | 'includedInMulti' | 'suggestedMultiId' | 'placed' | 'placedBetId'
+  >
+): string | null {
+  const reason =
+    typeof l.exclusionReason === 'string' && l.exclusionReason.trim()
+      ? l.exclusionReason.trim()
+      : null;
+  if (!reason) return null;
+  if (
+    l.eligible === true &&
+    isMultiNonSelectionReason(reason) &&
+    (isShadowLegPlaced(l) || isShadowLegIncludedInMulti(l))
+  ) {
+    return null;
+  }
+  return reason;
+}
+
 export function hasConfirmedBoxscoreStats(bx: BoxScoreResult | null | undefined): boolean {
   if (!bx || !bx.done || !bx.m) return false;
   const entries = Object.values(bx.m);
@@ -131,6 +200,9 @@ export function sanitizeShadowLog(l: ShadowLegLog): ShadowLegLog {
     clv,
     clvProbDiff,
     oddsStatus,
+    ...(typeof l.multiNonSelectionReason === 'string' && l.multiNonSelectionReason.trim()
+      ? { multiNonSelectionReason: l.multiNonSelectionReason.trim().slice(0, 160) }
+      : {}),
     ...(typeof l.alreadyBet === 'boolean' ? { alreadyBet: l.alreadyBet } : {}),
     ...(typeof l.placementExclusionReason === 'string' && l.placementExclusionReason.trim()
       ? { placementExclusionReason: l.placementExclusionReason.trim().slice(0, 160) }
@@ -174,8 +246,8 @@ export function getShadowLifecycleStage(l: ShadowLegLog): {
   if (l.settled && l.res === true) return { code: 'settled_hit', label: 'Settled · Hit' };
   if (l.settled && l.res === false) return { code: 'settled_miss', label: 'Settled · Miss' };
   if (l.settled && l.res === 'void') return { code: 'settled_void', label: 'Settled · Void' };
-  if (l.placed || l.placedBetId != null) return { code: 'placed', label: 'Placed Bet · Pending' };
-  if (l.includedInMulti || l.suggestedMultiId) return { code: 'in_suggested_multi', label: 'In Suggested Multi' };
+  if (isShadowLegPlaced(l)) return { code: 'placed', label: 'Placed Bet · Pending' };
+  if (isShadowLegIncludedInMulti(l)) return { code: 'in_suggested_multi', label: 'In Suggested Multi' };
   if (l.eligible === true) return { code: 'eligible', label: 'Eligible' };
   if (l.eligible === false) return { code: 'excluded', label: 'Excluded' };
   if ((cleanPrice(l.priceAtBuild) ?? cleanPrice(l.odds)) != null) return { code: 'priced', label: 'Priced' };
@@ -381,8 +453,24 @@ export function recordShadowBuildOutcome(
     if (!existing) return;
 
     const multiId = multiLegToId.get(id) ?? null;
-    const includedInMulti = Boolean(multiId);
-    const hasOriginalEligibility = typeof existing.eligible === 'boolean';
+    const includedInMultiNow = Boolean(multiId);
+    const existingPlaced = isShadowLegPlaced(existing);
+
+    const wasUnpriced =
+      existing.eligible === false && isUnpricedExclusionReason(existing.exclusionReason);
+    const canReevaluateUnpriced = wasUnpriced && ev.exclusionCode !== 'unpriced';
+    const hasLockedEligibility = typeof existing.eligible === 'boolean' && !canReevaluateUnpriced;
+
+    const existingSuggestedMultiId =
+      typeof existing.suggestedMultiId === 'string' && existing.suggestedMultiId.trim()
+        ? existing.suggestedMultiId
+        : null;
+    const nextSuggestedMultiId = existingSuggestedMultiId || (existingPlaced ? null : multiId);
+    const nextIncludedInMulti = nextSuggestedMultiId
+      ? true
+      : existingPlaced
+        ? false
+        : Boolean(existing.includedInMulti || includedInMultiNow);
 
     const evaluatedOriginalEligible =
       ev.exclusionCode === 'already_bet' && typeof ev.originalEligible === 'boolean'
@@ -392,15 +480,25 @@ export function recordShadowBuildOutcome(
       ev.exclusionCode === 'already_bet'
         ? ev.originalExclusionReason ?? null
         : ev.eligible
-          ? includedInMulti
+          ? nextIncludedInMulti || existingPlaced
             ? null
             : 'Not selected in generated multi combinations'
           : ev.exclusionReason || 'Excluded by filter';
 
-    const nextEligible = hasOriginalEligibility ? existing.eligible : evaluatedOriginalEligible;
-    const nextExclusionReason = hasOriginalEligibility
+    const nextEligible = hasLockedEligibility ? existing.eligible : evaluatedOriginalEligible;
+    let nextExclusionReason = hasLockedEligibility
       ? existing.exclusionReason ?? null
       : evaluatedOriginalReason;
+    let nextMultiNonSelectionReason = existing.multiNonSelectionReason ?? null;
+
+    if (
+      nextEligible === true &&
+      isMultiNonSelectionReason(nextExclusionReason) &&
+      (nextIncludedInMulti || existingPlaced)
+    ) {
+      nextMultiNonSelectionReason = nextMultiNonSelectionReason ?? nextExclusionReason;
+      nextExclusionReason = null;
+    }
 
     const isAlreadyBet =
       existing.alreadyBet === true ||
@@ -411,14 +509,34 @@ export function recordShadowBuildOutcome(
       ev.placementExclusionReason ??
       (ev.exclusionCode === 'already_bet' ? ev.exclusionReason ?? null : null);
 
+    const candPrice = cleanPrice(c.odds);
+    const nextOdds = cleanPrice(existing.odds) ?? candPrice;
+    const nextPriceAtBuild =
+      cleanPrice(existing.priceAtBuild) ?? (canReevaluateUnpriced ? candPrice : null);
+    const nextOffered =
+      nextPriceAtBuild != null || nextOdds != null ? true : existing.offered;
+
     const next: ShadowLegLog = sanitizeShadowLog({
       ...existing,
+      odds: nextOdds,
+      priceAtBuild: nextPriceAtBuild,
+      offered: nextOffered,
+      bookmaker: existing.bookmaker || c.bookmakerTitle || undefined,
+      bookmakerKey: existing.bookmakerKey || c.bookmakerKey || null,
+      buildMarketLine: existing.buildMarketLine ?? (nextPriceAtBuild != null ? c.sel : null),
+      oddsStatus:
+        nextPriceAtBuild != null
+          ? 'offered_priced'
+          : existing.oddsStatus,
       eligible: nextEligible,
       exclusionReason: nextExclusionReason,
+      ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
       ...(isAlreadyBet ? { alreadyBet: true } : {}),
       ...(nextPlacementReason ? { placementExclusionReason: nextPlacementReason } : {}),
-      includedInMulti: existing.includedInMulti || includedInMulti,
-      suggestedMultiId: existing.suggestedMultiId || multiId,
+      includedInMulti: nextIncludedInMulti,
+      suggestedMultiId: nextSuggestedMultiId,
+      placed: existingPlaced ? true : existing.placed ?? null,
+      placedBetId: existing.placedBetId ?? null,
     });
     byId.set(id, next);
     changed = true;
@@ -444,16 +562,25 @@ export function recordShadowBetPlaced(bet: SavedBet, fallbackEid?: string): void
     if (!existing) return;
     const nextPriceAtBuild =
       cleanPrice(existing.priceAtBuild) ?? cleanPrice(leg.odds) ?? cleanPrice(existing.odds);
+    const hasSuggestedMulti = Boolean(
+      typeof existing.suggestedMultiId === 'string' && existing.suggestedMultiId.trim()
+    );
+    const clearMultiNonSelection =
+      existing.eligible === true && isMultiNonSelectionReason(existing.exclusionReason);
+    const nextMultiNonSelectionReason = clearMultiNonSelection
+      ? existing.multiNonSelectionReason ?? existing.exclusionReason ?? null
+      : existing.multiNonSelectionReason ?? null;
+
     byId.set(
       id,
       sanitizeShadowLog({
         ...existing,
         placed: true,
         placedBetId: bet.id,
-        alreadyBet: true,
-        includedInMulti: true,
+        includedInMulti: hasSuggestedMulti ? true : false,
         eligible: typeof existing.eligible === 'boolean' ? existing.eligible : existing.eligible ?? null,
-        exclusionReason: existing.exclusionReason ?? null,
+        exclusionReason: clearMultiNonSelection ? null : existing.exclusionReason ?? null,
+        ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
         priceAtBuild: nextPriceAtBuild,
         odds: cleanPrice(existing.odds) ?? cleanPrice(leg.odds),
         offered: nextPriceAtBuild != null ? true : existing.offered,
@@ -750,6 +877,63 @@ export function mergeShadowLogsFromServer(serverLogs: ShadowLegLog[]): boolean {
           ? prev.offered ?? false
           : prev.offered;
 
+    const prevUnpriced =
+      prev.eligible === false && isUnpricedExclusionReason(prev.exclusionReason);
+    const serverValidEval =
+      typeof s.eligible === 'boolean' &&
+      !(s.eligible === false && isUnpricedExclusionReason(s.exclusionReason)) &&
+      !(s.eligible === false && isAlreadyBetExclusionReason(s.exclusionReason));
+    const canAdoptServerEval =
+      prevUnpriced ? serverValidEval : typeof prev.eligible !== 'boolean' && typeof s.eligible === 'boolean' && !(s.eligible === false && isAlreadyBetExclusionReason(s.exclusionReason));
+
+    const nextEligible = canAdoptServerEval
+      ? s.eligible
+      : typeof prev.eligible === 'boolean'
+        ? prev.eligible
+        : prev.eligible ?? s.eligible;
+    let nextExclusionReason: string | null = canAdoptServerEval
+      ? s.exclusionReason ?? null
+      : typeof prev.eligible === 'boolean'
+        ? prev.exclusionReason ?? null
+        : prev.exclusionReason ?? s.exclusionReason ?? null;
+
+    const nextPlaced = isShadowLegPlaced(prev) || isShadowLegPlaced(s);
+    const nextPlacedBetId = prev.placedBetId ?? s.placedBetId ?? null;
+    const nextSuggestedMultiId =
+      (typeof prev.suggestedMultiId === 'string' && prev.suggestedMultiId.trim()
+        ? prev.suggestedMultiId
+        : null) ||
+      (typeof s.suggestedMultiId === 'string' && s.suggestedMultiId.trim()
+        ? s.suggestedMultiId
+        : null);
+    const nextIncludedInMulti = nextSuggestedMultiId
+      ? true
+      : nextPlaced
+        ? false
+        : prev.includedInMulti ?? s.includedInMulti ?? null;
+
+    let nextMultiNonSelectionReason =
+      prev.multiNonSelectionReason ?? s.multiNonSelectionReason ?? null;
+    if (
+      nextEligible === true &&
+      isMultiNonSelectionReason(nextExclusionReason) &&
+      (nextPlaced || nextIncludedInMulti)
+    ) {
+      nextMultiNonSelectionReason = nextMultiNonSelectionReason ?? nextExclusionReason;
+      nextExclusionReason = null;
+    }
+
+    const nextAlreadyBet =
+      prev.alreadyBet === true ||
+      s.alreadyBet === true ||
+      (s.eligible === false && isAlreadyBetExclusionReason(s.exclusionReason));
+    const nextPlacementExclusionReason =
+      prev.placementExclusionReason ??
+      s.placementExclusionReason ??
+      (s.eligible === false && isAlreadyBetExclusionReason(s.exclusionReason)
+        ? s.exclusionReason
+        : null);
+
     const merged: ShadowLegLog = sanitizeShadowLog({
       ...prev,
       odds: nextOdds,
@@ -786,26 +970,15 @@ export function mergeShadowLogsFromServer(serverLogs: ShadowLegLog[]): boolean {
       gameMargin: s.gameMargin ?? prev.gameMargin,
       marketChecked: Boolean(prev.marketChecked || s.marketChecked),
       marketLookupTs: prev.marketLookupTs ?? s.marketLookupTs,
-      eligible:
-        typeof prev.eligible === 'boolean'
-          ? prev.eligible
-          : typeof s.eligible === 'boolean'
-            ? s.eligible
-            : prev.eligible ?? s.eligible,
-      exclusionReason:
-        typeof prev.eligible === 'boolean'
-          ? prev.exclusionReason ?? null
-          : typeof s.eligible === 'boolean'
-            ? s.exclusionReason ?? null
-            : prev.exclusionReason ?? s.exclusionReason,
-      ...(prev.alreadyBet === true || s.alreadyBet === true ? { alreadyBet: true } : {}),
-      ...(prev.placementExclusionReason ?? s.placementExclusionReason
-        ? { placementExclusionReason: prev.placementExclusionReason ?? s.placementExclusionReason }
-        : {}),
-      includedInMulti: prev.includedInMulti ?? s.includedInMulti,
-      suggestedMultiId: prev.suggestedMultiId ?? s.suggestedMultiId,
-      placed: prev.placed ?? s.placed,
-      placedBetId: prev.placedBetId ?? s.placedBetId,
+      eligible: nextEligible,
+      exclusionReason: nextExclusionReason,
+      ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
+      ...(nextAlreadyBet ? { alreadyBet: true } : {}),
+      ...(nextPlacementExclusionReason ? { placementExclusionReason: nextPlacementExclusionReason } : {}),
+      includedInMulti: nextIncludedInMulti,
+      suggestedMultiId: nextSuggestedMultiId,
+      placed: nextPlaced ? true : prev.placed ?? s.placed,
+      placedBetId: nextPlacedBetId,
       schemaVersion: nextModelProb != null ? 2 : prev.schemaVersion ?? s.schemaVersion,
     });
 
@@ -871,7 +1044,9 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       'Lifecycle Stage',
       'Eligible',
       'Exclusion Reason',
+      'Included in Multi',
       'Suggested Multi ID',
+      'Actual Bet Placed',
       'Actual Bet ID',
       'CLV Implied Diff',
       'Closing Status',
@@ -881,8 +1056,9 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       'Closing Captured At',
       'Settled At',
       'Schema Version',
-      'Already Bet',
+      'Already Bet Excluded',
       'Placement Exclusion Reason',
+      'Multi Non-Selection Reason',
     ],
   ];
   logs.forEach((l) => {
@@ -893,6 +1069,17 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
     const edge = l.edge;
     const clv = l.clv;
     const stage = getShadowLifecycleStage(l);
+    const inMulti = isShadowLegIncludedInMulti(l);
+    const placed = isShadowLegPlaced(l);
+    const alreadyBetExcluded = isShadowLegAlreadyBetExcluded(l);
+    const effectiveExclusionReason = getShadowEffectiveExclusionReason(l);
+    const historicalMultiNonSel =
+      l.multiNonSelectionReason ||
+      (l.eligible === true &&
+      (placed || inMulti) &&
+      isMultiNonSelectionReason(l.exclusionReason)
+        ? l.exclusionReason
+        : '');
     rows.push([
       l.start ? l.start.slice(0, 10) : '',
       l.game,
@@ -930,8 +1117,10 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       l.modelProb != null ? l.modelProb.toFixed(4) : '',
       stage.label,
       l.eligible === true ? 'Yes' : l.eligible === false ? 'No' : '',
-      l.exclusionReason ?? '',
-      l.suggestedMultiId ?? '',
+      effectiveExclusionReason ?? '',
+      inMulti ? 'Yes' : l.includedInMulti === false || placed || typeof l.eligible === 'boolean' ? 'No' : '',
+      inMulti ? l.suggestedMultiId ?? '' : '',
+      placed ? 'Yes' : 'No',
       l.placedBetId ?? '',
       l.clvProbDiff != null ? l.clvProbDiff.toFixed(4) : '',
       l.closingMatchType && l.closingStatusReason
@@ -943,8 +1132,9 @@ export function formatShadowLogsCsv(logsInput: ShadowLegLog[]): string {
       fmtTs(l.closingCapturedAt),
       fmtTs(l.settledAt),
       l.schemaVersion ?? 1,
-      l.alreadyBet ? 'Yes' : l.placed ? 'Yes' : 'No',
+      alreadyBetExcluded ? 'Yes' : 'No',
       l.placementExclusionReason ?? '',
+      historicalMultiNonSel ?? '',
     ]);
   });
   return rows.map((r) => r.map(q).join(',')).join('\n');

@@ -7,7 +7,14 @@ import {
 } from '../types';
 import { addDays, auDay, betDay } from './dates';
 import { plOf } from './analytics';
-import { cleanPrice, cleanProb, isShadowLegOffered } from './shadowLog';
+import {
+  cleanPrice,
+  cleanProb,
+  isShadowLegAlreadyBetExcluded,
+  isShadowLegIncludedInMulti,
+  isShadowLegOffered,
+  isShadowLegPlaced,
+} from './shadowLog';
 
 export type AnalyticsDateFilter = 'all' | '30d' | '7d';
 
@@ -534,15 +541,18 @@ export function computeShadowPerformanceReport(
       else if (/already included|saved bet/i.test(reason)) excludedAlreadyBetCount++;
       else if (/out|susp|player status/i.test(reason)) excludedRuledOutCount++;
     }
-    if (l.alreadyBet === true && !(l.eligible === false && /already included|saved bet/i.test(l.exclusionReason || ''))) {
+    if (
+      isShadowLegAlreadyBetExcluded(l) &&
+      !(l.eligible === false && /already included|saved bet/i.test(l.exclusionReason || ''))
+    ) {
       excludedAlreadyBetCount++;
     }
 
-    if (l.includedInMulti || l.suggestedMultiId) {
+    if (isShadowLegIncludedInMulti(l)) {
       includedInMultiCount++;
       if (l.suggestedMultiId) suggestedMultiIds.add(l.suggestedMultiId);
     }
-    if (l.placed || l.placedBetId != null) {
+    if (isShadowLegPlaced(l)) {
       placedCount++;
       if (l.placedBetId != null) placedBetIds.add(l.placedBetId);
     }

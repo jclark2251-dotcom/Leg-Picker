@@ -269,6 +269,7 @@ export interface ShadowLegLog {
   oddsStatus?: ShadowOddsStatus;
   eligible?: boolean | null;
   exclusionReason?: string | null;
+  multiNonSelectionReason?: string | null;
   alreadyBet?: boolean | null;
   placementExclusionReason?: string | null;
   includedInMulti?: boolean | null;

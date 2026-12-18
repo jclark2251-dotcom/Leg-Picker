@@ -1449,6 +1449,9 @@ function sanitizeServerShadowLog(raw: ShadowLegLog): ShadowLegLog {
     eligible: typeof raw.eligible === 'boolean' ? raw.eligible : null,
     exclusionReason:
       typeof raw.exclusionReason === 'string' ? raw.exclusionReason.slice(0, 160) : null,
+    ...(typeof raw.multiNonSelectionReason === 'string' && raw.multiNonSelectionReason.trim()
+      ? { multiNonSelectionReason: raw.multiNonSelectionReason.trim().slice(0, 160) }
+      : {}),
     ...(typeof raw.alreadyBet === 'boolean' ? { alreadyBet: raw.alreadyBet } : {}),
     ...(typeof raw.placementExclusionReason === 'string' && raw.placementExclusionReason.trim()
       ? { placementExclusionReason: raw.placementExclusionReason.trim().slice(0, 160) }
@@ -3570,69 +3573,109 @@ async function startServer(): Promise<void> {
       const incomingValidClosing =
         cleanServerPrice(l.closingPrice) != null && l.closingMatchType !== 'bookmaker_mismatch';
       const merged: ShadowLegLog = existing
-        ? sanitizeServerShadowLog({
-            ...existing,
-            odds: cleanServerPrice(existing.odds) ?? l.odds ?? null,
-            priceAtBuild: cleanServerPrice(existing.priceAtBuild) ?? cleanServerPrice(l.priceAtBuild) ?? undefined,
-            closingPrice: existingValidClosing
-              ? cleanServerPrice(existing.closingPrice) ?? undefined
-              : incomingValidClosing
-                ? cleanServerPrice(l.closingPrice) ?? undefined
-                : cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
-            offered:
-              existing.offered === true || l.offered === true
-                ? true
-                : existing.offered === false || l.offered === false
-                  ? false
-                  : undefined,
-            bookmaker: existing.bookmaker || l.bookmaker,
-            bookmakerKey: existing.bookmakerKey || l.bookmakerKey,
-            buildMarketLine: existing.buildMarketLine ?? l.buildMarketLine,
-            pricingSource: existing.pricingSource ?? l.pricingSource,
-            modelProb: cleanServerProb(existing.modelProb) ?? cleanServerProb(l.modelProb),
-            marketChecked: Boolean(existing.marketChecked || l.marketChecked),
-            marketLookupTs: existing.marketLookupTs ?? l.marketLookupTs,
-            oddsStatus: l.oddsStatus ?? existing.oddsStatus,
-            eligible:
-              typeof existing.eligible === 'boolean'
+        ? (() => {
+            const isUnpriced = (r?: string | null) =>
+              typeof r === 'string' && /^unpriced\b/i.test(r.trim());
+            const isLegacyAlreadyBet = (r?: string | null) =>
+              typeof r === 'string' && /already included.*saved bet/i.test(r);
+            const isMultiNonSel = (r?: string | null) =>
+              typeof r === 'string' && /not selected in generated multi/i.test(r);
+
+            const exUnpriced = existing.eligible === false && isUnpriced(existing.exclusionReason);
+            const incValidEval =
+              typeof l.eligible === 'boolean' &&
+              !(l.eligible === false && isUnpriced(l.exclusionReason)) &&
+              !(l.eligible === false && isLegacyAlreadyBet(l.exclusionReason));
+            const adoptIncEval = exUnpriced
+              ? incValidEval
+              : typeof existing.eligible !== 'boolean' &&
+                typeof l.eligible === 'boolean' &&
+                !(l.eligible === false && isLegacyAlreadyBet(l.exclusionReason));
+
+            const nextElig = adoptIncEval
+              ? l.eligible
+              : typeof existing.eligible === 'boolean'
                 ? existing.eligible
-                : typeof l.eligible === 'boolean'
-                  ? l.eligible === false &&
-                    typeof l.exclusionReason === 'string' &&
-                    /already included in a saved bet/i.test(l.exclusionReason)
-                    ? null
-                    : l.eligible
-                  : existing.eligible ?? null,
-            exclusionReason:
-              typeof existing.eligible === 'boolean'
+                : existing.eligible ?? null;
+            let nextExcl = adoptIncEval
+              ? l.exclusionReason ?? null
+              : typeof existing.eligible === 'boolean'
                 ? existing.exclusionReason ?? null
-                : typeof l.eligible === 'boolean'
-                  ? l.eligible === false &&
-                    typeof l.exclusionReason === 'string' &&
-                    /already included in a saved bet/i.test(l.exclusionReason)
-                    ? null
-                    : l.exclusionReason ?? null
-                  : existing.exclusionReason ?? null,
-            alreadyBet:
-              existing.alreadyBet === true ||
+                : existing.exclusionReason ?? null;
+
+            const nextPlaced = Boolean(
+              existing.placed || l.placed || existing.placedBetId != null || l.placedBetId != null
+            );
+            const nextPlacedBetId = existing.placedBetId ?? l.placedBetId ?? null;
+            const nextSugMulti =
+              (typeof existing.suggestedMultiId === 'string' && existing.suggestedMultiId.trim()
+                ? existing.suggestedMultiId
+                : null) ||
+              (typeof l.suggestedMultiId === 'string' && l.suggestedMultiId.trim()
+                ? l.suggestedMultiId
+                : null);
+            const nextInMulti = nextSugMulti
+              ? true
+              : nextPlaced
+                ? false
+                : existing.includedInMulti ?? l.includedInMulti ?? null;
+
+            let nextMultiNonSel =
+              existing.multiNonSelectionReason ?? l.multiNonSelectionReason ?? null;
+            if (nextElig === true && isMultiNonSel(nextExcl) && (nextPlaced || nextInMulti)) {
+              nextMultiNonSel = nextMultiNonSel ?? nextExcl;
+              nextExcl = null;
+            }
+
+            return sanitizeServerShadowLog({
+              ...existing,
+              odds: cleanServerPrice(existing.odds) ?? l.odds ?? null,
+              priceAtBuild: cleanServerPrice(existing.priceAtBuild) ?? cleanServerPrice(l.priceAtBuild) ?? undefined,
+              closingPrice: existingValidClosing
+                ? cleanServerPrice(existing.closingPrice) ?? undefined
+                : incomingValidClosing
+                  ? cleanServerPrice(l.closingPrice) ?? undefined
+                  : cleanServerPrice(existing.closingPrice) ?? cleanServerPrice(l.closingPrice) ?? undefined,
+              offered:
+                existing.offered === true || l.offered === true
+                  ? true
+                  : existing.offered === false || l.offered === false
+                    ? false
+                    : undefined,
+              bookmaker: existing.bookmaker || l.bookmaker,
+              bookmakerKey: existing.bookmakerKey || l.bookmakerKey,
+              buildMarketLine: existing.buildMarketLine ?? l.buildMarketLine,
+              pricingSource: existing.pricingSource ?? l.pricingSource,
+              modelProb: cleanServerProb(existing.modelProb) ?? cleanServerProb(l.modelProb),
+              marketChecked: Boolean(existing.marketChecked || l.marketChecked),
+              marketLookupTs: existing.marketLookupTs ?? l.marketLookupTs,
+              oddsStatus: l.oddsStatus ?? existing.oddsStatus,
+              eligible: nextElig,
+              exclusionReason: nextExcl,
+              ...(nextMultiNonSel ? { multiNonSelectionReason: nextMultiNonSel } : {}),
+              ...(existing.alreadyBet === true ||
               l.alreadyBet === true ||
-              (l.eligible === false &&
-                typeof l.exclusionReason === 'string' &&
-                /already included in a saved bet/i.test(l.exclusionReason))
-                ? true
-                : existing.alreadyBet ?? l.alreadyBet,
-            placementExclusionReason:
-              existing.placementExclusionReason ??
+              (l.eligible === false && isLegacyAlreadyBet(l.exclusionReason))
+                ? { alreadyBet: true }
+                : existing.alreadyBet != null || l.alreadyBet != null
+                  ? { alreadyBet: existing.alreadyBet ?? l.alreadyBet }
+                  : {}),
+              ...(existing.placementExclusionReason ??
               l.placementExclusionReason ??
-              (l.eligible === false &&
-              typeof l.exclusionReason === 'string' &&
-              /already included in a saved bet/i.test(l.exclusionReason)
+              (l.eligible === false && isLegacyAlreadyBet(l.exclusionReason)
                 ? l.exclusionReason
-                : undefined),
-            includedInMulti: existing.includedInMulti || l.includedInMulti || null,
-            suggestedMultiId: existing.suggestedMultiId || l.suggestedMultiId,
-            placed: existing.placed || l.placed || null,
-            placedBetId: existing.placedBetId ?? l.placedBetId,
+                : undefined)
+                ? {
+                    placementExclusionReason:
+                      existing.placementExclusionReason ??
+                      l.placementExclusionReason ??
+                      l.exclusionReason,
+                  }
+                : {}),
+              includedInMulti: nextInMulti,
+              suggestedMultiId: nextSugMulti,
+              placed: nextPlaced ? true : null,
+              placedBetId: nextPlacedBetId,
             closingCapturedAt: existingValidClosing
               ? existing.closingCapturedAt
               : existing.closingCapturedAt ?? l.closingCapturedAt,
@@ -3645,10 +3688,11 @@ async function startServer(): Promise<void> {
             closingMatchType: existingValidClosing
               ? existing.closingMatchType
               : existing.closingMatchType ?? l.closingMatchType,
-            closingStatusReason: existingValidClosing
-              ? existing.closingStatusReason
-              : existing.closingStatusReason ?? l.closingStatusReason,
-          })
+              closingStatusReason: existingValidClosing
+                ? existing.closingStatusReason
+                : existing.closingStatusReason ?? l.closingStatusReason,
+            });
+          })()
         : l;
       cacheState.shadowLogs[l.id] = merged;
       logsUpdated = true;
