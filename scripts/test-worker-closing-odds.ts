@@ -39,14 +39,17 @@ class MockD1Database implements WorkerD1Database {
     odds_api_daily_stats: new Map<string, MockRow>(),
   };
 
+  d1Subrequests = 0;
+
   prepare(query: string): WorkerD1PreparedStatement {
     return new MockD1PreparedStatement(this, query, []);
   }
 
   async batch<T = Record<string, unknown>>(statements: WorkerD1PreparedStatement[]): Promise<WorkerD1Result<T>[]> {
+    this.d1Subrequests += 1;
     const out: WorkerD1Result<T>[] = [];
     for (const stmt of statements) {
-      out.push(await stmt.all<T>());
+      out.push(await (stmt as MockD1PreparedStatement).allInternal<T>());
     }
     return out;
   }
@@ -286,9 +289,27 @@ class MockD1Database implements WorkerD1Database {
       return okResult(rows);
     }
     if (sql.includes('FROM closing_watched_games WHERE closing_captured_at = 0')) {
+      const nowBound = Number(bindings[0] ?? 0);
+      const excludeSnapshotMissing = sql.includes("closing_status != 'snapshot_missing'");
+      const tier = (r: MockRow): number => {
+        const s = Number(r.start_ms || 0);
+        return s >= nowBound ? 0 : s <= 0 ? 1 : 2;
+      };
       const rows = Array.from(this.tables.closing_watched_games.values())
-        .filter((r) => Number(r.closing_captured_at) === 0 && (Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1))
-        .sort((a, b) => (Number(a.start_ms) || 9999999999999) - (Number(b.start_ms) || 9999999999999))
+        .filter(
+          (r) =>
+            Number(r.closing_captured_at) === 0 &&
+            (!excludeSnapshotMissing || String(r.closing_status || '') !== 'snapshot_missing') &&
+            (Number(r.pending_bets_count) >= 1 || Number(r.shadow_legs_count) >= 1)
+        )
+        .sort((a, b) => {
+          const ta = tier(a);
+          const tb = tier(b);
+          if (ta !== tb) return ta - tb;
+          const sa = Number(a.start_ms || 0);
+          const sb = Number(b.start_ms || 0);
+          return ta === 0 ? sa - sb : -sa - -sb;
+        })
         .slice(0, 60);
       return okResult(rows as unknown as T[]);
     }
@@ -673,15 +694,22 @@ class MockD1PreparedStatement implements WorkerD1PreparedStatement {
   }
 
   async first<T = Record<string, unknown>>(): Promise<T | null> {
+    this.db.d1Subrequests += 1;
     const res = this.db.executeSql<T>(this.sql, this.params);
     return (res.results?.[0] as T | undefined) ?? null;
   }
 
   async run<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
+    this.db.d1Subrequests += 1;
     return this.db.executeSql<T>(this.sql, this.params);
   }
 
   async all<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
+    this.db.d1Subrequests += 1;
+    return this.db.executeSql<T>(this.sql, this.params);
+  }
+
+  async allInternal<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
     return this.db.executeSql<T>(this.sql, this.params);
   }
 }
@@ -825,6 +853,7 @@ async function main() {
   let oddsEventsForceBody = '';
   let observedOddsApiKeys: string[] = [];
   let totalSubrequestsInLastRun = 0;
+  const failingOddsEventIds = new Set<string>();
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -952,6 +981,9 @@ async function main() {
         JSON.stringify([
           { id: 'odds_evt_lakers_celtics', home_team: 'Los Angeles Lakers', away_team: 'Boston Celtics' },
           { id: 'odds_evt_heat_knicks', home_team: 'Miami Heat', away_team: 'New York Knicks' },
+          { id: 'odds_evt_suns_nuggets', home_team: 'Phoenix Suns', away_team: 'Denver Nuggets' },
+          { id: 'odds_evt_bucks_sixers', home_team: 'Milwaukee Bucks', away_team: 'Philadelphia 76ers' },
+          { id: 'odds_evt_warriors_mavs', home_team: 'Golden State Warriors', away_team: 'Dallas Mavericks' },
         ]),
         {
           status: 200,
@@ -975,6 +1007,12 @@ async function main() {
       const reqApiKey = u.searchParams.get('apiKey') || '';
       observedOddsApiKeys.push(reqApiKey);
       oddsDetailCalls.push({ eid: eventId, markets });
+      if (failingOddsEventIds.has(eventId)) {
+        return new Response(JSON.stringify({ message: 'Simulated upstream 500 failure' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
 
       return new Response(
         JSON.stringify({
@@ -2034,6 +2072,255 @@ async function main() {
         assert.equal(stored.alreadyBet, true);
         assert.equal(stored.placementExclusionReason, 'Player already included in a saved bet on this slate');
       }
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 11: Closing Capture Reliability - Part 1
+    // (watchlist prioritisation, multiple captures per cycle, 21-subrequest push reserve,
+    //  error isolation, and historical record preservation)
+    // ------------------------------------------------------------------
+    {
+      const relDb = new MockD1Database();
+      const relWorker = await loadBundledWorker();
+      const relNow = Date.now();
+
+      // Seed an existing historical settled log & old unsettled watched game in D1
+      relDb.tables.closing_watched_games.set('401700001', {
+        eid: '401700001',
+        game: 'OLD @ HIST',
+        start: new Date(relNow - 48 * 3600_000).toISOString(),
+        start_ms: relNow - 48 * 3600_000,
+        home: 'Historical Home',
+        away: 'Historical Away',
+        pending_bets_count: 1,
+        shadow_legs_count: 2,
+        markets_json: JSON.stringify(['player_points_alternate']),
+        owner_uid: USER_UID,
+        owner_email: 'user@legpicker.test',
+        first_watched_at: relNow - 50 * 3600_000,
+        closing_captured_at: 0,
+        closing_status: 'pending',
+        closing_failure_reason: '',
+        in_flight_until: 0,
+        updated_at: relNow - 48 * 3600_000,
+      });
+      relDb.tables.closing_shadow_logs.set(`${USER_UID}::hist-log-1`, {
+        id: `${USER_UID}::hist-log-1`,
+        eid: '401700001',
+        owner_uid: USER_UID,
+        settled: 1,
+        closing_captured_at: 0,
+        created_at: relNow - 48 * 3600_000,
+        payload_json: JSON.stringify({ ...syncLogs[0], id: 'hist-log-1', eid: '401700001', settled: true }),
+        updated_at: relNow - 48 * 3600_000,
+      });
+
+      const relEnv: WorkerEnv = { ...baseEnv, DB: relDb };
+      // Save user delegated auth + key
+      await relWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        relEnv,
+        makeCtx().ctx
+      );
+      await relWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 50 }),
+        }),
+        relEnv,
+        makeCtx().ctx
+      );
+
+      // Scenario 1 & 2 & 6: Send 55 old already-started unsettled games FIRST + 15 upcoming games LAST
+      const oldGames = Array.from({ length: 55 }, (_, i) => ({
+        eid: `40171${String(i).padStart(4, '0')}`,
+        game: `OLD${i} @ LEG`,
+        start: new Date(relNow - (i + 2) * 3600_000).toISOString(),
+        home: 'Legacy Home',
+        away: `Old ${i}`,
+        pendingBetsCount: 1,
+        shadowLegsCount: 1,
+        markets: ['player_points_alternate'],
+      }));
+      const upcomingGames = Array.from({ length: 15 }, (_, i) => ({
+        eid: `40190${String(i).padStart(4, '0')}`,
+        game: i === 0 ? 'DEN @ PHX' : i === 1 ? 'PHI @ MIL' : i === 2 ? 'DAL @ GSW' : `UP${i} @ NBA`,
+        start: new Date(relNow + (i === 0 ? 26 : i === 1 ? 28 : i === 2 ? 30 : 80 + i * 10) * 60_000).toISOString(),
+        home: i === 0 ? 'Phoenix Suns' : i === 1 ? 'Milwaukee Bucks' : i === 2 ? 'Golden State Warriors' : `Home ${i}`,
+        away: i === 0 ? 'Denver Nuggets' : i === 1 ? 'Philadelphia 76ers' : i === 2 ? 'Dallas Mavericks' : `Away ${i}`,
+        pendingBetsCount: 1,
+        shadowLegsCount: 1,
+        markets: ['player_points_alternate'],
+      }));
+
+      // Unsorted payload: old games first, upcoming games last
+      const syncOverflowCtx = makeCtx();
+      const syncOverflowRes = await relWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [...oldGames, ...upcomingGames],
+            shadowLogs: [],
+          }),
+        }),
+        relEnv,
+        syncOverflowCtx.ctx
+      );
+      await syncOverflowCtx.drain();
+      assert.equal(syncOverflowRes.status, 200);
+
+      for (const ug of upcomingGames) {
+        assert.ok(
+          relDb.tables.closing_watched_games.has(ug.eid),
+          `Upcoming game ${ug.eid} must NOT be crowded out by older unsettled games`
+        );
+      }
+      // Verify the 45 most recent old games fit in remaining slots (15 + 45 = 60)
+      assert.ok(relDb.tables.closing_watched_games.has(oldGames[0].eid), 'Most recent unsettled game kept');
+      assert.ok(!relDb.tables.closing_watched_games.has(oldGames[54].eid), 'Oldest overflow game deferred past cap');
+      // Verify pre-existing historical game & settled shadow log are preserved untouched
+      assert.ok(relDb.tables.closing_watched_games.has('401700001'), 'Existing historical game must remain preserved');
+      assert.ok(relDb.tables.closing_shadow_logs.has(`${USER_UID}::hist-log-1`), 'Historical settled log must remain preserved');
+
+      // Scenario 2 (poller): Insert 65 terminal snapshot_missing games older than upcoming games
+      for (let i = 0; i < 65; i++) {
+        const eid = `40160${String(i).padStart(4, '0')}`;
+        relDb.tables.closing_watched_games.set(eid, {
+          eid,
+          game: `MISS${i} @ OLD`,
+          start: new Date(relNow - (100 + i) * 3600_000).toISOString(),
+          start_ms: relNow - (100 + i) * 3600_000,
+          home: 'Missed Home',
+          away: 'Missed Away',
+          pending_bets_count: 1,
+          shadow_legs_count: 1,
+          markets_json: JSON.stringify(['player_points_alternate']),
+          owner_uid: USER_UID,
+          owner_email: 'user@legpicker.test',
+          first_watched_at: relNow - (105 + i) * 3600_000,
+          closing_captured_at: 0,
+          closing_status: 'snapshot_missing',
+          closing_failure_reason: 'Past tip',
+          in_flight_until: 0,
+          updated_at: relNow - (100 + i) * 3600_000,
+        });
+      }
+
+      // Scenario 3 & 4: Capture multiple eligible games in ONE scheduled cycle while strictly keeping 21-subrequest push reserve!
+      cacheStore.clear();
+      oddsRemainingHeader = 480;
+      totalSubrequestsInLastRun = 0;
+      relDb.d1Subrequests = 0;
+      const beforeMultiCalls = oddsDetailCalls.length;
+      const { ctx: relCtx1, drain: relDrain1 } = makeCtx();
+      await relWorker.scheduled({ scheduledTime: relNow + 19 * 60_000, cron: '*/2 * * * *' }, relEnv, relCtx1);
+      await relDrain1();
+
+      const capturedInCycle1 = [
+        '401900000',
+        '401900001',
+        '401900002',
+      ].filter((eid) => Number(relDb.tables.closing_snapshots.get(eid)?.closing_captured_at) > 0);
+      assert.ok(
+        capturedInCycle1.length >= 2,
+        `Expected >= 2 games captured in a single cron cycle (got ${capturedInCycle1.length}; status=${relDb.tables.closing_config.get(1)?.last_poll_status}; g0=${relDb.tables.closing_watched_games.get('401900000')?.closing_status}:${relDb.tables.closing_watched_games.get('401900000')?.closing_failure_reason})`
+      );
+      const closingSubrequests1 = totalSubrequestsInLastRun + relDb.d1Subrequests;
+      assert.ok(
+        closingSubrequests1 <= 23,
+        `Closing cycle used ${closingSubrequests1} total D1+HTTP subrequests, breaching the 21-subrequest push reserve (max 23 of 44)`
+      );
+      assert.ok(
+        oddsDetailCalls.length - beforeMultiCalls >= 2,
+        'Odds API detail endpoint should have been called for multiple games in one cycle'
+      );
+
+      // Scenario 5: One game failing (HTTP 500) must NOT prevent other eligible games from capturing
+      const failDb = new MockD1Database();
+      const failWorker = await loadBundledWorker();
+      const failNow = Date.now();
+      const failEnv: WorkerEnv = { ...baseEnv, DB: failDb };
+      await failWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        failEnv,
+        makeCtx().ctx
+      );
+      await failWorker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 50 }),
+        }),
+        failEnv,
+        makeCtx().ctx
+      );
+      const failSyncCtx = makeCtx();
+      await failWorker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401950001',
+                game: 'DEN @ PHX',
+                start: new Date(failNow + 25 * 60_000).toISOString(),
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+              {
+                eid: '401950002',
+                game: 'PHI @ MIL',
+                start: new Date(failNow + 27 * 60_000).toISOString(),
+                home: 'Milwaukee Bucks',
+                away: 'Philadelphia 76ers',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        failEnv,
+        failSyncCtx.ctx
+      );
+      await failSyncCtx.drain();
+
+      failingOddsEventIds.add('odds_evt_suns_nuggets');
+      totalSubrequestsInLastRun = 0;
+      failDb.d1Subrequests = 0;
+      const { ctx: failCtx, drain: failDrain } = makeCtx();
+      await failWorker.scheduled({ scheduledTime: failNow + 19 * 60_000, cron: '*/2 * * * *' }, failEnv, failCtx);
+      await failDrain();
+      failingOddsEventIds.clear();
+
+      assert.equal(
+        failDb.tables.closing_watched_games.get('401950001')?.closing_status,
+        'error',
+        'Failing game must be recorded as error'
+      );
+      assert.ok(
+        Number(failDb.tables.closing_snapshots.get('401950002')?.closing_captured_at) > 0,
+        `Second eligible game must still capture even when first game fails with HTTP 500 (status=${failDb.tables.closing_config.get(1)?.last_poll_status})`
+      );
+      assert.ok(
+        totalSubrequestsInLastRun + failDb.d1Subrequests <= 23,
+        `Error+capture cycle (${totalSubrequestsInLastRun + failDb.d1Subrequests}) must preserve 21-subrequest push reserve`
+      );
     }
 
     const allLogsJoined = loggedLines.join('\n');

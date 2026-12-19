@@ -397,8 +397,25 @@ export async function syncWatchGamesAndShadowLogs(
       entry.stats.add(l.stat);
     });
 
+    const nowMs = Date.now();
+    const parseWatchStartMs = (startStr: string): number => {
+      if (!startStr) return 0;
+      const ms = Date.parse(startStr);
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    };
+
     const watchedGames = Array.from(pendingByEid.values())
       .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 1)
+      .sort((a, b) => {
+        const aMs = parseWatchStartMs(a.start);
+        const bMs = parseWatchStartMs(b.start);
+        const aTier = aMs >= nowMs ? 0 : aMs <= 0 ? 1 : 2;
+        const bTier = bMs >= nowMs ? 0 : bMs <= 0 ? 1 : 2;
+        if (aTier !== bTier) return aTier - bTier;
+        if (aTier === 0) return aMs - bMs; // Upcoming: earliest tip-off first
+        if (aTier === 2) return bMs - aMs; // Past-tip unsettled: most recent first
+        return (b.pendingBetsCount + b.shadowLegsCount) - (a.pendingBetsCount + a.shadowLegsCount);
+      })
       .map((g) => ({
         eid: g.eid,
         game: g.game,

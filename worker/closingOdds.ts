@@ -57,6 +57,21 @@ const CLOSING_LOCK_TTL_MS = 60_000;
 const GAME_IN_FLIGHT_TTL_MS = 55_000;
 const TOKEN_REFRESH_BUFFER_MS = 90_000;
 const PUSH_RESERVE_SUBREQUESTS = 21;
+const MAX_SYNC_WATCHED_GAMES = 60;
+const D1_IN_CLAUSE_CHUNK = 80;
+
+function compareWatchedGamesByPriority<T extends { startMs: number; weight?: number }>(
+  a: T,
+  b: T,
+  nowMs: number
+): number {
+  const aTier = a.startMs >= nowMs ? 0 : a.startMs <= 0 ? 1 : 2;
+  const bTier = b.startMs >= nowMs ? 0 : b.startMs <= 0 ? 1 : 2;
+  if (aTier !== bTier) return aTier - bTier;
+  if (aTier === 0) return a.startMs - b.startMs; // Upcoming: earliest tip-off first
+  if (aTier === 2) return b.startMs - a.startMs; // Past-tip unsettled: most recent first
+  return (b.weight || 0) - (a.weight || 0);
+}
 
 function scopeShadowDbId(uid: string, rawId: string): string {
   return `${uid}::${rawId}`;
@@ -235,8 +250,10 @@ export async function resolveClosingOddsKeyForOwner(params: {
   nowMs: number;
   budget: WorkerSubrequestBudget;
   inInvocationCache: Map<string, ResolvedCronKeyResult>;
+  reserveSubrequests?: number;
 }): Promise<ResolvedCronKeyResult> {
-  const { env, db, ownerUid, ownerEmail, nowMs, budget, inInvocationCache } = params;
+  const { env, db, ownerUid, ownerEmail, nowMs, budget, inInvocationCache, reserveSubrequests = 0 } = params;
+  const effectiveBudgetLimit = budget.limit - reserveSubrequests;
   const cacheKey = `${ownerUid}|${ownerEmail}`;
   const cached = inInvocationCache.get(cacheKey);
   if (cached) return cached;
@@ -336,7 +353,7 @@ export async function resolveClosingOddsKeyForOwner(params: {
         };
         return null;
       }
-      if (budget.used >= budget.limit) {
+      if (budget.used >= effectiveBudgetLimit) {
         refreshFailure = {
           ok: false,
           status: 'firestore_key_lookup_failed',
@@ -435,7 +452,7 @@ export async function resolveClosingOddsKeyForOwner(params: {
       );
     }
 
-    if (budget.used >= budget.limit) {
+    if (budget.used >= effectiveBudgetLimit) {
       return remember({
         ok: false,
         status: 'firestore_key_lookup_failed',
@@ -501,7 +518,7 @@ export async function resolveClosingOddsKeyForOwner(params: {
             }
           );
         }
-        if (budget.used >= budget.limit) {
+        if (budget.used >= effectiveBudgetLimit) {
           return remember({
             ok: false,
             status: 'firestore_key_lookup_failed',
@@ -643,9 +660,51 @@ export async function syncResearchStateWorker(params: {
     }
   }
 
-  const incomingGames = (watchedGames || [])
-    .filter((g): g is NonNullable<typeof g> & { eid: string } => Boolean(g?.eid && VALID_EID_RE.test(g.eid)))
-    .slice(0, 40);
+  // Deduplicate by eid, merge metadata, and prioritise upcoming games before applying active sync cap
+  const dedupedGames = new Map<
+    string,
+    {
+      eid: string;
+      game?: string;
+      start?: string;
+      home?: string;
+      away?: string;
+      pendingBetsCount: number;
+      shadowLegsCount: number;
+      markets: string[];
+      startMs: number;
+      weight: number;
+    }
+  >();
+  for (const raw of watchedGames || []) {
+    if (!raw?.eid || !VALID_EID_RE.test(raw.eid)) continue;
+    const prev = dedupedGames.get(raw.eid);
+    const pending = Math.max(0, Math.min(500, Math.round(Number(raw.pendingBetsCount) || 0)));
+    const shadow = Math.max(0, Math.min(2000, Math.round(Number(raw.shadowLegsCount) || 0)));
+    const startStr = raw.start || prev?.start || '';
+    const startMs = parseStartMs(startStr);
+    const markets = prev
+      ? Array.from(new Set([...prev.markets, ...(raw.markets || [])]))
+      : [...(raw.markets || [])];
+    const nextPending = Math.max(prev?.pendingBetsCount || 0, pending);
+    const nextShadow = Math.max(prev?.shadowLegsCount || 0, shadow);
+    dedupedGames.set(raw.eid, {
+      eid: raw.eid,
+      game: prev?.game || raw.game,
+      start: startStr,
+      home: prev?.home || raw.home,
+      away: prev?.away || raw.away,
+      pendingBetsCount: nextPending,
+      shadowLegsCount: nextShadow,
+      markets,
+      startMs,
+      weight: nextPending + nextShadow,
+    });
+  }
+
+  const incomingGames = Array.from(dedupedGames.values())
+    .sort((a, b) => compareWatchedGamesByPriority(a, b, now))
+    .slice(0, MAX_SYNC_WATCHED_GAMES);
   const incomingLogs = (shadowLogs || [])
     .filter((l): l is ShadowLegLog => Boolean(l && typeof l.id === 'string' && l.id.trim() && l.id.length <= 120))
     .slice(-1000);
@@ -661,9 +720,13 @@ export async function syncResearchStateWorker(params: {
   const existingLogsMap = new Map<string, ShadowLegLog>();
   const snapshotsMap = new Map<string, { closingCapturedAt: number; closingCapture: OddsSnapshotCapture | null }>();
 
-  // Load existing rows in minimal D1 batches
+  // Load existing rows in minimal D1 batches (chunked safely under D1's 100-bind-parameter limit)
   const readStmts: WorkerD1PreparedStatement[] = [];
-  if (gameEids.length > 0) {
+  const gameChunks: string[][] = [];
+  for (let i = 0; i < gameEids.length; i += D1_IN_CLAUSE_CHUNK) {
+    gameChunks.push(gameEids.slice(i, i + D1_IN_CLAUSE_CHUNK));
+  }
+  for (const chunk of gameChunks) {
     readStmts.push(
       db
         .prepare(
@@ -671,25 +734,29 @@ export async function syncResearchStateWorker(params: {
                   markets_json, owner_uid, owner_email, first_watched_at, closing_captured_at, closing_status,
                   closing_failure_reason, in_flight_until, updated_at
            FROM closing_watched_games
-           WHERE eid IN (${gameEids.map(() => '?').join(', ')})`
+           WHERE eid IN (${chunk.map(() => '?').join(', ')})`
         )
-        .bind(...gameEids)
+        .bind(...chunk)
     );
   }
-  if (allSnapEids.length > 0) {
+  const snapChunks: string[][] = [];
+  for (let i = 0; i < allSnapEids.length; i += D1_IN_CLAUSE_CHUNK) {
+    snapChunks.push(allSnapEids.slice(i, i + D1_IN_CLAUSE_CHUNK));
+  }
+  for (const chunk of snapChunks) {
     readStmts.push(
       db
         .prepare(
           `SELECT eid, closing_captured_at, captures_json
            FROM closing_snapshots
-           WHERE eid IN (${allSnapEids.map(() => '?').join(', ')})`
+           WHERE eid IN (${chunk.map(() => '?').join(', ')})`
         )
-        .bind(...allSnapEids)
+        .bind(...chunk)
     );
   }
   const logChunks: string[][] = [];
-  for (let i = 0; i < dbLogIds.length; i += 80) {
-    logChunks.push(dbLogIds.slice(i, i + 80));
+  for (let i = 0; i < dbLogIds.length; i += D1_IN_CLAUSE_CHUNK) {
+    logChunks.push(dbLogIds.slice(i, i + D1_IN_CLAUSE_CHUNK));
   }
   for (const chunk of logChunks) {
     readStmts.push(
@@ -706,12 +773,12 @@ export async function syncResearchStateWorker(params: {
   if (readStmts.length > 0) {
     const res = await db.batch(readStmts);
     let idx = 0;
-    if (gameEids.length > 0) {
+    for (let c = 0; c < gameChunks.length; c++) {
       for (const r of (res[idx++]?.results || []) as unknown as WatchedGameRow[]) {
         existingGamesMap.set(r.eid, r);
       }
     }
-    if (allSnapEids.length > 0) {
+    for (let c = 0; c < snapChunks.length; c++) {
       for (const r of (res[idx++]?.results || []) as unknown as Array<{
         eid: string;
         closing_captured_at: number;
@@ -1414,10 +1481,20 @@ export async function pollClosingOddsWorker(
               closing_failure_reason, in_flight_until, updated_at
        FROM closing_watched_games
        WHERE closing_captured_at = 0
+         AND closing_status != 'snapshot_missing'
          AND (pending_bets_count >= 1 OR shadow_legs_count >= 1)
-       ORDER BY CASE WHEN start_ms > 0 THEN start_ms ELSE 9999999999999 END ASC
+       ORDER BY
+         CASE
+           WHEN start_ms >= ? THEN 0
+           WHEN start_ms <= 0 THEN 1
+           ELSE 2
+         END ASC,
+         CASE
+           WHEN start_ms >= ? THEN start_ms
+           ELSE -start_ms
+         END ASC
        LIMIT 60`
-    ),
+    ).bind(nowMs, nowMs),
   ]);
 
   const lockRow = (lockRes.results?.[0] as { locked_until?: number } | undefined) || undefined;
@@ -1684,8 +1761,15 @@ export async function pollClosingOddsWorker(
         }
       }
     }
+    const effectiveClosingLimit = budget.limit - reservePush;
+
     if (pastTipWrites.length > 0) {
       for (let i = 0; i < pastTipWrites.length; i += 50) {
+        // Never breach push reserve (+1 for finally lock release) when finalizing past-tip backlogs
+        if (effectiveClosingLimit - budget.used <= 1) {
+          finalStatus = `partial:deferred_past_tip=${pastTipWrites.length - i}`;
+          break;
+        }
         budget.used += 1;
         await db.batch(pastTipWrites.slice(i, i + 50));
       }
@@ -1693,13 +1777,35 @@ export async function pollClosingOddsWorker(
 
     // Process due in-window games (earliest tip-off first)
     const keyCacheByOwner = new Map<string, ResolvedCronKeyResult>();
+    const quotaCacheByKey = new Map<string, OddsQuotaInfo>();
     let cachedOddsEvents: Array<{ id: string; home_team: string; away_team: string }> | null = null;
 
     for (let idx = 0; idx < dueGames.length; idx++) {
       const w = dueGames[idx];
-      // Always reserve >= PUSH_RESERVE_SUBREQUESTS + final D1 lock release so push cycle never starves
-      const minHeadroom = capturedCount > 0 ? reservePush + 10 : 10;
-      if (budget.limit - budget.used < minHeadroom) {
+      const ownerCacheKey = `${w.owner_uid || ''}|${w.owner_email || ''}`;
+      const cachedOwnerKey = keyCacheByOwner.get(ownerCacheKey);
+      const gameLogEntries = logsByEid.get(w.eid) || [];
+      const commitBatchesNeeded = Math.max(1, Math.ceil((4 + gameLogEntries.length) / 50));
+      const eventsCost = cachedOddsEvents ? 0 : 2; // fetch + D1 quota upsert
+      const keyLookupCost = cachedOwnerKey ? 0 : 4; // D1 auth read + optional refresh/upsert + Firestore read
+      const quotaReadCost =
+        cachedOwnerKey && cachedOwnerKey.ok && quotaCacheByKey.has(cachedOwnerKey.keyId) ? 0 : 1;
+      const leaseCost = 1;
+      const oddsCost = 2; // fetch + D1 quota upsert
+      const loadSnapCost = 1;
+      const lockReleaseReserve = 1;
+      // Always protect PUSH_RESERVE_SUBREQUESTS (21 when reserveForPush is enabled) + final lock release
+      const estimatedNeeded =
+        keyLookupCost +
+        quotaReadCost +
+        eventsCost +
+        leaseCost +
+        oddsCost +
+        loadSnapCost +
+        commitBatchesNeeded +
+        lockReleaseReserve;
+
+      if (effectiveClosingLimit - budget.used < estimatedNeeded) {
         finalStatus = `partial:deferred_due=${dueGames.length - idx}`;
         break;
       }
@@ -1711,7 +1817,6 @@ export async function pollClosingOddsWorker(
         continue;
       }
 
-      const gameLogEntries = logsByEid.get(w.eid) || [];
       const gameLogs = gameLogEntries.map((e) => e.log);
       const watchedMarkets = safeParseJsonArray<string>(w.markets_json);
       const remainingDailyBudget = Math.max(0, dailyLimit - closingCreditsToday);
@@ -1724,43 +1829,49 @@ export async function pollClosingOddsWorker(
       if (!withinBudget) {
         const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
         budgetSkippedCount++;
-        const budgetStmts: WorkerD1PreparedStatement[] = [
-          db
-            .prepare(
-              `UPDATE closing_watched_games
-               SET closing_status = 'budget_skipped',
-                   closing_failure_reason = ?,
-                   updated_at = ?
-               WHERE eid = ? AND closing_captured_at = 0`
-            )
-            .bind(reason.slice(0, 200), nowMs, w.eid),
-        ];
-        if (!skippedEidsSet.has(w.eid)) {
-          skippedEidsSet.add(w.eid);
-          skippedBudgetToday += 1;
-          budgetStmts.push(
+        const alreadySkipped =
+          w.closing_status === 'budget_skipped' &&
+          w.closing_failure_reason === reason.slice(0, 200) &&
+          skippedEidsSet.has(w.eid);
+        if (!alreadySkipped) {
+          const budgetStmts: WorkerD1PreparedStatement[] = [
             db
               .prepare(
-                `INSERT INTO closing_daily_budget (
-                  day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(day) DO UPDATE SET
-                  skipped_budget = excluded.skipped_budget,
-                  skipped_eids_json = excluded.skipped_eids_json,
-                  updated_at = excluded.updated_at`
+                `UPDATE closing_watched_games
+                 SET closing_status = 'budget_skipped',
+                     closing_failure_reason = ?,
+                     updated_at = ?
+                 WHERE eid = ? AND closing_captured_at = 0`
               )
-              .bind(
-                today,
-                closingSnapshotsToday,
-                closingCreditsToday,
-                skippedBudgetToday,
-                JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
-                nowMs
-              )
-          );
+              .bind(reason.slice(0, 200), nowMs, w.eid),
+          ];
+          if (!skippedEidsSet.has(w.eid)) {
+            skippedEidsSet.add(w.eid);
+            skippedBudgetToday += 1;
+            budgetStmts.push(
+              db
+                .prepare(
+                  `INSERT INTO closing_daily_budget (
+                    day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                  ) VALUES (?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(day) DO UPDATE SET
+                    skipped_budget = excluded.skipped_budget,
+                    skipped_eids_json = excluded.skipped_eids_json,
+                    updated_at = excluded.updated_at`
+                )
+                .bind(
+                  today,
+                  closingSnapshotsToday,
+                  closingCreditsToday,
+                  skippedBudgetToday,
+                  JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                  nowMs
+                )
+            );
+          }
+          budget.used += 1;
+          await db.batch(budgetStmts);
         }
-        budget.used += 1;
-        await db.batch(budgetStmts);
         continue;
       }
 
@@ -1772,56 +1883,94 @@ export async function pollClosingOddsWorker(
         nowMs,
         budget,
         inInvocationCache: keyCacheByOwner,
+        reserveSubrequests: reservePush + lockReleaseReserve,
       });
 
       if (!keyResult.ok) {
         errorsCount++;
-        budget.used += 1;
-        await db
-          .prepare(
-            `UPDATE closing_watched_games
-             SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-             WHERE eid = ? AND closing_captured_at = 0`
-          )
-          .bind(keyResult.reason.slice(0, 200), nowMs, w.eid)
-          .run();
+        const trimmedReason = keyResult.reason.slice(0, 200);
+        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
+          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+            budget.used += 1;
+            await db
+              .prepare(
+                `UPDATE closing_watched_games
+                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+                 WHERE eid = ? AND closing_captured_at = 0`
+              )
+              .bind(trimmedReason, nowMs, w.eid)
+              .run();
+          }
+        }
         continue;
       }
 
-      const quota = await getQuotaForKeyWorker(
-        env,
-        keyResult.keyId,
-        keyResult.keyScope,
-        keyResult.keyLast4,
-        { status: keyResult.status }
-      );
+      let quota = quotaCacheByKey.get(keyResult.keyId);
+      if (!quota) {
+        quota = await getQuotaForKeyWorker(
+          env,
+          keyResult.keyId,
+          keyResult.keyScope,
+          keyResult.keyLast4,
+          { status: keyResult.status },
+          (n = 1) => {
+            budget.used += n;
+          }
+        );
+        if (quota.quotaCacheStatus !== 'unavailable') {
+          quotaCacheByKey.set(keyResult.keyId, quota);
+        }
+      }
       if (quota.quotaCacheStatus === 'unavailable') {
         errorsCount++;
         const reason = 'quota_cache_unavailable: shared D1 quota store unavailable — skipping request to protect quota';
-        budget.used += 1;
-        await db
-          .prepare(
-            `UPDATE closing_watched_games
-             SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-             WHERE eid = ? AND closing_captured_at = 0`
-          )
-          .bind(reason.slice(0, 200), nowMs, w.eid)
-          .run();
+        const trimmedReason = reason.slice(0, 200);
+        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
+          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+            budget.used += 1;
+            await db
+              .prepare(
+                `UPDATE closing_watched_games
+                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+                 WHERE eid = ? AND closing_captured_at = 0`
+              )
+              .bind(trimmedReason, nowMs, w.eid)
+              .run();
+          }
+        }
         continue;
       }
       if (quota.remaining !== null && quota.remaining < markets.length) {
         errorsCount++;
         const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
-        budget.used += 1;
-        await db
-          .prepare(
-            `UPDATE closing_watched_games
-             SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-             WHERE eid = ? AND closing_captured_at = 0`
-          )
-          .bind(reason.slice(0, 200), nowMs, w.eid)
-          .run();
+        const trimmedReason = reason.slice(0, 200);
+        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
+          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+            budget.used += 1;
+            await db
+              .prepare(
+                `UPDATE closing_watched_games
+                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+                 WHERE eid = ? AND closing_captured_at = 0`
+              )
+              .bind(trimmedReason, nowMs, w.eid)
+              .run();
+          }
+        }
         continue;
+      }
+
+      // Re-check exact post-auth headroom before claiming lease or spending Odds API credits
+      const postAuthNeeded =
+        (cachedOddsEvents ? 0 : 2) +
+        leaseCost +
+        oddsCost +
+        loadSnapCost +
+        commitBatchesNeeded +
+        lockReleaseReserve;
+      if (effectiveClosingLimit - budget.used < postAuthNeeded) {
+        finalStatus = `partial:deferred_due=${dueGames.length - idx}`;
+        break;
       }
 
       // Claim per-game lease right before spending Odds API credits
@@ -1849,6 +1998,7 @@ export async function pollClosingOddsWorker(
           },
         });
         cachedOddsEvents = resOdds.events;
+        quotaCacheByKey.set(keyResult.keyId, resOdds.quota);
 
         const captureTs = nowMs + Math.max(0, Date.now() - wallStartMs);
         const lines = resOdds.bookmakers.length
@@ -2017,22 +2167,27 @@ export async function pollClosingOddsWorker(
         }
       } catch (err) {
         errorsCount++;
+        if (err instanceof OddsWorkerError && err.quota && err.quota.quotaCacheStatus !== 'unavailable') {
+          quotaCacheByKey.set(keyResult.keyId, err.quota);
+        }
         const msg =
           err instanceof OddsWorkerError || err instanceof Error
             ? err.message.slice(0, 140)
             : 'Odds API request failed';
-        budget.used += 1;
-        await db
-          .prepare(
-            `UPDATE closing_watched_games
-             SET closing_status = 'error',
-                 closing_failure_reason = ?,
-                 in_flight_until = 0,
-                 updated_at = ?
-             WHERE eid = ? AND closing_captured_at = 0`
-          )
-          .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid)
-          .run();
+        if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+          budget.used += 1;
+          await db
+            .prepare(
+              `UPDATE closing_watched_games
+               SET closing_status = 'error',
+                   closing_failure_reason = ?,
+                   in_flight_until = 0,
+                   updated_at = ?
+               WHERE eid = ? AND closing_captured_at = 0`
+            )
+            .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid)
+            .run();
+        }
       }
     }
 

@@ -333,11 +333,15 @@ export async function getQuotaForKeyWorker(
   keyId: string,
   keyScope: 'personal' | 'shared' | 'none',
   keyLast4: string | null = null,
-  keyMeta?: { status?: OddsKeyResolutionStatus; errorMessage?: string | null }
+  keyMeta?: { status?: OddsKeyResolutionStatus; errorMessage?: string | null },
+  onSubrequest?: (count?: number) => void
 ): Promise<OddsQuotaInfo> {
   const keyStatus: OddsKeyResolutionStatus =
     keyMeta?.status ?? (keyScope === 'none' ? 'personal_key_missing' : 'ok');
   const configuredMonthlyLimit = resolveConfiguredMonthlyLimit(env);
+  if (env.DB && keyId && keyId !== 'none') {
+    onSubrequest?.(1);
+  }
   const { row, unavailable } = await readQuotaFromD1(env.DB, keyId);
   return mapQuotaRowToInfo(row, {
     keyScope,
@@ -402,6 +406,7 @@ async function fetchOddsApiJsonWorker<T>(params: {
   keyLast4?: string | null;
   ownerUid?: string;
   checkedAtMs?: number;
+  onSubrequest?: (count?: number) => void;
 }): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
   const {
     env,
@@ -412,7 +417,9 @@ async function fetchOddsApiJsonWorker<T>(params: {
     keyLast4 = null,
     ownerUid,
     checkedAtMs,
+    onSubrequest,
   } = params;
+  onSubrequest?.(1);
   const res = await fetch(url, {
     headers: { 'User-Agent': 'LegPickerWorker/1.0' },
   });
@@ -447,6 +454,9 @@ async function fetchOddsApiJsonWorker<T>(params: {
         ? 'INVALID_KEY'
         : `HTTP_${res.status}`;
 
+  if (env.DB && keyId && keyId !== 'none') {
+    onSubrequest?.(1);
+  }
   const d1Write = await upsertQuotaToD1(env.DB, {
     keyHash: keyId,
     requestsRemaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
@@ -947,7 +957,6 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
     if (eventsDoc && now - eventsDoc.updatedAt < ODDS_TTL_SECONDS * 1000 && Array.isArray(eventsDoc.events)) {
       events = eventsDoc.events;
     } else {
-      onSubrequest?.(1);
       const eventsRes = await fetchOddsApiJsonWorker<OddsEventItem[]>({
         env,
         url: `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
@@ -956,6 +965,7 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
         keyScope: resolvedKey.keyScope,
         keyLast4: resolvedKey.keyLast4,
         ownerUid,
+        onSubrequest,
       });
       events = eventsRes.data;
       await writeCacheJson(
@@ -976,12 +986,13 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
       env,
       resolvedKey.keyId,
       resolvedKey.keyScope,
-      resolvedKey.keyLast4
+      resolvedKey.keyLast4,
+      undefined,
+      onSubrequest
     );
     throw new OddsWorkerError(502, `Game '${away} @ ${home}' not found in Odds API NBA feed`, quota);
   }
 
-  onSubrequest?.(1);
   const oddsRes = await fetchOddsApiJsonWorker<{ bookmakers?: Bookmaker[] }>({
     env,
     url: `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${markets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolvedKey.apiKey)}`,
@@ -990,6 +1001,7 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
     keyScope: resolvedKey.keyScope,
     keyLast4: resolvedKey.keyLast4,
     ownerUid,
+    onSubrequest,
   });
 
   return {
