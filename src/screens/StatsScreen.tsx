@@ -1192,7 +1192,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
                     Worker Polling Diagnostics
                   </div>
                   <span className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
-                    Daily internal poll cap: {b.remainingToday}/{b.limit} left ({b.usedToday} used)
+                    Daily closing credit budget: {b.remainingToday}/{b.limit} cr left ({b.usedToday} cr used)
                   </span>
                 </div>
 
@@ -1254,7 +1254,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
                     {b.delegatedAuthError ? ` (${b.delegatedAuthError})` : ''}
                   </span>
                   <span>
-                    Polls today: {b.closingSnapshotsToday} captures · {b.skippedBudgetToday} cap-skipped
+                    Closing captures today: {b.closingSnapshotsToday} captures · {b.skippedBudgetToday} budget-skipped
                   </span>
                 </div>
               </div>
