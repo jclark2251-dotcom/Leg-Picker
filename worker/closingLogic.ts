@@ -304,9 +304,24 @@ export function extractSnapshotLinesWorker(bookmakers: Bookmaker[]): OddsSnapsho
   return Array.from(deduped.values());
 }
 
-export function selectTop3RankedLegsWorker(gameLogs: ShadowLegLog[]): ShadowLegLog[] {
+export function isConfirmedPlacedBetWorker(leg: ShadowLegLog): boolean {
+  return (
+    leg.placed === true ||
+    (typeof leg.placedBetId === 'number' && Number.isFinite(leg.placedBetId) && leg.placedBetId > 0)
+  );
+}
+
+function closingLegPriorityTierWorker(leg: ShadowLegLog): number {
+  if (isConfirmedPlacedBetWorker(leg)) return 0; // Confirmed actual placed bets first
+  if (leg.eligible !== false) return 1; // Eligible unplaced shadow selections next
+  return 2; // Ineligible unplaced selections last (fallback only if needed)
+}
+
+export function rankClosingLegsWorker(gameLogs: ShadowLegLog[]): ShadowLegLog[] {
   if (!gameLogs.length) return [];
-  const ranked = [...gameLogs].sort((a, b) => {
+  return [...gameLogs].sort((a, b) => {
+    const tierDiff = closingLegPriorityTierWorker(a) - closingLegPriorityTierWorker(b);
+    if (tierDiff !== 0) return tierDiff;
     const pa = cleanPrice(a.priceAtBuild) ?? cleanPrice(a.odds);
     const pb = cleanPrice(b.priceAtBuild) ?? cleanPrice(b.odds);
     const bandDiff = priceBandOrderWorker(pa) - priceBandOrderWorker(pb);
@@ -324,23 +339,31 @@ export function selectTop3RankedLegsWorker(gameLogs: ShadowLegLog[]): ShadowLegL
     if (Math.abs(cb - ca) > 1e-6) return cb - ca;
     return (b.streak || 0) - (a.streak || 0);
   });
-  return ranked.slice(0, 3);
+}
+
+export function selectTop3RankedLegsWorker(gameLogs: ShadowLegLog[]): ShadowLegLog[] {
+  return rankClosingLegsWorker(gameLogs).slice(0, 3);
 }
 
 export function chooseClosingMarketsWorker(params: {
   gameShadowLegs: ShadowLegLog[];
   watchedMarkets: string[];
   remainingBudget: number;
+  remainingMonthlyQuota?: number | null;
 }): {
   markets: AllowedOddsMarket[];
   top3: ShadowLegLog[];
   withinBudget: boolean;
+  selectionMode: 'full' | 'top3' | 'capped' | 'none';
+  limitedBy: 'none' | 'daily_budget' | 'monthly_quota';
 } {
-  const { gameShadowLegs, watchedMarkets, remainingBudget } = params;
-  const top3 = selectTop3RankedLegsWorker(gameShadowLegs);
+  const { gameShadowLegs, watchedMarkets, remainingBudget, remainingMonthlyQuota } = params;
+  const rankedLegs = rankClosingLegsWorker(gameShadowLegs);
+  const top3 = rankedLegs.slice(0, 3);
+
   const allShadowMarkets = Array.from(
     new Set(
-      gameShadowLegs
+      rankedLegs
         .map((l) => STAT_TO_MARKET[l.stat])
         .filter((m): m is AllowedOddsMarket => Boolean(m))
     )
@@ -352,8 +375,10 @@ export function chooseClosingMarketsWorker(params: {
         .filter((m): m is AllowedOddsMarket => Boolean(m))
     )
   );
-  const sanitizedWatched = watchedMarkets.filter((m): m is AllowedOddsMarket =>
-    ALLOWED_MARKETS_SET.has(m)
+  const sanitizedWatched = Array.from(
+    new Set(
+      watchedMarkets.filter((m): m is AllowedOddsMarket => ALLOWED_MARKETS_SET.has(m))
+    )
   );
 
   const fullMarkets: AllowedOddsMarket[] = allShadowMarkets.length
@@ -363,11 +388,60 @@ export function chooseClosingMarketsWorker(params: {
       : [...ALLOWED_ODDS_MARKETS];
   const tightMarkets: AllowedOddsMarket[] = top3Markets.length ? top3Markets : fullMarkets;
 
-  const chosen = remainingBudget >= fullMarkets.length ? fullMarkets : tightMarkets;
+  const cleanDaily = Math.max(
+    0,
+    Math.floor(Number.isFinite(remainingBudget) ? remainingBudget : 0)
+  );
+  const hasMonthly =
+    typeof remainingMonthlyQuota === 'number' && Number.isFinite(remainingMonthlyQuota);
+  const cleanMonthly = hasMonthly ? Math.max(0, Math.floor(remainingMonthlyQuota)) : null;
+  const effectiveBudget =
+    cleanMonthly === null ? cleanDaily : Math.min(cleanDaily, cleanMonthly);
+  const constraintSource: 'daily_budget' | 'monthly_quota' =
+    cleanMonthly !== null && cleanMonthly < cleanDaily
+      ? 'monthly_quota'
+      : cleanDaily === 0
+        ? 'daily_budget'
+        : cleanMonthly === 0
+          ? 'monthly_quota'
+          : 'daily_budget';
+
+  if (effectiveBudget <= 0) {
+    return {
+      markets: [],
+      top3,
+      withinBudget: false,
+      selectionMode: 'none',
+      limitedBy: constraintSource,
+    };
+  }
+
+  if (effectiveBudget >= fullMarkets.length) {
+    return {
+      markets: fullMarkets,
+      top3,
+      withinBudget: true,
+      selectionMode: 'full',
+      limitedBy: 'none',
+    };
+  }
+
+  if (effectiveBudget >= tightMarkets.length) {
+    return {
+      markets: tightMarkets,
+      top3,
+      withinBudget: true,
+      selectionMode: 'top3',
+      limitedBy: constraintSource,
+    };
+  }
+
   return {
-    markets: chosen,
+    markets: tightMarkets.slice(0, effectiveBudget),
     top3,
-    withinBudget: chosen.length <= remainingBudget,
+    withinBudget: true,
+    selectionMode: 'capped',
+    limitedBy: constraintSource,
   };
 }
 

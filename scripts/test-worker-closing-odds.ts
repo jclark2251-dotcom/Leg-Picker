@@ -10,6 +10,13 @@ import type {
   WorkerScheduledController,
 } from '../worker/types';
 import { getExpectedFirebaseDatabaseId, getExpectedFirebaseProjectId } from '../worker/firestore';
+import {
+  chooseClosingMarketsWorker,
+  isConfirmedPlacedBetWorker,
+  rankClosingLegsWorker,
+  selectTop3RankedLegsWorker,
+} from '../worker/closingLogic';
+import type { ShadowLegLog } from '../src/types';
 
 const PROJECT_ID = 'yodeling-spark-p8kj5';
 const DATABASE_ID = 'ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b';
@@ -2320,6 +2327,394 @@ async function main() {
       assert.ok(
         totalSubrequestsInLastRun + failDb.d1Subrequests <= 23,
         `Error+capture cycle (${totalSubrequestsInLastRun + failDb.d1Subrequests}) must preserve 21-subrequest push reserve`
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 12: Closing Capture Reliability - Part 2
+    // (monthly quota-aware downshifting, confirmed placed-bet priority,
+    //  alreadyBet safeguard, unique market dedup, 21-subrequest reserve,
+    //  and Stage 1 tracking immutability)
+    // ------------------------------------------------------------------
+    {
+      const mkLeg = (overrides: Partial<ShadowLegLog> & { id: string; stat: ShadowLegLog['stat'] }): ShadowLegLog => ({
+        pid: overrides.pid ?? overrides.id,
+        name: overrides.name ?? `Player ${overrides.id}`,
+        team: overrides.team ?? 'LAL',
+        line: overrides.line ?? 20,
+        odds: overrides.odds ?? 1.85,
+        priceAtBuild: overrides.priceAtBuild ?? overrides.odds ?? 1.85,
+        offered: true,
+        implied: 1 / (overrides.odds ?? 1.85),
+        modelProb: 0.65,
+        edge: 0.1,
+        streak: overrides.streak ?? 5,
+        last5: [22, 24, 21, 25, 23],
+        last10: [22, 24, 21, 25, 23, 20, 26, 22, 24, 21],
+        withoutValues: [],
+        avgMin5: 32,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: overrides.avgDivLine ?? 1.08,
+        game: 'BOS @ LAL',
+        eid: '401990001',
+        start: new Date(Date.now() + 25 * 60_000).toISOString(),
+        eligible: overrides.eligible ?? true,
+        createdAt: Date.now() - 60_000,
+        ...overrides,
+      });
+
+      const placedHighOdds = mkLeg({
+        id: 'p-placed-blk',
+        stat: 'BLK',
+        odds: 1.9,
+        avgDivLine: 1.02,
+        streak: 3,
+        placed: true,
+        placedBetId: 101,
+      });
+      const placedByIdOnly = mkLeg({
+        id: 'p-placed-id-stl',
+        stat: 'STL',
+        odds: 1.55,
+        avgDivLine: 1.05,
+        streak: 4,
+        placed: null,
+        placedBetId: 102,
+      });
+      const unplacedTopBand = mkLeg({
+        id: 'u-top-pts',
+        stat: 'PTS',
+        odds: 1.25,
+        avgDivLine: 1.25,
+        streak: 9,
+        eligible: true,
+      });
+      const alreadyBetOnly = mkLeg({
+        id: 'u-already-bet-ast',
+        stat: 'AST',
+        odds: 1.22,
+        avgDivLine: 1.3,
+        streak: 10,
+        eligible: true,
+        alreadyBet: true,
+        placed: null,
+        placedBetId: null,
+      });
+      const unplacedReb = mkLeg({
+        id: 'u-reb',
+        stat: 'REB',
+        odds: 1.5,
+        avgDivLine: 1.1,
+        streak: 6,
+        eligible: true,
+      });
+      const unplacedIneligible = mkLeg({
+        id: 'u-inelig-3pm',
+        stat: '3PM',
+        odds: 1.28,
+        avgDivLine: 1.4,
+        streak: 12,
+        eligible: false,
+        exclusionReason: 'below_min_odds',
+      });
+
+      // Scenario 6 & 7 & 9: Confirmed placed bets rank ahead of unplaced (even better band),
+      // keep existing internal ranking order, and alreadyBet alone does NOT get priority.
+      assert.equal(isConfirmedPlacedBetWorker(placedHighOdds), true);
+      assert.equal(isConfirmedPlacedBetWorker(placedByIdOnly), true);
+      assert.equal(isConfirmedPlacedBetWorker(alreadyBetOnly), false);
+      assert.equal(isConfirmedPlacedBetWorker(unplacedTopBand), false);
+
+      const snapshotBefore = JSON.stringify([placedHighOdds, placedByIdOnly, alreadyBetOnly, unplacedTopBand, unplacedReb, unplacedIneligible]);
+      const ranked = rankClosingLegsWorker([
+        unplacedIneligible,
+        unplacedTopBand,
+        alreadyBetOnly,
+        placedHighOdds,
+        unplacedReb,
+        placedByIdOnly,
+      ]);
+      // Tier 0: placedByIdOnly (1.55, band 1) before placedHighOdds (1.90, band 2)
+      assert.equal(ranked[0].id, 'p-placed-id-stl', 'Placed bets must keep existing band/avg/streak order amongst themselves');
+      assert.equal(ranked[1].id, 'p-placed-blk', 'Second placed bet must still outrank all unplaced shadow legs');
+      // Tier 1: alreadyBetOnly (1.22, avg 1.30) and unplacedTopBand (1.25, avg 1.25) both band 0, ordered by avgDivLine desc
+      assert.equal(ranked[2].id, 'u-already-bet-ast', 'alreadyBet without placed/placedBetId stays in Tier 1 unplaced order');
+      assert.equal(ranked[3].id, 'u-top-pts');
+      assert.equal(ranked[4].id, 'u-reb');
+      // Tier 2: ineligible unplaced leg comes last
+      assert.equal(ranked[5].id, 'u-inelig-3pm', 'Ineligible unplaced leg must rank behind eligible shadow legs');
+
+      // Scenario 8: selectTop3RankedLegsWorker puts 2 placed bets first and fills 3rd slot with best-ranked eligible shadow leg
+      const top3Sel = selectTop3RankedLegsWorker([unplacedIneligible, unplacedReb, unplacedTopBand, placedHighOdds, placedByIdOnly]);
+      assert.deepEqual(top3Sel.map((l) => l.id), ['p-placed-id-stl', 'p-placed-blk', 'u-top-pts']);
+
+      // Verify ineligible leg fills slot only when fewer than 3 Tier 0+1 legs exist
+      const top3WithFallback = selectTop3RankedLegsWorker([unplacedIneligible, placedHighOdds]);
+      assert.deepEqual(top3WithFallback.map((l) => l.id), ['p-placed-blk', 'u-inelig-3pm']);
+
+      // Scenario 11: Ranking/market selection never mutates Stage 1 eligibility or placement fields
+      assert.equal(
+        JSON.stringify([placedHighOdds, placedByIdOnly, alreadyBetOnly, unplacedTopBand, unplacedReb, unplacedIneligible]),
+        snapshotBefore,
+        'Part 2 ranking helpers must never mutate shadow leg records'
+      );
+
+      // Scenario 1: Full markets selected when both daily and monthly budgets permit
+      const fiveMarketLegs = [placedHighOdds, placedByIdOnly, unplacedTopBand, alreadyBetOnly, unplacedReb];
+      const fullSel = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: ['player_points_alternate', 'player_points_alternate'],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(fullSel.withinBudget, true);
+      assert.equal(fullSel.selectionMode, 'full');
+      assert.equal(fullSel.limitedBy, 'none');
+      assert.equal(fullSel.markets.length, 5);
+
+      // Scenario 2: Daily budget constraints downshift safely (full -> top3 -> capped -> none)
+      const dailyTop3 = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 3,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(dailyTop3.selectionMode, 'top3');
+      assert.equal(dailyTop3.limitedBy, 'daily_budget');
+      assert.deepEqual(dailyTop3.markets, [
+        'player_steals_alternate',
+        'player_blocks_alternate',
+        'player_assists_alternate',
+      ]);
+
+      const dailyCapped2 = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 2,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(dailyCapped2.selectionMode, 'capped');
+      assert.equal(dailyCapped2.limitedBy, 'daily_budget');
+      assert.deepEqual(dailyCapped2.markets, ['player_steals_alternate', 'player_blocks_alternate']);
+
+      const dailyZero = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 0,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(dailyZero.withinBudget, false);
+      assert.equal(dailyZero.selectionMode, 'none');
+      assert.equal(dailyZero.limitedBy, 'daily_budget');
+      assert.deepEqual(dailyZero.markets, []);
+
+      // Scenario 3: Monthly quota constraints downshift safely instead of skipping
+      const monthlyTop3 = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 3,
+      });
+      assert.equal(monthlyTop3.withinBudget, true);
+      assert.equal(monthlyTop3.selectionMode, 'top3');
+      assert.equal(monthlyTop3.limitedBy, 'monthly_quota');
+      assert.deepEqual(monthlyTop3.markets, [
+        'player_steals_alternate',
+        'player_blocks_alternate',
+        'player_assists_alternate',
+      ]);
+
+      const monthlyCapped1 = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 1,
+      });
+      assert.equal(monthlyCapped1.withinBudget, true);
+      assert.equal(monthlyCapped1.selectionMode, 'capped');
+      assert.equal(monthlyCapped1.limitedBy, 'monthly_quota');
+      assert.deepEqual(monthlyCapped1.markets, ['player_steals_alternate']);
+
+      // Scenario 4: Zero remaining monthly credits prevent selection and API requests
+      const monthlyZero = chooseClosingMarketsWorker({
+        gameShadowLegs: fiveMarketLegs,
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 0,
+      });
+      assert.equal(monthlyZero.withinBudget, false);
+      assert.equal(monthlyZero.selectionMode, 'none');
+      assert.equal(monthlyZero.limitedBy, 'monthly_quota');
+      assert.deepEqual(monthlyZero.markets, []);
+
+      // Scenario 5: Unique market counting prevents duplicate credit consumption
+      const dupMarketSel = chooseClosingMarketsWorker({
+        gameShadowLegs: [
+          mkLeg({ id: 'dup1', stat: 'PTS', placed: true, placedBetId: 1 }),
+          mkLeg({ id: 'dup2', stat: 'PTS', placed: true, placedBetId: 2 }),
+          mkLeg({ id: 'dup3', stat: 'PTS', eligible: true }),
+          mkLeg({ id: 'dup4', stat: 'AST', eligible: true }),
+        ],
+        watchedMarkets: ['player_points_alternate', 'player_points_alternate', 'player_assists_alternate'],
+        remainingBudget: 2,
+        remainingMonthlyQuota: 2,
+      });
+      assert.equal(dupMarketSel.selectionMode, 'full', '4 legs across 2 unique markets must fit in budget 2 as full');
+      assert.deepEqual(dupMarketSel.markets, ['player_points_alternate', 'player_assists_alternate']);
+
+      // Scenario 3, 4 & 10 (End-to-End Worker): monthly quota=2 downshifts to 2 priority placed-bet markets,
+      // and monthly quota=0 skips with 0 /odds calls while preserving the 21-subrequest push reserve!
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(PERSONAL_ODDS_KEY));
+      const keyHash12 = Array.from(new Uint8Array(digest))
+        .slice(0, 6)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+
+      const p2Db = new MockD1Database();
+      const p2Worker = await loadBundledWorker();
+      const p2Env: WorkerEnv = { ...baseEnv, DB: p2Db };
+      const p2Now = Date.now();
+      const p2Tip = new Date(p2Now + 25 * 60_000).toISOString();
+
+      await p2Worker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        p2Env,
+        makeCtx().ctx
+      );
+
+      // Keep default daily budget = 30 untouched!
+      assert.equal(p2Db.tables.closing_config.get(1)?.daily_limit, 30, 'Default daily closing credit budget must remain 30');
+
+      const p2Logs = fiveMarketLegs.map((l) => ({ ...l, eid: '401990001', game: 'DEN @ PHX', start: p2Tip }));
+      const p2SyncCtx = makeCtx();
+      await p2Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401990001',
+                game: 'DEN @ PHX',
+                start: p2Tip,
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 2,
+                shadowLegsCount: 5,
+                markets: [
+                  'player_points_alternate',
+                  'player_assists_alternate',
+                  'player_rebounds_alternate',
+                  'player_blocks_alternate',
+                  'player_steals_alternate',
+                ],
+              },
+            ],
+            shadowLogs: p2Logs,
+          }),
+        }),
+        p2Env,
+        p2SyncCtx.ctx
+      );
+      await p2SyncCtx.drain();
+
+      // Seed authoritative D1 monthly quota = 2 (less than 5 unique markets, more than 0)
+      p2Db.tables.odds_api_quota.set(keyHash12, {
+        key_hash: keyHash12,
+        requests_remaining: 2,
+        requests_used: 498,
+        requests_last: 1,
+        monthly_limit: 500,
+        last_checked_at: p2Now,
+        last_success_at: p2Now,
+        last_error_code: '',
+        updated_at: p2Now,
+      });
+      oddsRemainingHeader = 2;
+      cacheStore.clear();
+      const beforeP2Calls = oddsDetailCalls.length;
+      totalSubrequestsInLastRun = 0;
+      p2Db.d1Subrequests = 0;
+
+      const p2CronCtx = makeCtx();
+      await p2Worker.scheduled({ scheduledTime: p2Now + 19 * 60_000, cron: '*/2 * * * *' }, p2Env, p2CronCtx.ctx);
+      await p2CronCtx.drain();
+
+      const p2NewCalls = oddsDetailCalls.slice(beforeP2Calls);
+      assert.equal(p2NewCalls.length, 1, 'Monthly quota=2 must downshift and capture instead of skipping');
+      assert.equal(
+        p2NewCalls[0].markets,
+        'player_steals_alternate,player_blocks_alternate',
+        'Downshifted monthly quota=2 request must fetch the 2 confirmed placed-bet markets first'
+      );
+      assert.ok(
+        Number(p2Db.tables.closing_snapshots.get('401990001')?.closing_captured_at) > 0,
+        'Downshifted game must persist closing snapshot'
+      );
+      assert.ok(
+        totalSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
+        `Part 2 downshifted cycle (${totalSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
+      );
+
+      // Verify zero monthly quota makes 0 /odds HTTP requests and records monthly quota exhausted error
+      const p2ZeroTip = new Date(p2Now + 26 * 60_000).toISOString();
+      const p2ZeroSync = makeCtx();
+      await p2Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '401990002',
+                game: 'PHI @ MIL',
+                start: p2ZeroTip,
+                home: 'Milwaukee Bucks',
+                away: 'Philadelphia 76ers',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [{ ...unplacedTopBand, id: 'p2-zero-leg', eid: '401990002', game: 'PHI @ MIL', start: p2ZeroTip }],
+          }),
+        }),
+        p2Env,
+        p2ZeroSync.ctx
+      );
+      await p2ZeroSync.drain();
+
+      p2Db.tables.odds_api_quota.set(keyHash12, {
+        key_hash: keyHash12,
+        requests_remaining: 0,
+        requests_used: 500,
+        requests_last: 2,
+        monthly_limit: 500,
+        last_checked_at: p2Now + 20 * 60_000,
+        last_success_at: p2Now + 20 * 60_000,
+        last_error_code: '',
+        updated_at: p2Now + 20 * 60_000,
+      });
+      const beforeZeroCalls = oddsDetailCalls.length;
+      totalSubrequestsInLastRun = 0;
+      p2Db.d1Subrequests = 0;
+      const p2ZeroCron = makeCtx();
+      await p2Worker.scheduled({ scheduledTime: p2Now + 20 * 60_000, cron: '*/2 * * * *' }, p2Env, p2ZeroCron.ctx);
+      await p2ZeroCron.drain();
+
+      assert.equal(oddsDetailCalls.length, beforeZeroCalls, 'Zero remaining monthly quota must make 0 /odds API calls');
+      const wgZero = p2Db.tables.closing_watched_games.get('401990002')!;
+      assert.equal(wgZero.closing_status, 'error');
+      assert.ok(String(wgZero.closing_failure_reason).includes('monthly quota exhausted'));
+      assert.ok(
+        totalSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
+        `Zero-quota cycle (${totalSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
       );
     }
 

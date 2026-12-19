@@ -1820,7 +1820,7 @@ export async function pollClosingOddsWorker(
       const gameLogs = gameLogEntries.map((e) => e.log);
       const watchedMarkets = safeParseJsonArray<string>(w.markets_json);
       const remainingDailyBudget = Math.max(0, dailyLimit - closingCreditsToday);
-      const { markets, top3, withinBudget } = chooseClosingMarketsWorker({
+      const { withinBudget } = chooseClosingMarketsWorker({
         gameShadowLegs: gameLogs,
         watchedMarkets,
         remainingBudget: remainingDailyBudget,
@@ -1940,9 +1940,40 @@ export async function pollClosingOddsWorker(
         }
         continue;
       }
-      if (quota.remaining !== null && quota.remaining < markets.length) {
+      // Re-evaluate market selection using BOTH remaining daily budget and authoritative monthly quota
+      const monthlySelection = chooseClosingMarketsWorker({
+        gameShadowLegs: gameLogs,
+        watchedMarkets,
+        remainingBudget: remainingDailyBudget,
+        remainingMonthlyQuota: quota.remaining,
+      });
+      const marketsToFetch = monthlySelection.markets;
+      const top3ForCapture = monthlySelection.top3;
+
+      if (!monthlySelection.withinBudget || marketsToFetch.length === 0) {
+        if (monthlySelection.limitedBy === 'daily_budget') {
+          const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
+          budgetSkippedCount++;
+          const trimmedReason = reason.slice(0, 200);
+          if (w.closing_status !== 'budget_skipped' || w.closing_failure_reason !== trimmedReason) {
+            if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+              budget.used += 1;
+              await db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET closing_status = 'budget_skipped',
+                       closing_failure_reason = ?,
+                       updated_at = ?
+                   WHERE eid = ? AND closing_captured_at = 0`
+                )
+                .bind(trimmedReason, nowMs, w.eid)
+                .run();
+            }
+          }
+          continue;
+        }
         errorsCount++;
-        const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
+        const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining ?? 0} credits left, need at least 1)`;
         const trimmedReason = reason.slice(0, 200);
         if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
           if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
@@ -1989,7 +2020,7 @@ export async function pollClosingOddsWorker(
           env,
           home: w.home,
           away: w.away,
-          markets,
+          markets: marketsToFetch,
           resolvedKey: keyResult,
           ownerUid: w.owner_uid || undefined,
           cachedEvents: cachedOddsEvents,
@@ -2009,8 +2040,8 @@ export async function pollClosingOddsWorker(
           kind: 'closing',
           lines,
           creditsUsed: resOdds.creditsUsed,
-          markets,
-          topLegsCount: top3.length,
+          markets: marketsToFetch,
+          topLegsCount: top3ForCapture.length,
         };
 
         // Load any existing snapshot row (may have manual captures) so we preserve them cleanly
@@ -2050,13 +2081,13 @@ export async function pollClosingOddsWorker(
         const matchedKeys = new Set(
           lines.map((line) => `${line.normPlayer}|${line.stat}|${line.line}`)
         );
-        const legsEvaluated = gameLogs.length ? gameLogs : top3;
+        const legsEvaluated = gameLogs.length ? gameLogs : top3ForCapture;
         const logEntry: ClosingSnapshotLogEntry = {
           ts: captureTs,
           eid: w.eid,
           game: w.game || `${w.away} @ ${w.home}`,
           creditsUsed: resOdds.creditsUsed,
-          markets,
+          markets: marketsToFetch,
           topLegsCount: legsEvaluated.length,
           matchedLegsCount: legsEvaluated.filter((l) =>
             matchedKeys.has(`${normalizePlayerNameWorker(l.name)}|${l.stat}|${l.line}`)
@@ -2140,7 +2171,7 @@ export async function pollClosingOddsWorker(
           const enriched = enrichShadowLogWithClosingCaptureWorker(
             entry.log,
             capture,
-            markets,
+            marketsToFetch,
             captureTs
           );
           if (enriched.changed) {

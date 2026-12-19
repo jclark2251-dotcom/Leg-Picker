@@ -1577,10 +1577,25 @@ function extractSnapshotLines(bookmakers: CachedBookmaker[]): OddsSnapshotLine[]
   return Array.from(deduped.values());
 }
 
-function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
+function isConfirmedPlacedBetServer(leg: ShadowLegLog): boolean {
+  return (
+    leg.placed === true ||
+    (typeof leg.placedBetId === 'number' && Number.isFinite(leg.placedBetId) && leg.placedBetId > 0)
+  );
+}
+
+function closingLegPriorityTierServer(leg: ShadowLegLog): number {
+  if (isConfirmedPlacedBetServer(leg)) return 0;
+  if (leg.eligible !== false) return 1;
+  return 2;
+}
+
+function rankLegsForClosingGame(eid: string): ShadowLegLog[] {
   const gameLogs = Object.values(cacheState.shadowLogs).filter((l) => l.eid === eid);
   if (!gameLogs.length) return [];
-  const ranked = [...gameLogs].sort((a, b) => {
+  return [...gameLogs].sort((a, b) => {
+    const tierDiff = closingLegPriorityTierServer(a) - closingLegPriorityTierServer(b);
+    if (tierDiff !== 0) return tierDiff;
     const pa = cleanServerPrice(a.priceAtBuild) ?? cleanServerPrice(a.odds);
     const pb = cleanServerPrice(b.priceAtBuild) ?? cleanServerPrice(b.odds);
     const bandDiff = priceBandOrder(pa) - priceBandOrder(pb);
@@ -1590,7 +1605,10 @@ function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
     if (Math.abs(cb - ca) > 1e-6) return cb - ca;
     return (b.streak || 0) - (a.streak || 0);
   });
-  return ranked.slice(0, 3);
+}
+
+function selectTop3RankedLegsForGame(eid: string): ShadowLegLog[] {
+  return rankLegsForClosingGame(eid).slice(0, 3);
 }
 
 function markServerEventClosingMissing(eid: string, reason: string): boolean {
@@ -2571,22 +2589,21 @@ async function pollClosingOddsSnapshots(): Promise<void> {
       if (msToTip > 20 * 60 * 1000) continue;
 
       const gameShadowLegs = Object.values(cacheState.shadowLogs).filter((l) => l.eid === w.eid);
-      const top3 = selectTop3RankedLegsForGame(w.eid);
+      const rankedLegs = rankLegsForClosingGame(w.eid);
+      const top3 = rankedLegs.slice(0, 3);
       const allShadowMarkets = Array.from(
-        new Set(gameShadowLegs.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
+        new Set(rankedLegs.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
       );
       const top3Markets = Array.from(
         new Set(top3.map((l) => STAT_TO_MARKET[l.stat]).filter((m): m is AllowedOddsMarket => Boolean(m)))
       );
+      const sanitizedWatched = Array.from(new Set(w.markets.filter((m): m is AllowedOddsMarket => (ALLOWED_ODDS_MARKETS as readonly string[]).includes(m))));
 
-      // Request all game shadow markets when daily closing budget permits; fall back to top3 markets if tight
-      const fullMarkets = allShadowMarkets.length ? allShadowMarkets : w.markets.length ? w.markets : [...ALLOWED_ODDS_MARKETS];
+      // Request all game shadow markets when budgets permit; fall back to priority top3 or max affordable unique markets
+      const fullMarkets = allShadowMarkets.length ? allShadowMarkets : sanitizedWatched.length ? sanitizedWatched : [...ALLOWED_ODDS_MARKETS];
       const tightMarkets = top3Markets.length ? top3Markets : fullMarkets;
-      const fullBudgetCheck = canTakeClosingSnapshotToday(fullMarkets.length);
-      const markets = fullBudgetCheck.allowed ? fullMarkets : tightMarkets;
-
-      const budgetCheck = canTakeClosingSnapshotToday(markets.length);
-      if (!budgetCheck.allowed) {
+      const dailyRemaining = canTakeClosingSnapshotToday(0).remainingToday;
+      if (dailyRemaining <= 0) {
         const reason = `Skipped: daily closing credit budget reached (${cacheState.config.dailyOddsCreditBudget} credits/day)`;
         if (!skippedBudgetNoticeEids.has(`${today}_${w.eid}`)) {
           skippedBudgetNoticeEids.add(`${today}_${w.eid}`);
@@ -2608,13 +2625,30 @@ async function pollClosingOddsSnapshots(): Promise<void> {
         status: keyOwner.status,
         errorMessage: keyOwner.errorMessage,
       });
-      if (quota.remaining !== null && quota.remaining < markets.length) {
-        errorsCount++;
-        cacheState.closingFailureReasons[w.eid] =
-          `Skipped: Odds API monthly quota exhausted (${quota.remaining} credits left, need ${markets.length})`;
-        scheduleSaveCache();
+      const monthlyCap = quota.remaining !== null && Number.isFinite(quota.remaining) ? Math.max(0, Math.floor(quota.remaining)) : null;
+      const effectiveBudget = monthlyCap === null ? dailyRemaining : Math.min(dailyRemaining, monthlyCap);
+      if (effectiveBudget <= 0) {
+        if (monthlyCap === 0) {
+          errorsCount++;
+          cacheState.closingFailureReasons[w.eid] =
+            `Skipped: Odds API monthly quota exhausted (0 credits left, need at least 1)`;
+          scheduleSaveCache();
+        } else {
+          const reason = `Skipped: daily closing credit budget reached (${cacheState.config.dailyOddsCreditBudget} credits/day)`;
+          if (!skippedBudgetNoticeEids.has(`${today}_${w.eid}`)) {
+            skippedBudgetNoticeEids.add(`${today}_${w.eid}`);
+            ensureSnapshotMetric(today).skippedBudget += 1;
+          }
+          markServerEventClosingMissing(w.eid, reason);
+        }
         continue;
       }
+      const markets =
+        effectiveBudget >= fullMarkets.length
+          ? fullMarkets
+          : effectiveBudget >= tightMarkets.length
+            ? tightMarkets
+            : tightMarkets.slice(0, effectiveBudget);
 
       try {
         const resOdds = await fetchOddsServer(
