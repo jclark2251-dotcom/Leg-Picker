@@ -814,8 +814,21 @@ export async function syncResearchStateWorker(params: {
         ? incomingMarkets
         : [...ALLOWED_ODDS_MARKETS];
 
-    const startStr = String(prev?.start || g.start || '').slice(0, 40);
-    const startMs = prev?.start_ms && prev.start_ms > 0 ? prev.start_ms : parseStartMs(startStr);
+    const snapCapturedAt = snapshotsMap.get(g.eid)?.closingCapturedAt || 0;
+    const closingCapturedAt = Math.max(prev?.closing_captured_at || 0, snapCapturedAt);
+    const incomingStartStr = String(g.start || '').slice(0, 40);
+    const incomingStartMs = parseStartMs(incomingStartStr);
+    const prevStartStr = String(prev?.start || '').slice(0, 40);
+    const prevStartMs = prev?.start_ms && prev.start_ms > 0 ? prev.start_ms : parseStartMs(prevStartStr);
+    // Allow valid rescheduled start times to update uncaptured games;
+    // preserve existing start time when incoming date is invalid or game is already captured.
+    const useIncomingStart = closingCapturedAt === 0 && incomingStartMs > 0;
+    const startStr = useIncomingStart ? incomingStartStr : prevStartStr || incomingStartStr;
+    const startMs = useIncomingStart
+      ? incomingStartMs
+      : prevStartMs > 0
+        ? prevStartMs
+        : incomingStartMs;
     const gameName = String(prev?.game || g.game || '').slice(0, 80);
     const home = String(prev?.home || g.home || '').slice(0, 60);
     const away = String(prev?.away || g.away || '').slice(0, 60);
@@ -831,8 +844,6 @@ export async function syncResearchStateWorker(params: {
     const canSetOwner = !prev?.owner_uid || prev.owner_uid === uid || isCallerAdmin || prevAuthFailed;
     const ownerUid = canSetOwner ? uid : prev?.owner_uid || '';
     const ownerEmail = canSetOwner ? email : prev?.owner_email || '';
-    const snapCapturedAt = snapshotsMap.get(g.eid)?.closingCapturedAt || 0;
-    const closingCapturedAt = Math.max(prev?.closing_captured_at || 0, snapCapturedAt);
     const closingStatus =
       closingCapturedAt > 0
         ? 'captured'
@@ -1692,34 +1703,67 @@ export async function pollClosingOddsWorker(
       }
     }
 
-    // Load shadow logs for all past-tip + due games in 1 D1 query (carrying D1 dbId for isolated per-user updates)
+    // Load shadow logs + existing snapshots for all past-tip + due games in 1 D1 batch
+    // (chunking IN clauses by D1_IN_CLAUSE_CHUNK to stay within D1 parameter limits).
     const interestingEids = Array.from(
       new Set([...pastTipGames.map((g) => g.eid), ...dueGames.map((g) => g.eid)])
     );
     const logsByEid = new Map<string, Array<{ dbId: string; log: ShadowLegLog }>>();
+    const existingSnapshotsByEid = new Map<string, { closingCapturedAt: number; capturesJson: string }>();
     if (interestingEids.length > 0 || teamResolveWrites.length > 0) {
       const stmts: WorkerD1PreparedStatement[] = [...teamResolveWrites];
-      if (interestingEids.length > 0) {
+      const eidChunks: string[][] = [];
+      for (let i = 0; i < interestingEids.length; i += D1_IN_CLAUSE_CHUNK) {
+        eidChunks.push(interestingEids.slice(i, i + D1_IN_CLAUSE_CHUNK));
+      }
+      for (const chunk of eidChunks) {
+        const placeholders = chunk.map(() => '?').join(', ');
         stmts.push(
           db
             .prepare(
               `SELECT id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at
                FROM closing_shadow_logs
-               WHERE eid IN (${interestingEids.map(() => '?').join(', ')})`
+               WHERE eid IN (${placeholders})`
             )
-            .bind(...interestingEids)
+            .bind(...chunk)
+        );
+      }
+      for (const chunk of eidChunks) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        stmts.push(
+          db
+            .prepare(
+              `SELECT eid, closing_captured_at, captures_json
+               FROM closing_snapshots
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...chunk)
         );
       }
       budget.used += 1;
       const batchRes = await db.batch(stmts);
-      if (interestingEids.length > 0) {
-        const logRows = (batchRes[batchRes.length - 1]?.results || []) as unknown as ClosingShadowLogRow[];
+      let resIdx = teamResolveWrites.length;
+      for (let c = 0; c < eidChunks.length; c++) {
+        const logRows = (batchRes[resIdx++]?.results || []) as unknown as ClosingShadowLogRow[];
         for (const r of logRows) {
           const parsed = safeParseShadowLog(r.payload_json);
           if (!parsed) continue;
           const arr = logsByEid.get(r.eid) || [];
           arr.push({ dbId: r.id, log: parsed });
           logsByEid.set(r.eid, arr);
+        }
+      }
+      for (let c = 0; c < eidChunks.length; c++) {
+        const snapRows = (batchRes[resIdx++]?.results || []) as unknown as Array<{
+          eid: string;
+          closing_captured_at?: number;
+          captures_json?: string;
+        }>;
+        for (const r of snapRows) {
+          existingSnapshotsByEid.set(r.eid, {
+            closingCapturedAt: Number(r.closing_captured_at) || 0,
+            capturesJson: typeof r.captures_json === 'string' ? r.captures_json : '[]',
+          });
         }
       }
     }
@@ -1782,18 +1826,36 @@ export async function pollClosingOddsWorker(
 
     for (let idx = 0; idx < dueGames.length; idx++) {
       const w = dueGames[idx];
+      const existingBatchSnap = existingSnapshotsByEid.get(w.eid);
+      const lockReleaseReserve = 1;
+      if (existingBatchSnap && existingBatchSnap.closingCapturedAt > 0) {
+        // Already captured in closing_snapshots — reconcile closing_watched_games without auth, lease, or Odds API call.
+        if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+          budget.used += 1;
+          await db
+            .prepare(
+              `UPDATE closing_watched_games
+               SET closing_captured_at = ?, closing_status = 'captured', closing_failure_reason = '',
+                   in_flight_until = 0, updated_at = ?
+               WHERE eid = ?`
+            )
+            .bind(existingBatchSnap.closingCapturedAt, nowMs, w.eid)
+            .run();
+        }
+        continue;
+      }
+
       const ownerCacheKey = `${w.owner_uid || ''}|${w.owner_email || ''}`;
       const cachedOwnerKey = keyCacheByOwner.get(ownerCacheKey);
       const gameLogEntries = logsByEid.get(w.eid) || [];
       const commitBatchesNeeded = Math.max(1, Math.ceil((4 + gameLogEntries.length) / 50));
-      const eventsCost = cachedOddsEvents ? 0 : 2; // fetch + D1 quota upsert
+      const eventsCost = cachedOddsEvents ? 0 : 3; // cache.match + HTTP /events + (cache.put or D1 error write)
       const keyLookupCost = cachedOwnerKey ? 0 : 4; // D1 auth read + optional refresh/upsert + Firestore read
       const quotaReadCost =
         cachedOwnerKey && cachedOwnerKey.ok && quotaCacheByKey.has(cachedOwnerKey.keyId) ? 0 : 1;
       const leaseCost = 1;
       const oddsCost = 2; // fetch + D1 quota upsert
       const loadSnapCost = 1;
-      const lockReleaseReserve = 1;
       // Always protect PUSH_RESERVE_SUBREQUESTS (21 when reserveForPush is enabled) + final lock release
       const estimatedNeeded =
         keyLookupCost +
@@ -1853,16 +1915,14 @@ export async function pollClosingOddsWorker(
                 .prepare(
                   `INSERT INTO closing_daily_budget (
                     day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
-                  ) VALUES (?, ?, ?, ?, ?, ?)
+                  ) VALUES (?, 0, 0, ?, ?, ?)
                   ON CONFLICT(day) DO UPDATE SET
-                    skipped_budget = excluded.skipped_budget,
+                    skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
                     skipped_eids_json = excluded.skipped_eids_json,
                     updated_at = excluded.updated_at`
                 )
                 .bind(
                   today,
-                  closingSnapshotsToday,
-                  closingCreditsToday,
                   skippedBudgetToday,
                   JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
                   nowMs
@@ -1993,7 +2053,7 @@ export async function pollClosingOddsWorker(
 
       // Re-check exact post-auth headroom before claiming lease or spending Odds API credits
       const postAuthNeeded =
-        (cachedOddsEvents ? 0 : 2) +
+        (cachedOddsEvents ? 0 : 3) +
         leaseCost +
         oddsCost +
         loadSnapCost +
@@ -2004,9 +2064,9 @@ export async function pollClosingOddsWorker(
         break;
       }
 
-      // Claim per-game lease right before spending Odds API credits
+      // Claim per-game lease right before spending Odds API credits and verify D1 meta.changes
       budget.used += 1;
-      await db
+      const leaseRes = await db
         .prepare(
           `UPDATE closing_watched_games
            SET in_flight_until = ?, updated_at = ?
@@ -2014,6 +2074,12 @@ export async function pollClosingOddsWorker(
         )
         .bind(nowMs + GAME_IN_FLIGHT_TTL_MS, nowMs, w.eid, nowMs)
         .run();
+      if (!leaseRes.success || Number(leaseRes.meta?.changes ?? 0) < 1) {
+        continue;
+      }
+
+      let creditsSpentForGame = 0;
+      let budgetBatchCommitted = false;
 
       try {
         const resOdds = await fetchFreshEventOddsForClosingWorker({
@@ -2030,6 +2096,9 @@ export async function pollClosingOddsWorker(
         });
         cachedOddsEvents = resOdds.events;
         quotaCacheByKey.set(keyResult.keyId, resOdds.quota);
+        creditsSpentForGame = Math.max(0, Number(resOdds.creditsUsed) || 0);
+        closingCreditsToday += creditsSpentForGame;
+        creditsUsedTotal += creditsSpentForGame;
 
         const captureTs = nowMs + Math.max(0, Date.now() - wallStartMs);
         const lines = resOdds.bookmakers.length
@@ -2039,12 +2108,12 @@ export async function pollClosingOddsWorker(
           ts: captureTs,
           kind: 'closing',
           lines,
-          creditsUsed: resOdds.creditsUsed,
+          creditsUsed: creditsSpentForGame,
           markets: marketsToFetch,
           topLegsCount: top3ForCapture.length,
         };
 
-        // Load any existing snapshot row (may have manual captures) so we preserve them cleanly
+        // Re-check snapshot row right before committing to detect concurrent captures & preserve manual captures
         budget.used += 1;
         const existingSnapRow = await db
           .prepare(`SELECT closing_captured_at, captures_json FROM closing_snapshots WHERE eid = ?`)
@@ -2052,29 +2121,58 @@ export async function pollClosingOddsWorker(
           .first<{ closing_captured_at?: number; captures_json?: string }>();
 
         if (existingSnapRow && Number(existingSnapRow.closing_captured_at) > 0) {
-          // Another process already captured closing odds for this event; do not overwrite!
-          budget.used += 1;
-          await db
-            .prepare(
-              `UPDATE closing_watched_games
-               SET closing_captured_at = ?, closing_status = 'captured', closing_failure_reason = '',
-                   in_flight_until = 0, updated_at = ?
-               WHERE eid = ?`
-            )
-            .bind(Number(existingSnapRow.closing_captured_at), captureTs, w.eid)
-            .run();
+          // Another process captured closing odds while /odds was in flight; do not overwrite snapshot,
+          // but still record the credits actually spent for this /odds call additively.
+          const raceStmts: WorkerD1PreparedStatement[] = [
+            db
+              .prepare(
+                `UPDATE closing_watched_games
+                 SET closing_captured_at = ?, closing_status = 'captured', closing_failure_reason = '',
+                     in_flight_until = 0, updated_at = ?
+                 WHERE eid = ?`
+              )
+              .bind(Number(existingSnapRow.closing_captured_at), captureTs, w.eid),
+          ];
+          if (creditsSpentForGame > 0) {
+            raceStmts.push(
+              db
+                .prepare(
+                  `INSERT INTO closing_daily_budget (
+                    day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                  ) VALUES (?, 0, ?, ?, ?, ?)
+                  ON CONFLICT(day) DO UPDATE SET
+                    closing_snapshots = closing_daily_budget.closing_snapshots + excluded.closing_snapshots,
+                    closing_credits_used = closing_daily_budget.closing_credits_used + excluded.closing_credits_used,
+                    skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
+                    skipped_eids_json = excluded.skipped_eids_json,
+                    updated_at = excluded.updated_at`
+                )
+                .bind(
+                  today,
+                  creditsSpentForGame,
+                  skippedBudgetToday,
+                  JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                  captureTs
+                )
+            );
+          }
+          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+            budget.used += 1;
+            await db.batch(raceStmts);
+            budgetBatchCommitted = true;
+          }
           continue;
         }
 
-        const prevCaptures = safeParseJsonArray<OddsSnapshotCapture>(existingSnapRow?.captures_json);
+        const prevCaptures = safeParseJsonArray<OddsSnapshotCapture>(
+          existingSnapRow?.captures_json ?? existingBatchSnap?.capturesJson
+        );
         let nextCaptures = [...prevCaptures, capture];
         if (nextCaptures.length > 20) {
           nextCaptures = [capture, ...nextCaptures.slice(-19)];
         }
 
         closingSnapshotsToday += 1;
-        closingCreditsToday += resOdds.creditsUsed;
-        creditsUsedTotal += resOdds.creditsUsed;
         capturedCount += 1;
         lastSuccessAt = captureTs;
 
@@ -2131,16 +2229,16 @@ export async function pollClosingOddsWorker(
                 day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
               ) VALUES (?, ?, ?, ?, ?, ?)
               ON CONFLICT(day) DO UPDATE SET
-                closing_snapshots = excluded.closing_snapshots,
-                closing_credits_used = excluded.closing_credits_used,
-                skipped_budget = excluded.skipped_budget,
+                closing_snapshots = closing_daily_budget.closing_snapshots + excluded.closing_snapshots,
+                closing_credits_used = closing_daily_budget.closing_credits_used + excluded.closing_credits_used,
+                skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
                 skipped_eids_json = excluded.skipped_eids_json,
                 updated_at = excluded.updated_at`
             )
             .bind(
               today,
-              closingSnapshotsToday,
-              closingCreditsToday,
+              1,
+              creditsSpentForGame,
               skippedBudgetToday,
               JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
               captureTs
@@ -2195,6 +2293,9 @@ export async function pollClosingOddsWorker(
         for (let cStart = 0; cStart < commitStmts.length; cStart += 50) {
           budget.used += 1;
           await db.batch(commitStmts.slice(cStart, cStart + 50));
+          if (cStart === 0) {
+            budgetBatchCommitted = true;
+          }
         }
       } catch (err) {
         errorsCount++;
@@ -2206,18 +2307,46 @@ export async function pollClosingOddsWorker(
             ? err.message.slice(0, 140)
             : 'Odds API request failed';
         if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+          const errStmts: WorkerD1PreparedStatement[] = [
+            db
+              .prepare(
+                `UPDATE closing_watched_games
+                 SET closing_status = 'error',
+                     closing_failure_reason = ?,
+                     in_flight_until = 0,
+                     updated_at = ?
+                 WHERE eid = ? AND closing_captured_at = 0`
+              )
+              .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid),
+          ];
+          if (creditsSpentForGame > 0 && !budgetBatchCommitted) {
+            errStmts.push(
+              db
+                .prepare(
+                  `INSERT INTO closing_daily_budget (
+                    day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                  ) VALUES (?, 0, ?, ?, ?, ?)
+                  ON CONFLICT(day) DO UPDATE SET
+                    closing_snapshots = closing_daily_budget.closing_snapshots + excluded.closing_snapshots,
+                    closing_credits_used = closing_daily_budget.closing_credits_used + excluded.closing_credits_used,
+                    skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
+                    skipped_eids_json = excluded.skipped_eids_json,
+                    updated_at = excluded.updated_at`
+                )
+                .bind(
+                  today,
+                  creditsSpentForGame,
+                  skippedBudgetToday,
+                  JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                  Date.now()
+                )
+            );
+          }
           budget.used += 1;
-          await db
-            .prepare(
-              `UPDATE closing_watched_games
-               SET closing_status = 'error',
-                   closing_failure_reason = ?,
-                   in_flight_until = 0,
-                   updated_at = ?
-               WHERE eid = ? AND closing_captured_at = 0`
-            )
-            .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid)
-            .run();
+          await db.batch(errStmts);
+          if (creditsSpentForGame > 0 && !budgetBatchCommitted) {
+            budgetBatchCommitted = true;
+          }
         }
       }
     }

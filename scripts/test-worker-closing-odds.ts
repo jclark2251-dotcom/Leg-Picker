@@ -13,6 +13,7 @@ import { getExpectedFirebaseDatabaseId, getExpectedFirebaseProjectId } from '../
 import {
   chooseClosingMarketsWorker,
   isConfirmedPlacedBetWorker,
+  mergeIncomingShadowLogWorker,
   rankClosingLegsWorker,
   selectTop3RankedLegsWorker,
 } from '../worker/closingLogic';
@@ -47,13 +48,45 @@ class MockD1Database implements WorkerD1Database {
   };
 
   d1Subrequests = 0;
+  closingD1Subrequests = 0;
+  pushD1Subrequests = 0;
+  shadowLogWrites = 0;
+  forceLeaseChangesZero = false;
+  onBeforeSnapshotLookup: ((eid: string) => void) | null = null;
+  onBeforeCommitBatch: ((stmts: WorkerD1PreparedStatement[]) => void) | null = null;
+  onAfterBudgetRead: (() => void) | null = null;
+  forcePostFetchCommitThrowOnce = false;
 
   prepare(query: string): WorkerD1PreparedStatement {
     return new MockD1PreparedStatement(this, query, []);
   }
 
-  async batch<T = Record<string, unknown>>(statements: WorkerD1PreparedStatement[]): Promise<WorkerD1Result<T>[]> {
+  recordD1Call(sqlList: string[]): void {
     this.d1Subrequests += 1;
+    const isPush =
+      sqlList.length > 0 &&
+      sqlList.every((s) => /\b(cron_lock|notification_state)\b/.test(s) && !/\bclosing_/.test(s));
+    if (isPush) {
+      this.pushD1Subrequests += 1;
+    } else {
+      this.closingD1Subrequests += 1;
+    }
+  }
+
+  async batch<T = Record<string, unknown>>(statements: WorkerD1PreparedStatement[]): Promise<WorkerD1Result<T>[]> {
+    this.recordD1Call(statements.map((s) => (s as MockD1PreparedStatement).getSql()));
+    if (this.onBeforeCommitBatch) {
+      this.onBeforeCommitBatch(statements);
+    }
+    if (this.forcePostFetchCommitThrowOnce) {
+      const hasSnapInsert = statements.some((s) =>
+        (s as MockD1PreparedStatement).getSql().replace(/\s+/g, ' ').trim().startsWith('INSERT INTO closing_snapshots')
+      );
+      if (hasSnapInsert) {
+        this.forcePostFetchCommitThrowOnce = false;
+        throw new Error('Simulated D1 commit batch failure');
+      }
+    }
     const out: WorkerD1Result<T>[] = [];
     for (const stmt of statements) {
       out.push(await (stmt as MockD1PreparedStatement).allInternal<T>());
@@ -413,13 +446,17 @@ class MockD1Database implements WorkerD1Database {
       return okResult();
     }
     if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = ?')) {
+      if (this.forceLeaseChangesZero) {
+        return { results: [], success: true, meta: { changes: 0 } };
+      }
       const [inFlight, updated_at, eid, nowCheck] = bindings;
       const row = this.tables.closing_watched_games.get(String(eid));
       if (row && Number(row.closing_captured_at) === 0 && Number(row.in_flight_until) <= Number(nowCheck)) {
         row.in_flight_until = inFlight;
         row.updated_at = updated_at;
+        return { results: [], success: true, meta: { changes: 1 } };
       }
-      return okResult();
+      return { results: [], success: true, meta: { changes: 0 } };
     }
     if (sql.startsWith('UPDATE closing_watched_games SET closing_captured_at = ?')) {
       const [capturedAt, updated_at, eid] = bindings;
@@ -440,7 +477,11 @@ class MockD1Database implements WorkerD1Database {
       return okResult([{ total } as unknown as T]);
     }
     if (sql.startsWith('SELECT closing_captured_at, captures_json FROM closing_snapshots WHERE eid = ?')) {
-      const row = this.tables.closing_snapshots.get(String(bindings[0]));
+      const eid = String(bindings[0]);
+      if (this.onBeforeSnapshotLookup) {
+        this.onBeforeSnapshotLookup(eid);
+      }
+      const row = this.tables.closing_snapshots.get(eid);
       return okResult(row ? [row as unknown as T] : []);
     }
     if (sql.includes('FROM closing_snapshots WHERE eid IN')) {
@@ -474,6 +515,7 @@ class MockD1Database implements WorkerD1Database {
       return okResult(rows as unknown as T[]);
     }
     if (sql.startsWith('INSERT INTO closing_shadow_logs')) {
+      this.shadowLogWrites += 1;
       const [id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at] = bindings;
       const prev = this.tables.closing_shadow_logs.get(String(id));
       this.tables.closing_shadow_logs.set(String(id), {
@@ -524,15 +566,41 @@ class MockD1Database implements WorkerD1Database {
     // --- closing_daily_budget ---
     if (sql.includes('FROM closing_daily_budget WHERE day = ?')) {
       const row = this.tables.closing_daily_budget.get(String(bindings[0]));
+      if (this.onAfterBudgetRead) {
+        this.onAfterBudgetRead();
+      }
       return okResult(row ? [row as unknown as T] : []);
     }
     if (sql.startsWith('INSERT INTO closing_daily_budget')) {
-      const [day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at] = bindings;
+      let day: unknown;
+      let snapDelta = 0;
+      let creditDelta = 0;
+      let skipped_budget = 0;
+      let skipped_eids_json: unknown = '[]';
+      let updated_at: unknown = 0;
+      if (sql.includes('VALUES (?, 0, 0, ?, ?, ?)')) {
+        [day, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, unknown, unknown];
+      } else if (sql.includes('VALUES (?, 0, ?, ?, ?, ?)')) {
+        [day, creditDelta, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, number, unknown, unknown];
+      } else {
+        [day, snapDelta, creditDelta, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, number, number, unknown, unknown];
+      }
+      const prev = this.tables.closing_daily_budget.get(String(day));
+      const additive = sql.includes('closing_daily_budget.closing_credits_used + excluded.closing_credits_used');
+      const skipOnly = sql.includes('VALUES (?, 0, 0, ?, ?, ?)');
       this.tables.closing_daily_budget.set(String(day), {
         day,
-        closing_snapshots,
-        closing_credits_used,
-        skipped_budget,
+        closing_snapshots: skipOnly
+          ? Number(prev?.closing_snapshots || 0)
+          : additive
+            ? Number(prev?.closing_snapshots || 0) + Number(snapDelta || 0)
+            : Number(snapDelta || 0),
+        closing_credits_used: skipOnly
+          ? Number(prev?.closing_credits_used || 0)
+          : additive
+            ? Number(prev?.closing_credits_used || 0) + Number(creditDelta || 0)
+            : Number(creditDelta || 0),
+        skipped_budget: Math.max(Number(prev?.skipped_budget || 0), Number(skipped_budget || 0)),
         skipped_eids_json,
         updated_at,
       });
@@ -696,23 +764,27 @@ class MockD1PreparedStatement implements WorkerD1PreparedStatement {
     private params: unknown[]
   ) {}
 
+  getSql(): string {
+    return this.sql;
+  }
+
   bind(...values: unknown[]): WorkerD1PreparedStatement {
     return new MockD1PreparedStatement(this.db, this.sql, values);
   }
 
   async first<T = Record<string, unknown>>(): Promise<T | null> {
-    this.db.d1Subrequests += 1;
+    this.db.recordD1Call([this.sql]);
     const res = this.db.executeSql<T>(this.sql, this.params);
     return (res.results?.[0] as T | undefined) ?? null;
   }
 
   async run<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
-    this.db.d1Subrequests += 1;
+    this.db.recordD1Call([this.sql]);
     return this.db.executeSql<T>(this.sql, this.params);
   }
 
   async all<T = Record<string, unknown>>(): Promise<WorkerD1Result<T>> {
-    this.db.d1Subrequests += 1;
+    this.db.recordD1Call([this.sql]);
     return this.db.executeSql<T>(this.sql, this.params);
   }
 
@@ -766,10 +838,13 @@ async function createRsaTestSigner() {
   return { pubJwk, signToken };
 }
 
+let cacheSubrequestsInLastRun = 0;
+
 function installEdgeCacheMock() {
   const store = new Map<string, { body: string; expiresAt: number }>();
   const cacheObj = {
     async match(req: Request | string): Promise<Response | undefined> {
+      cacheSubrequestsInLastRun++;
       const key = typeof req === 'string' ? req : req.url;
       const entry = store.get(key);
       if (!entry) return undefined;
@@ -780,6 +855,7 @@ function installEdgeCacheMock() {
       return new Response(entry.body, { headers: { 'Content-Type': 'application/json' } });
     },
     async put(req: Request | string, res: Response): Promise<void> {
+      cacheSubrequestsInLastRun++;
       const key = typeof req === 'string' ? req : req.url;
       const cc = res.headers.get('cache-control') || '';
       const m = cc.match(/max-age=(\d+)/);
@@ -2223,7 +2299,10 @@ async function main() {
       cacheStore.clear();
       oddsRemainingHeader = 480;
       totalSubrequestsInLastRun = 0;
+      cacheSubrequestsInLastRun = 0;
       relDb.d1Subrequests = 0;
+      relDb.closingD1Subrequests = 0;
+      relDb.pushD1Subrequests = 0;
       const beforeMultiCalls = oddsDetailCalls.length;
       const { ctx: relCtx1, drain: relDrain1 } = makeCtx();
       await relWorker.scheduled({ scheduledTime: relNow + 19 * 60_000, cron: '*/2 * * * *' }, relEnv, relCtx1);
@@ -2238,10 +2317,15 @@ async function main() {
         capturedInCycle1.length >= 2,
         `Expected >= 2 games captured in a single cron cycle (got ${capturedInCycle1.length}; status=${relDb.tables.closing_config.get(1)?.last_poll_status}; g0=${relDb.tables.closing_watched_games.get('401900000')?.closing_status}:${relDb.tables.closing_watched_games.get('401900000')?.closing_failure_reason})`
       );
-      const closingSubrequests1 = totalSubrequestsInLastRun + relDb.d1Subrequests;
+      const closingSubrequests1 = totalSubrequestsInLastRun + cacheSubrequestsInLastRun + relDb.closingD1Subrequests;
+      const totalCycleSubrequests1 = totalSubrequestsInLastRun + cacheSubrequestsInLastRun + relDb.d1Subrequests;
       assert.ok(
         closingSubrequests1 <= 23,
-        `Closing cycle used ${closingSubrequests1} total D1+HTTP subrequests, breaching the 21-subrequest push reserve (max 23 of 44)`
+        `Closing poller used ${closingSubrequests1} (http=${totalSubrequestsInLastRun}, cache=${cacheSubrequestsInLastRun}, closingD1=${relDb.closingD1Subrequests}), breaching the 21-subrequest push reserve (max 23 of 44)`
+      );
+      assert.ok(
+        totalCycleSubrequests1 <= 44,
+        `Combined scheduled cycle used ${totalCycleSubrequests1}, exceeding the 44 subrequest cap`
       );
       assert.ok(
         oddsDetailCalls.length - beforeMultiCalls >= 2,
@@ -2309,6 +2393,7 @@ async function main() {
 
       failingOddsEventIds.add('odds_evt_suns_nuggets');
       totalSubrequestsInLastRun = 0;
+      cacheSubrequestsInLastRun = 0;
       failDb.d1Subrequests = 0;
       const { ctx: failCtx, drain: failDrain } = makeCtx();
       await failWorker.scheduled({ scheduledTime: failNow + 19 * 60_000, cron: '*/2 * * * *' }, failEnv, failCtx);
@@ -2325,8 +2410,8 @@ async function main() {
         `Second eligible game must still capture even when first game fails with HTTP 500 (status=${failDb.tables.closing_config.get(1)?.last_poll_status})`
       );
       assert.ok(
-        totalSubrequestsInLastRun + failDb.d1Subrequests <= 23,
-        `Error+capture cycle (${totalSubrequestsInLastRun + failDb.d1Subrequests}) must preserve 21-subrequest push reserve`
+        totalSubrequestsInLastRun + cacheSubrequestsInLastRun + failDb.d1Subrequests <= 23,
+        `Error+capture cycle (${totalSubrequestsInLastRun + cacheSubrequestsInLastRun + failDb.d1Subrequests}) must preserve 21-subrequest push reserve`
       );
     }
 
@@ -2640,6 +2725,7 @@ async function main() {
       cacheStore.clear();
       const beforeP2Calls = oddsDetailCalls.length;
       totalSubrequestsInLastRun = 0;
+      cacheSubrequestsInLastRun = 0;
       p2Db.d1Subrequests = 0;
 
       const p2CronCtx = makeCtx();
@@ -2658,8 +2744,8 @@ async function main() {
         'Downshifted game must persist closing snapshot'
       );
       assert.ok(
-        totalSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
-        `Part 2 downshifted cycle (${totalSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
+        totalSubrequestsInLastRun + cacheSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
+        `Part 2 downshifted cycle (${totalSubrequestsInLastRun + cacheSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
       );
 
       // Verify zero monthly quota makes 0 /odds HTTP requests and records monthly quota exhausted error
@@ -2703,6 +2789,7 @@ async function main() {
       });
       const beforeZeroCalls = oddsDetailCalls.length;
       totalSubrequestsInLastRun = 0;
+      cacheSubrequestsInLastRun = 0;
       p2Db.d1Subrequests = 0;
       const p2ZeroCron = makeCtx();
       await p2Worker.scheduled({ scheduledTime: p2Now + 20 * 60_000, cron: '*/2 * * * *' }, p2Env, p2ZeroCron.ctx);
@@ -2713,8 +2800,538 @@ async function main() {
       assert.equal(wgZero.closing_status, 'error');
       assert.ok(String(wgZero.closing_failure_reason).includes('monthly quota exhausted'));
       assert.ok(
-        totalSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
-        `Zero-quota cycle (${totalSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
+        totalSubrequestsInLastRun + cacheSubrequestsInLastRun + p2Db.d1Subrequests <= 23,
+        `Zero-quota cycle (${totalSubrequestsInLastRun + cacheSubrequestsInLastRun + p2Db.d1Subrequests}) must preserve 21-subrequest push reserve`
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 13: Closing Capture Reliability Part 3A — Approved Efficiency Fixes
+    // (18 targeted checks across Changes 1–7)
+    // ------------------------------------------------------------------
+    {
+      const p3Now = Date.now();
+      const mkP3Leg = (overrides: Partial<ShadowLegLog> & { id: string; stat: ShadowLegLog['stat'] }): ShadowLegLog => ({
+        pid: overrides.pid ?? overrides.id,
+        name: overrides.name ?? `Player ${overrides.id}`,
+        team: overrides.team ?? 'DEN',
+        line: overrides.line ?? 20,
+        odds: overrides.odds ?? 1.35,
+        priceAtBuild: overrides.priceAtBuild ?? overrides.odds ?? 1.35,
+        offered: true,
+        implied: 1 / (overrides.odds ?? 1.35),
+        modelProb: 0.72,
+        edge: 0.05,
+        streak: overrides.streak ?? 5,
+        last5: [22, 23, 24, 21, 25],
+        last10: [22, 23, 24, 21, 25, 22, 24, 21, 23, 22],
+        withoutValues: [],
+        avgMin5: 32,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.4,
+        avgDivLine: overrides.avgDivLine ?? 1.15,
+        game: 'DEN @ PHX',
+        eid: '402000001',
+        start: new Date(p3Now + 25 * 60_000).toISOString(),
+        eligible: overrides.eligible ?? true,
+        createdAt: p3Now - 60_000,
+        ...overrides,
+      });
+
+      // (1) Mixed placed + eligible + ineligible in FULL mode excludes ineligible unplaced markets
+      const mixedFull = chooseClosingMarketsWorker({
+        gameShadowLegs: [
+          mkP3Leg({ id: 'm-placed', stat: 'BLK', placed: true, placedBetId: 1 }),
+          mkP3Leg({ id: 'm-elig', stat: 'PTS', eligible: true }),
+          mkP3Leg({ id: 'm-inelig', stat: '3PM', eligible: false, exclusionReason: 'low_edge' }),
+        ],
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(mixedFull.selectionMode, 'full');
+      assert.deepEqual(mixedFull.markets, ['player_blocks_alternate', 'player_points_alternate']);
+
+      // (2) Settled legs (even placed) do NOT drive closing market selection
+      const settledExcluded = chooseClosingMarketsWorker({
+        gameShadowLegs: [
+          mkP3Leg({ id: 's-placed', stat: 'STL', placed: true, placedBetId: 9, settled: true }),
+          mkP3Leg({ id: 's-elig', stat: 'REB', eligible: true, settled: true }),
+          mkP3Leg({ id: 'u-elig', stat: 'AST', eligible: true, settled: false }),
+        ],
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.deepEqual(settledExcluded.markets, ['player_assists_alternate']);
+
+      // (3) Ineligible unsettled legs act as fallback ONLY when no Tier 0/1 unsettled legs exist
+      const ineligFallback = chooseClosingMarketsWorker({
+        gameShadowLegs: [
+          mkP3Leg({ id: 'only-inelig', stat: '3PM', eligible: false, exclusionReason: 'too_short' }),
+          mkP3Leg({ id: 'settled-elig', stat: 'PTS', eligible: true, settled: true }),
+        ],
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.deepEqual(ineligFallback.markets, ['player_threes_alternate']);
+
+      // (4) Empty gameShadowLegs + watchedMarkets falls back to 6 alternate markets (not 12)
+      const emptyFallback = chooseClosingMarketsWorker({
+        gameShadowLegs: [],
+        watchedMarkets: [],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.equal(emptyFallback.markets.length, 6);
+      assert.ok(emptyFallback.markets.every((m) => m.endsWith('_alternate')));
+
+      // (5) Base + alternate dedup prefers *_alternate, preserves standalone base, keeps placed bet market
+      const dedupedWatched = chooseClosingMarketsWorker({
+        gameShadowLegs: [],
+        watchedMarkets: ['player_points', 'player_points_alternate', 'player_rebounds'],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.deepEqual(dedupedWatched.markets, ['player_points_alternate', 'player_rebounds']);
+
+      const placedMarketKept = chooseClosingMarketsWorker({
+        gameShadowLegs: [mkP3Leg({ id: 'act-placed', stat: 'STL', placed: true, placedBetId: 42 })],
+        watchedMarkets: ['player_points'],
+        remainingBudget: 30,
+        remainingMonthlyQuota: 100,
+      });
+      assert.deepEqual(placedMarketKept.markets, ['player_steals_alternate']);
+
+      // (6) Already-placed leg + alreadyBet safeguard still intact in Change 1
+      const alreadyBetTier1 = chooseClosingMarketsWorker({
+        gameShadowLegs: [
+          mkP3Leg({ id: 'ab-only', stat: 'AST', alreadyBet: true, placed: null, placedBetId: null, eligible: true, odds: 1.25 }),
+          mkP3Leg({ id: 'conf-placed', stat: 'BLK', placed: true, placedBetId: 7, odds: 1.8 }),
+        ],
+        watchedMarkets: [],
+        remainingBudget: 1,
+        remainingMonthlyQuota: 10,
+      });
+      assert.deepEqual(alreadyBetTier1.markets, ['player_blocks_alternate']);
+
+      // (7) & (8) Shadow log merge: identical content (even different key order) -> shouldPersist: false; real change -> true
+      const baseLog = mkP3Leg({ id: 'merge-noop-1', stat: 'PTS', odds: 1.45, line: 20, eligible: true });
+      const reorderedIncoming: ShadowLegLog = {
+        createdAt: baseLog.createdAt,
+        eid: baseLog.eid,
+        start: baseLog.start,
+        game: baseLog.game,
+        eligible: baseLog.eligible,
+        avgDivLine: baseLog.avgDivLine,
+        hoursToTip: baseLog.hoursToTip,
+        outPlayers: baseLog.outPlayers,
+        b2b: baseLog.b2b,
+        avgMin5: baseLog.avgMin5,
+        withoutValues: baseLog.withoutValues,
+        last10: baseLog.last10,
+        last5: baseLog.last5,
+        streak: baseLog.streak,
+        edge: baseLog.edge,
+        modelProb: baseLog.modelProb,
+        implied: baseLog.implied,
+        offered: baseLog.offered,
+        priceAtBuild: baseLog.priceAtBuild,
+        odds: baseLog.odds,
+        line: baseLog.line,
+        team: baseLog.team,
+        name: baseLog.name,
+        pid: baseLog.pid,
+        stat: baseLog.stat,
+        id: baseLog.id,
+      };
+      assert.equal(mergeIncomingShadowLogWorker(baseLog, reorderedIncoming, false, p3Now).shouldPersist, false);
+      assert.equal(
+        mergeIncomingShadowLogWorker(baseLog, { ...baseLog, placed: true, placedBetId: 55 }, false, p3Now).shouldPersist,
+        true
+      );
+      assert.equal(
+        mergeIncomingShadowLogWorker(baseLog, { ...baseLog, bookmaker: 'Sportsbet' }, false, p3Now).shouldPersist,
+        true
+      );
+      assert.equal(
+        mergeIncomingShadowLogWorker(baseLog, { ...baseLog, closingPrice: 1.38, closingCapturedAt: p3Now }, false, p3Now).shouldPersist,
+        true
+      );
+
+      // Setup shared worker for E2E Part 3A tests
+      oddsRemainingHeader = 450;
+      const p3Db = new MockD1Database();
+      const p3Worker = await loadBundledWorker();
+      const p3Env: WorkerEnv = { ...baseEnv, DB: p3Db };
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        p3Env,
+        makeCtx().ctx
+      );
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/live/odds/budget', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 40 }),
+        }),
+        p3Env,
+        makeCtx().ctx
+      );
+
+      // (9) Identical re-sync writes 0 closing_shadow_logs rows; (10) Rescheduled start updates uncaptured game;
+      //     (11) Invalid incoming start preserves existing start_ms
+      const initStart = new Date(p3Now + 25 * 60_000).toISOString();
+      const movedStart = new Date(p3Now + 45 * 60_000).toISOString();
+      const sync1Ctx = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000001',
+                game: 'DEN @ PHX',
+                start: initStart,
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [mkP3Leg({ id: 'p3-sync-leg-1', stat: 'PTS', eid: '402000001', start: initStart })],
+          }),
+        }),
+        p3Env,
+        sync1Ctx.ctx
+      );
+      await sync1Ctx.drain();
+      assert.equal(p3Db.shadowLogWrites, 1, 'Initial shadow log sync must write 1 row');
+
+      // Re-sync identical log with rescheduled valid start
+      p3Db.shadowLogWrites = 0;
+      const sync2Ctx = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000001',
+                game: 'DEN @ PHX',
+                start: movedStart,
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [mkP3Leg({ id: 'p3-sync-leg-1', stat: 'PTS', eid: '402000001', start: initStart })],
+          }),
+        }),
+        p3Env,
+        sync2Ctx.ctx
+      );
+      await sync2Ctx.drain();
+      assert.equal(p3Db.shadowLogWrites, 0, 'Unchanged shadow log re-sync must produce 0 D1 writes');
+      assert.equal(
+        p3Db.tables.closing_watched_games.get('402000001')?.start,
+        movedStart,
+        'Valid rescheduled start time must update uncaptured watched game'
+      );
+      assert.equal(
+        p3Db.tables.closing_watched_games.get('402000001')?.start_ms,
+        Date.parse(movedStart),
+        'Valid rescheduled start_ms must update uncaptured watched game'
+      );
+
+      // Sync invalid start date — must preserve movedStart / start_ms
+      const sync3Ctx = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000001',
+                game: 'DEN @ PHX',
+                start: 'not-a-valid-date',
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        p3Env,
+        sync3Ctx.ctx
+      );
+      await sync3Ctx.drain();
+      assert.equal(
+        p3Db.tables.closing_watched_games.get('402000001')?.start,
+        movedStart,
+        'Invalid incoming start must preserve existing start'
+      );
+      assert.equal(
+        p3Db.tables.closing_watched_games.get('402000001')?.start_ms,
+        Date.parse(movedStart),
+        'Invalid incoming start must preserve existing start_ms'
+      );
+
+      // (12) Existing snapshot in closing_snapshots blocks /odds (and auth/lease) before calling Odds API
+      p3Db.tables.closing_snapshots.set('402000001', {
+        eid: '402000001',
+        game: 'DEN @ PHX',
+        start: movedStart,
+        closing_captured_at: p3Now - 5_000,
+        captures_json: JSON.stringify([{ ts: p3Now - 5_000, kind: 'closing', lines: [], creditsUsed: 1, markets: ['player_points_alternate'], topLegsCount: 1 }]),
+        updated_at: p3Now - 5_000,
+      });
+      const beforePreSnapCalls = oddsDetailCalls.length;
+      const beforePreSnapAuth = firestoreProfileReads;
+      const preSnapCron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(movedStart) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, preSnapCron.ctx);
+      await preSnapCron.drain();
+      assert.equal(oddsDetailCalls.length, beforePreSnapCalls, 'Existing closing snapshot must prevent /odds call');
+      assert.equal(firestoreProfileReads, beforePreSnapAuth, 'Existing closing snapshot must skip key/auth resolution');
+      assert.equal(p3Db.tables.closing_watched_games.get('402000001')?.closing_status, 'captured');
+
+      // (13) Concurrent lease contention (meta.changes === 0) aborts cleanly before /odds
+      const p3RaceStart = new Date(p3Now + 25 * 60_000).toISOString();
+      const leaseSync = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000002',
+                game: 'PHI @ MIL',
+                start: p3RaceStart,
+                home: 'Milwaukee Bucks',
+                away: 'Philadelphia 76ers',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        p3Env,
+        leaseSync.ctx
+      );
+      await leaseSync.drain();
+
+      const beforeLeaseZeroCalls = oddsDetailCalls.length;
+      p3Db.forceLeaseChangesZero = true;
+      const leaseCron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(p3RaceStart) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, leaseCron.ctx);
+      await leaseCron.drain();
+      p3Db.forceLeaseChangesZero = false;
+      assert.equal(oddsDetailCalls.length, beforeLeaseZeroCalls, 'Lease meta.changes === 0 must abort before /odds');
+
+      // (14) Free /events call does NOT inflate odds_api_daily_stats; (15) Cache API match/put counted in subrequests
+      oddsRemainingHeader = 450;
+      cacheStore.clear();
+      p3Db.tables.odds_api_daily_stats.clear();
+      p3Db.tables.closing_daily_budget.clear();
+      totalSubrequestsInLastRun = 0;
+      cacheSubrequestsInLastRun = 0;
+      p3Db.d1Subrequests = 0;
+      p3Db.closingD1Subrequests = 0;
+      p3Db.pushD1Subrequests = 0;
+      const freeEventsCron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(p3RaceStart) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, freeEventsCron.ctx);
+      await freeEventsCron.drain();
+
+      assert.ok(
+        cacheSubrequestsInLastRun >= 2,
+        `Cold /events must perform and count cache.match + cache.put (got cache=${cacheSubrequestsInLastRun}, http=${totalSubrequestsInLastRun}, closingD1=${p3Db.closingD1Subrequests}, status=${p3Db.tables.closing_config.get(1)?.last_poll_status}, g=${p3Db.tables.closing_watched_games.get('402000002')?.closing_status}:${p3Db.tables.closing_watched_games.get('402000002')?.closing_failure_reason})`
+      );
+      const totalClosingSubs = totalSubrequestsInLastRun + cacheSubrequestsInLastRun + p3Db.closingD1Subrequests;
+      assert.ok(totalClosingSubs <= 23, `Part 3A closing poller (${totalClosingSubs}) must strictly protect 21-subrequest push reserve`);
+      const globalDailyRows = Array.from(p3Db.tables.odds_api_daily_stats.values()).filter(
+        (row) => row.scope_uid === '__global__'
+      );
+      const dailyStatTotal = globalDailyRows.reduce(
+        (sum, row) => sum + Number(row.success_count || 0) + Number(row.failed_count || 0),
+        0
+      );
+      assert.equal(dailyStatTotal, 1, 'Free /events request must not inflate odds_api_daily_stats (only 1 /odds call counted)');
+
+      // (16) Post-fetch snapshot race preserves spent credits additively without overwriting existing closing snapshot
+      const raceDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney' }).format(
+        new Date(Date.parse(p3RaceStart) - 10 * 60_000)
+      );
+      const creditsBeforeRace = Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0);
+      const snapsBeforeRace = Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_snapshots || 0);
+
+      const p3Race2Start = new Date(p3Now + 26 * 60_000).toISOString();
+      const race2Sync = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000003',
+                game: 'DAL @ GSW',
+                start: p3Race2Start,
+                home: 'Golden State Warriors',
+                away: 'Dallas Mavericks',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        p3Env,
+        race2Sync.ctx
+      );
+      await race2Sync.drain();
+
+      const otherSnapTs = p3Now - 1_000;
+      p3Db.onBeforeSnapshotLookup = (eid: string) => {
+        if (eid === '402000003') {
+          p3Db.tables.closing_snapshots.set('402000003', {
+            eid: '402000003',
+            game: 'DAL @ GSW',
+            start: p3Race2Start,
+            closing_captured_at: otherSnapTs,
+            captures_json: JSON.stringify([{ ts: otherSnapTs, kind: 'closing', lines: [], creditsUsed: 1, markets: ['player_points_alternate'], topLegsCount: 1 }]),
+            updated_at: otherSnapTs,
+          });
+        }
+      };
+      const race2Cron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(p3Race2Start) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, race2Cron.ctx);
+      await race2Cron.drain();
+      p3Db.onBeforeSnapshotLookup = null;
+
+      assert.equal(
+        Number(p3Db.tables.closing_snapshots.get('402000003')?.closing_captured_at),
+        otherSnapTs,
+        'Post-fetch race must not overwrite winning closing snapshot'
+      );
+      assert.equal(
+        Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0),
+        creditsBeforeRace + 1,
+        'Post-fetch race must still record spent /odds credits additively'
+      );
+      assert.equal(
+        Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_snapshots || 0),
+        snapsBeforeRace,
+        'Post-fetch race must not double-count closing_snapshots'
+      );
+
+      // (17) Post-fetch commit failure still records spent /odds credits additively
+      const creditsBeforeErr = Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0);
+      const p3ErrStart = new Date(p3Now + 27 * 60_000).toISOString();
+      const errSync = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000004',
+                game: 'DEN @ PHX',
+                start: p3ErrStart,
+                home: 'Phoenix Suns',
+                away: 'Denver Nuggets',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        p3Env,
+        errSync.ctx
+      );
+      await errSync.drain();
+      p3Db.forcePostFetchCommitThrowOnce = true;
+      const errCron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(p3ErrStart) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, errCron.ctx);
+      await errCron.drain();
+      assert.equal(
+        Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0),
+        creditsBeforeErr + 1,
+        'Post-fetch commit failure must still record spent /odds credits additively'
+      );
+      // Mark 402000004 terminal so step (18) isolates a single game (+1) plus concurrent increment (+5)
+      const errGameRow = p3Db.tables.closing_watched_games.get('402000004');
+      if (errGameRow) {
+        errGameRow.closing_status = 'snapshot_missing';
+      }
+
+      // (18) Additive credit accounting under concurrent budget increment + budget_skipped does not clobber credits
+      const creditsBeforeConc = Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0);
+      const p3ConcStart = new Date(p3Now + 28 * 60_000).toISOString();
+      const concSync = makeCtx();
+      await p3Worker.fetch(
+        new Request('https://legpicker.test/api/research/sync', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            watchedGames: [
+              {
+                eid: '402000005',
+                game: 'PHI @ MIL',
+                start: p3ConcStart,
+                home: 'Milwaukee Bucks',
+                away: 'Philadelphia 76ers',
+                pendingBetsCount: 1,
+                shadowLegsCount: 1,
+                markets: ['player_points_alternate'],
+              },
+            ],
+            shadowLogs: [],
+          }),
+        }),
+        p3Env,
+        concSync.ctx
+      );
+      await concSync.drain();
+      let bumpedOnce = false;
+      p3Db.onAfterBudgetRead = () => {
+        if (!bumpedOnce) {
+          bumpedOnce = true;
+          const cur = p3Db.tables.closing_daily_budget.get(raceDay);
+          if (cur) {
+            cur.closing_credits_used = Number(cur.closing_credits_used || 0) + 5;
+          }
+        }
+      };
+      const concCron = makeCtx();
+      await p3Worker.scheduled({ scheduledTime: Date.parse(p3ConcStart) - 10 * 60_000, cron: '*/2 * * * *' }, p3Env, concCron.ctx);
+      await concCron.drain();
+      p3Db.onAfterBudgetRead = null;
+      assert.equal(
+        Number(p3Db.tables.closing_daily_budget.get(raceDay)?.closing_credits_used || 0),
+        creditsBeforeConc + 5 + 1,
+        'Concurrent credit increment (+5) must not be overwritten by additive closing_daily_budget update (+1)'
       );
     }
 

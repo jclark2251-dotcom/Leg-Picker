@@ -118,10 +118,14 @@ function getEdgeCache(): Cache | null {
   }
 }
 
-async function readCacheJson<T>(cacheKeyUrl: string): Promise<T | null> {
+async function readCacheJson<T>(
+  cacheKeyUrl: string,
+  onSubrequest?: (count?: number) => void
+): Promise<T | null> {
   const cache = getEdgeCache();
   if (!cache) return null;
   try {
+    onSubrequest?.(1);
     const res = await cache.match(new Request(cacheKeyUrl));
     if (!res) return null;
     return (await res.json()) as T;
@@ -130,7 +134,12 @@ async function readCacheJson<T>(cacheKeyUrl: string): Promise<T | null> {
   }
 }
 
-async function writeCacheJson(cacheKeyUrl: string, data: unknown, ttlSeconds: number): Promise<void> {
+async function writeCacheJson(
+  cacheKeyUrl: string,
+  data: unknown,
+  ttlSeconds: number,
+  onSubrequest?: (count?: number) => void
+): Promise<void> {
   const cache = getEdgeCache();
   if (!cache) return;
   try {
@@ -140,6 +149,7 @@ async function writeCacheJson(cacheKeyUrl: string, data: unknown, ttlSeconds: nu
         'Cache-Control': `public, max-age=${Math.max(60, Math.round(ttlSeconds))}`,
       },
     });
+    onSubrequest?.(1);
     await cache.put(new Request(cacheKeyUrl), res);
   } catch {
     // Ignore edge cache write failures
@@ -406,6 +416,7 @@ async function fetchOddsApiJsonWorker<T>(params: {
   keyLast4?: string | null;
   ownerUid?: string;
   checkedAtMs?: number;
+  isFreeMetadataRequest?: boolean;
   onSubrequest?: (count?: number) => void;
 }): Promise<{ data: T; cost: number; quota: OddsQuotaInfo }> {
   const {
@@ -417,6 +428,7 @@ async function fetchOddsApiJsonWorker<T>(params: {
     keyLast4 = null,
     ownerUid,
     checkedAtMs,
+    isFreeMetadataRequest = false,
     onSubrequest,
   } = params;
   onSubrequest?.(1);
@@ -454,28 +466,35 @@ async function fetchOddsApiJsonWorker<T>(params: {
         ? 'INVALID_KEY'
         : `HTTP_${res.status}`;
 
-  if (env.DB && keyId && keyId !== 'none') {
-    onSubrequest?.(1);
+  const skipQuotaWrite = isFreeMetadataRequest && res.ok && actualCost === 0;
+  let d1WriteRow: Parameters<typeof mapQuotaRowToInfo>[0] = null;
+  let d1WriteOk = true;
+  if (!skipQuotaWrite) {
+    if (env.DB && keyId && keyId !== 'none') {
+      onSubrequest?.(1);
+    }
+    const d1Write = await upsertQuotaToD1(env.DB, {
+      keyHash: keyId,
+      requestsRemaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
+      requestsUsed: Number.isFinite(usedNum) ? usedNum : null,
+      requestsLast: Number.isFinite(lastNum) || res.ok ? actualCost : null,
+      monthlyLimit: configuredLimit,
+      lastCheckedAt: nowMs,
+      lastSuccessAt: res.ok ? nowMs : 0,
+      lastErrorCode: errorCode,
+      updatedAt: nowMs,
+      dailyStat: {
+        day: auDayIso(new Date(nowMs)),
+        ownerUid,
+        success: res.ok,
+      },
+    });
+    d1WriteRow = d1Write.row;
+    d1WriteOk = d1Write.ok;
   }
-  const d1Write = await upsertQuotaToD1(env.DB, {
-    keyHash: keyId,
-    requestsRemaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
-    requestsUsed: Number.isFinite(usedNum) ? usedNum : null,
-    requestsLast: Number.isFinite(lastNum) || res.ok ? actualCost : null,
-    monthlyLimit: configuredLimit,
-    lastCheckedAt: nowMs,
-    lastSuccessAt: res.ok ? nowMs : 0,
-    lastErrorCode: errorCode,
-    updatedAt: nowMs,
-    dailyStat: {
-      day: auDayIso(new Date(nowMs)),
-      ownerUid,
-      success: res.ok,
-    },
-  });
 
   const authoritativeQuota = mapQuotaRowToInfo(
-    d1Write.row || {
+    d1WriteRow || {
       key_hash: keyId,
       requests_remaining: outOfCredits ? 0 : Number.isFinite(remNum) ? remNum : null,
       requests_used: Number.isFinite(usedNum) ? usedNum : null,
@@ -492,7 +511,7 @@ async function fetchOddsApiJsonWorker<T>(params: {
       keyStatus: 'ok',
       keyError: null,
       configuredMonthlyLimit: configuredLimit,
-      quotaUnavailable: !d1Write.ok,
+      quotaUnavailable: !skipQuotaWrite && !d1WriteOk,
     }
   );
 
@@ -869,6 +888,7 @@ export async function fetchLiveOddsWorker(
       keyScope: resolved.keyScope,
       keyLast4: resolved.keyLast4,
       ownerUid: uid,
+      isFreeMetadataRequest: true,
     });
     events = eventsRes.data;
     eventsDoc = { events, updatedAt: Date.now() };
@@ -953,7 +973,10 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
   let events = cachedEvents || null;
   if (!events) {
     const eventsCacheUrl = 'https://cache.legpicker.internal/odds-events-nba';
-    const eventsDoc = await readCacheJson<{ events: OddsEventItem[]; updatedAt: number }>(eventsCacheUrl);
+    const eventsDoc = await readCacheJson<{ events: OddsEventItem[]; updatedAt: number }>(
+      eventsCacheUrl,
+      onSubrequest
+    );
     if (eventsDoc && now - eventsDoc.updatedAt < ODDS_TTL_SECONDS * 1000 && Array.isArray(eventsDoc.events)) {
       events = eventsDoc.events;
     } else {
@@ -965,13 +988,15 @@ export async function fetchFreshEventOddsForClosingWorker(params: {
         keyScope: resolvedKey.keyScope,
         keyLast4: resolvedKey.keyLast4,
         ownerUid,
+        isFreeMetadataRequest: true,
         onSubrequest,
       });
       events = eventsRes.data;
       await writeCacheJson(
         eventsCacheUrl,
         { events, updatedAt: Date.now() },
-        ODDS_TTL_SECONDS
+        ODDS_TTL_SECONDS,
+        onSubrequest
       );
     }
   }

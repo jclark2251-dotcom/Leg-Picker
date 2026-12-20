@@ -45,6 +45,60 @@ const ALLOWED_MISS_REASONS = new Set<NonNullable<ShadowLegLog['missReason']>>([
   'just_missed',
 ]);
 const ALLOWED_MARKETS_SET = new Set<string>(ALLOWED_ODDS_MARKETS);
+const ALT_CLOSING_MARKETS: AllowedOddsMarket[] = Object.values(STAT_TO_MARKET);
+
+function dedupeMarketsByStatFamily(markets: AllowedOddsMarket[]): AllowedOddsMarket[] {
+  const bestByStat = new Map<StatKey, AllowedOddsMarket>();
+  const order: Array<{ stat?: StatKey; market: AllowedOddsMarket }> = [];
+  for (const m of markets) {
+    const stat = MARKET_TO_STAT[m];
+    if (!stat) {
+      if (!order.some((e) => e.market === m)) {
+        order.push({ market: m });
+      }
+      continue;
+    }
+    const prev = bestByStat.get(stat);
+    if (!prev) {
+      bestByStat.set(stat, m);
+      order.push({ stat, market: m });
+    } else if (!prev.endsWith('_alternate') && m.endsWith('_alternate')) {
+      bestByStat.set(stat, m);
+    }
+  }
+  const seen = new Set<AllowedOddsMarket>();
+  const out: AllowedOddsMarket[] = [];
+  for (const entry of order) {
+    const chosen = entry.stat ? bestByStat.get(entry.stat)! : entry.market;
+    if (!seen.has(chosen)) {
+      seen.add(chosen);
+      out.push(chosen);
+    }
+  }
+  return out;
+}
+
+function normalizeForCanonicalJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : normalizeForCanonicalJson(item)));
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const v = record[key];
+      if (v !== undefined) {
+        sorted[key] = normalizeForCanonicalJson(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(normalizeForCanonicalJson(value));
+}
 
 export function auDayWorker(d = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Sydney' }).format(d);
@@ -358,7 +412,13 @@ export function chooseClosingMarketsWorker(params: {
   limitedBy: 'none' | 'daily_budget' | 'monthly_quota';
 } {
   const { gameShadowLegs, watchedMarkets, remainingBudget, remainingMonthlyQuota } = params;
-  const rankedLegs = rankClosingLegsWorker(gameShadowLegs);
+  // Exclude settled legs from driving closing market selection (never mutating stored logs)
+  const unsettledLegs = gameShadowLegs.filter((l) => l.settled !== true);
+  // Tier 0 (confirmed placed bets) + Tier 1 (eligible unplaced) take strict precedence;
+  // ineligible unplaced legs may only fall back when no Tier 0/1 unsettled legs exist.
+  const priorityUnsettled = unsettledLegs.filter((l) => closingLegPriorityTierWorker(l) <= 1);
+  const candidateLegs = priorityUnsettled.length > 0 ? priorityUnsettled : unsettledLegs;
+  const rankedLegs = rankClosingLegsWorker(candidateLegs);
   const top3 = rankedLegs.slice(0, 3);
 
   const allShadowMarkets = Array.from(
@@ -375,17 +435,27 @@ export function chooseClosingMarketsWorker(params: {
         .filter((m): m is AllowedOddsMarket => Boolean(m))
     )
   );
-  const sanitizedWatched = Array.from(
-    new Set(
-      watchedMarkets.filter((m): m is AllowedOddsMarket => ALLOWED_MARKETS_SET.has(m))
-    )
+  const activePlacedMarkets = new Set<AllowedOddsMarket>(
+    unsettledLegs
+      .filter((l) => isConfirmedPlacedBetWorker(l))
+      .map((l) => STAT_TO_MARKET[l.stat])
+      .filter((m): m is AllowedOddsMarket => Boolean(m))
   );
+  const filteredWatched = watchedMarkets.filter((m): m is AllowedOddsMarket =>
+    ALLOWED_MARKETS_SET.has(m)
+  );
+  const sanitizedWatched = dedupeMarketsByStatFamily(filteredWatched);
+  for (const pm of activePlacedMarkets) {
+    if (!sanitizedWatched.includes(pm)) {
+      sanitizedWatched.unshift(pm);
+    }
+  }
 
   const fullMarkets: AllowedOddsMarket[] = allShadowMarkets.length
     ? allShadowMarkets
     : sanitizedWatched.length
       ? sanitizedWatched
-      : [...ALLOWED_ODDS_MARKETS];
+      : [...ALT_CLOSING_MARKETS];
   const tightMarkets: AllowedOddsMarket[] = top3Markets.length ? top3Markets : fullMarkets;
 
   const cleanDaily = Math.max(
@@ -730,7 +800,9 @@ export function mergeIncomingShadowLogWorker(
     nowMs
   );
 
-  return { log: merged, shouldPersist: true };
+  const normalizedExisting = sanitizeShadowLogWorker(existing, nowMs);
+  const shouldPersist = canonicalJson(normalizedExisting) !== canonicalJson(merged);
+  return { log: merged, shouldPersist };
 }
 
 export function markShadowLogMissingIfPastTipWorker(

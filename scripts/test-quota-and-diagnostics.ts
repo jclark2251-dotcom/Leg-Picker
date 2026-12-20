@@ -268,8 +268,9 @@ class MockD1Database implements WorkerD1Database {
       if (row && Number(row.closing_captured_at) === 0 && Number(row.in_flight_until) <= Number(nowCheck)) {
         row.in_flight_until = inFlight;
         row.updated_at = updated_at;
+        return { results: [], success: true, meta: { changes: 1 } };
       }
-      return okResult();
+      return { results: [], success: true, meta: { changes: 0 } };
     }
     if (sql.startsWith('UPDATE closing_watched_games SET closing_captured_at = ?')) {
       const [capturedAt, updated_at, eid] = bindings;
@@ -340,12 +341,35 @@ class MockD1Database implements WorkerD1Database {
       return okResult(row ? [row as unknown as T] : []);
     }
     if (sql.startsWith('INSERT INTO closing_daily_budget')) {
-      const [day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at] = bindings;
+      let day: unknown;
+      let snapDelta = 0;
+      let creditDelta = 0;
+      let skipped_budget = 0;
+      let skipped_eids_json: unknown = '[]';
+      let updated_at: unknown = 0;
+      if (sql.includes('VALUES (?, 0, 0, ?, ?, ?)')) {
+        [day, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, unknown, unknown];
+      } else if (sql.includes('VALUES (?, 0, ?, ?, ?, ?)')) {
+        [day, creditDelta, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, number, unknown, unknown];
+      } else {
+        [day, snapDelta, creditDelta, skipped_budget, skipped_eids_json, updated_at] = bindings as [unknown, number, number, number, unknown, unknown];
+      }
+      const prev = this.tables.closing_daily_budget.get(String(day));
+      const additive = sql.includes('closing_daily_budget.closing_credits_used + excluded.closing_credits_used');
+      const skipOnly = sql.includes('VALUES (?, 0, 0, ?, ?, ?)');
       this.tables.closing_daily_budget.set(String(day), {
         day,
-        closing_snapshots,
-        closing_credits_used,
-        skipped_budget,
+        closing_snapshots: skipOnly
+          ? Number(prev?.closing_snapshots || 0)
+          : additive
+            ? Number(prev?.closing_snapshots || 0) + Number(snapDelta || 0)
+            : Number(snapDelta || 0),
+        closing_credits_used: skipOnly
+          ? Number(prev?.closing_credits_used || 0)
+          : additive
+            ? Number(prev?.closing_credits_used || 0) + Number(creditDelta || 0)
+            : Number(creditDelta || 0),
+        skipped_budget: Math.max(Number(prev?.skipped_budget || 0), Number(skipped_budget || 0)),
         skipped_eids_json,
         updated_at,
       });
