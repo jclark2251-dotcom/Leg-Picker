@@ -48,6 +48,7 @@ import {
   BASE_MARKET_KEYS,
   fetchEventOdds,
   fetchOddsServerStatus,
+  hasPendingWatchSync,
   refreshUserQuota,
   removeUserOddsApiKey,
   resetClosingSyncSession,
@@ -554,7 +555,7 @@ export default function App() {
               return cb;
             });
             setBetsAndRef(reconciled);
-            void syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGame, eventsRef.current);
+            void syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGameRef.current, eventsRef.current);
           },
           (err) => setCloudError(err)
         );
@@ -1003,6 +1004,10 @@ export default function App() {
 
   // Candidates & Legs Screen State
   const [teamsByGame, setTeamsByGame] = useState<Record<string, TeamInfo[]>>({});
+  const teamsByGameRef = useRef<Record<string, TeamInfo[]>>(teamsByGame);
+  useEffect(() => {
+    teamsByGameRef.current = teamsByGame;
+  }, [teamsByGame]);
   const [ctxByGame, setCtxByGame] = useState<Record<string, GameContext>>({});
   const [pickedLegs, setPickedLegs] = useState<CandidateLeg[]>([]);
   const [cands, setCands] = useState<CandidateLeg[]>([]);
@@ -1958,9 +1963,18 @@ export default function App() {
     const bet = makeSavedBet(m, index, stake, actualOdds);
     const updated = [bet, ...allBetsRef.current];
     persistBetsState(updated, [bet]);
-    recordShadowBetPlaced(bet, curGame.eid);
+    const bookmakerByLegId: Record<string, { bookmaker?: string; bookmakerKey?: string | null }> = {};
+    m.legs.forEach((leg) => {
+      const legEid = leg.eid || bet.eid || curGame.eid;
+      if (!legEid || (!leg.bookmakerTitle && !leg.bookmakerKey)) return;
+      bookmakerByLegId[`${legEid}|${leg.pid}|${leg.stat}|${leg.sel}`] = {
+        bookmaker: leg.bookmakerTitle || undefined,
+        bookmakerKey: leg.bookmakerKey || null,
+      };
+    });
+    recordShadowBetPlaced(bet, curGame.eid, { bookmakerByLegId });
     refreshShadowLogs();
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGameRef.current, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     if (m.manual) {
@@ -1988,9 +2002,22 @@ export default function App() {
     const orderedCreated = [...created].reverse();
     const updated = [...orderedCreated, ...allBetsRef.current];
     persistBetsState(updated, created);
-    created.forEach((b) => recordShadowBetPlaced(b, curGame.eid));
+    created.forEach((b, idx) => {
+      const entry = entries[idx];
+      const slip = entry ? slipMultis[entry.index] : undefined;
+      const bookmakerByLegId: Record<string, { bookmaker?: string; bookmakerKey?: string | null }> = {};
+      slip?.legs.forEach((leg) => {
+        const legEid = leg.eid || b.eid || curGame.eid;
+        if (!legEid || (!leg.bookmakerTitle && !leg.bookmakerKey)) return;
+        bookmakerByLegId[`${legEid}|${leg.pid}|${leg.stat}|${leg.sel}`] = {
+          bookmaker: leg.bookmakerTitle || undefined,
+          bookmakerKey: leg.bookmakerKey || null,
+        };
+      });
+      recordShadowBetPlaced(b, curGame.eid, { bookmakerByLegId });
+    });
     refreshShadowLogs();
-    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGame, eventsRef.current).then(() =>
+    void syncWatchGamesAndShadowLogs(updated, getAllShadowLogs(), teamsByGameRef.current, eventsRef.current).then(() =>
       refreshShadowLogs()
     );
     setSlipOpen(false);
@@ -2642,16 +2669,36 @@ export default function App() {
       if (!document.hidden) {
         clearAppBadge();
         void refreshLive();
+        if (hasPendingWatchSync()) {
+          void syncWatchGamesAndShadowLogs(
+            allBetsRef.current,
+            getAllShadowLogs(),
+            teamsByGameRef.current,
+            eventsRef.current
+          ).then(() => refreshShadowLogs());
+        }
+      }
+    };
+    const onOnline = () => {
+      if (hasPendingWatchSync()) {
+        void syncWatchGamesAndShadowLogs(
+          allBetsRef.current,
+          getAllShadowLogs(),
+          teamsByGameRef.current,
+          eventsRef.current
+        ).then(() => refreshShadowLogs());
       }
     };
     const onFirstClick = () => resumeAudioContext();
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('online', onOnline);
     document.addEventListener('click', onFirstClick, { once: true });
     return () => {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('online', onOnline);
     };
-  }, [refreshLive]);
+  }, [refreshLive, refreshShadowLogs]);
 
   useEffect(() => {
     if (stage === 4 && betsView === 'stats' && authUser?.emailVerified) {

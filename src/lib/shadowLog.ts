@@ -547,19 +547,89 @@ export function recordShadowBuildOutcome(
   }
 }
 
-export function recordShadowBetPlaced(bet: SavedBet, fallbackEid?: string): void {
+export function recordShadowBetPlaced(
+  bet: SavedBet,
+  fallbackEid?: string,
+  meta?: {
+    bookmakerByLegId?: Record<string, { bookmaker?: string; bookmakerKey?: string | null }>;
+  }
+): void {
   if (!bet || bet.del || !bet.legs?.length) return;
   const logs = getAllShadowLogs();
   const byId = new Map<string, ShadowLegLog>();
   logs.forEach((l) => byId.set(l.id, l));
+  const nowTs = Date.now();
   let changed = false;
 
   bet.legs.forEach((leg) => {
     const legEid = leg.eid || bet.eid || fallbackEid;
-    if (!legEid) return;
-    const id = `${legEid}|${leg.pid}|${leg.stat}|${leg.line}`;
+    if (!legEid || !leg.pid || !leg.stat) return;
+    const cleanLine = Number(leg.line);
+    if (!Number.isFinite(cleanLine) || cleanLine < 0) return;
+
+    const id = `${legEid}|${leg.pid}|${leg.stat}|${cleanLine}`;
     const existing = byId.get(id);
-    if (!existing) return;
+    const bkInfo = meta?.bookmakerByLegId?.[id];
+
+    if (!existing) {
+      const legPrice = cleanPrice(leg.odds);
+      const startStr = leg.start || bet.start || '';
+      const startMs = startStr ? Date.parse(startStr) : NaN;
+      const hoursToTip =
+        Number.isFinite(startMs) && startMs > 0
+          ? Math.max(0, (startMs - nowTs) / 3600000)
+          : 0;
+      const isLegSettled =
+        leg.res === true || leg.res === false || leg.res === 'void' || bet.status !== 'pending';
+      byId.set(
+        id,
+        sanitizeShadowLog({
+          id,
+          pid: leg.pid,
+          name: leg.name || '',
+          team: '',
+          stat: leg.stat,
+          line: cleanLine,
+          odds: legPrice,
+          ...(legPrice != null ? { priceAtBuild: legPrice } : {}),
+          ...(bkInfo?.bookmaker ? { bookmaker: bkInfo.bookmaker } : {}),
+          ...(bkInfo?.bookmakerKey ? { bookmakerKey: bkInfo.bookmakerKey } : {}),
+          streak:
+            typeof leg.k === 'number' && Number.isFinite(leg.k)
+              ? Math.max(0, Math.round(leg.k))
+              : 0,
+          last5: [],
+          last10: [],
+          withoutValues: [],
+          avgMin5:
+            typeof leg.avgMin === 'number' && Number.isFinite(leg.avgMin)
+              ? leg.avgMin
+              : 0,
+          b2b: false,
+          outPlayers: [],
+          hoursToTip,
+          avgDivLine: 0,
+          game: leg.game || bet.game || '',
+          eid: legEid,
+          start: startStr,
+          res: leg.res ?? null,
+          act: typeof leg.act === 'number' && Number.isFinite(leg.act) ? leg.act : null,
+          settled: isLegSettled,
+          createdAt: nowTs,
+          selectionTs: nowTs,
+          marketChecked: legPrice != null,
+          oddsStatus: legPrice != null ? 'offered_priced' : 'not_checked',
+          eligible: null,
+          includedInMulti: false,
+          placed: true,
+          placedBetId: bet.id,
+          schemaVersion: 1,
+        })
+      );
+      changed = true;
+      return;
+    }
+
     const nextPriceAtBuild =
       cleanPrice(existing.priceAtBuild) ?? cleanPrice(leg.odds) ?? cleanPrice(existing.odds);
     const hasSuggestedMulti = Boolean(
@@ -571,22 +641,25 @@ export function recordShadowBetPlaced(bet: SavedBet, fallbackEid?: string): void
       ? existing.multiNonSelectionReason ?? existing.exclusionReason ?? null
       : existing.multiNonSelectionReason ?? null;
 
-    byId.set(
-      id,
-      sanitizeShadowLog({
-        ...existing,
-        placed: true,
-        placedBetId: bet.id,
-        includedInMulti: hasSuggestedMulti ? true : false,
-        eligible: typeof existing.eligible === 'boolean' ? existing.eligible : existing.eligible ?? null,
-        exclusionReason: clearMultiNonSelection ? null : existing.exclusionReason ?? null,
-        ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
-        priceAtBuild: nextPriceAtBuild,
-        odds: cleanPrice(existing.odds) ?? cleanPrice(leg.odds),
-        offered: nextPriceAtBuild != null ? true : existing.offered,
-      })
-    );
-    changed = true;
+    const next = sanitizeShadowLog({
+      ...existing,
+      placed: true,
+      placedBetId: existing.placedBetId ?? bet.id,
+      includedInMulti: hasSuggestedMulti ? true : false,
+      eligible: typeof existing.eligible === 'boolean' ? existing.eligible : existing.eligible ?? null,
+      exclusionReason: clearMultiNonSelection ? null : existing.exclusionReason ?? null,
+      ...(nextMultiNonSelectionReason ? { multiNonSelectionReason: nextMultiNonSelectionReason } : {}),
+      priceAtBuild: nextPriceAtBuild,
+      odds: cleanPrice(existing.odds) ?? cleanPrice(leg.odds),
+      offered: nextPriceAtBuild != null ? true : existing.offered,
+      bookmaker: existing.bookmaker || bkInfo?.bookmaker || undefined,
+      bookmakerKey: existing.bookmakerKey || bkInfo?.bookmakerKey || null,
+    });
+
+    if (JSON.stringify(next) !== JSON.stringify(existing)) {
+      byId.set(id, next);
+      changed = true;
+    }
   });
 
   if (changed) {

@@ -330,127 +330,280 @@ export function applyBookmakerPrices(
   return { nextCands, pricedCount };
 }
 
+const RESEARCH_SYNC_MAX_RETRIES = 2;
+const RESEARCH_SYNC_KEEPALIVE_MAX_BYTES = 60_000;
+const RESEARCH_SYNC_DEFAULT_RETRY_DELAYS_MS = [500, 1500];
+
+let researchSyncGeneration = 0;
+let pendingWatchSyncRetry = false;
+let lastWatchSyncFailure: { at: number; status?: number; error: string } | null = null;
+
+export interface SyncWatchGamesOptions {
+  retryDelaysMs?: number[];
+  fetchImpl?: typeof fetch;
+  tokenOverride?: string | null;
+}
+
+export interface SyncWatchGamesResult {
+  ok: boolean;
+  skipped?: boolean;
+  superseded?: boolean;
+  attempts: number;
+  status?: number;
+  usedKeepalive?: boolean;
+  error?: string;
+}
+
+export function hasPendingWatchSync(): boolean {
+  return pendingWatchSyncRetry;
+}
+
+export function getLastWatchSyncFailure(): { at: number; status?: number; error: string } | null {
+  return lastWatchSyncFailure;
+}
+
+export function resetWatchSyncRetryState(): void {
+  researchSyncGeneration += 1;
+  pendingWatchSyncRetry = false;
+  lastWatchSyncFailure = null;
+}
+
+function estimateUtf8ByteLength(text: string): number {
+  try {
+    return new TextEncoder().encode(text).byteLength;
+  } catch {
+    return text.length;
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function syncWatchGamesAndShadowLogs(
   bets: SavedBet[],
   shadowLogs: ShadowLegLog[],
   gameTeamsByEid?: Record<string, TeamInfo[]>,
-  eventsFallback?: GameEvent[]
-): Promise<void> {
-  try {
-    const token = await getFirebaseIdToken();
-    if (!token) return;
+  eventsFallback?: GameEvent[],
+  options?: SyncWatchGamesOptions
+): Promise<SyncWatchGamesResult> {
+  const token =
+    options?.tokenOverride !== undefined ? options.tokenOverride : await getFirebaseIdToken();
+  if (!token) {
+    // Do not attempt unauthenticated Worker sync or claim guest bets are registered
+    return { ok: false, skipped: true, attempts: 0, error: 'no_auth_token' };
+  }
 
-    const uid = auth.currentUser?.uid || null;
-    const refreshToken =
-      uid && uid !== syncedClosingAuthUid ? getFirebaseRefreshTokenForBackgroundPush() : null;
+  const uid = auth.currentUser?.uid || null;
+  const refreshToken =
+    uid && uid !== syncedClosingAuthUid ? getFirebaseRefreshTokenForBackgroundPush() : null;
 
-    const eventByEid = new Map<string, GameEvent>();
-    for (const ev of eventsFallback || []) {
-      if (ev?.id) eventByEid.set(ev.id, ev);
+  const eventByEid = new Map<string, GameEvent>();
+  for (const ev of eventsFallback || []) {
+    if (ev?.id) eventByEid.set(ev.id, ev);
+  }
+
+  const pendingByEid = new Map<
+    string,
+    { eid: string; game: string; start: string; home?: string; away?: string; pendingBetsCount: number; shadowLegsCount: number; stats: Set<StatKey> }
+  >();
+
+  const ensureEntry = (eid: string, game = '', start = '') => {
+    let cur = pendingByEid.get(eid);
+    const tms = gameTeamsByEid?.[eid] || eventByEid.get(eid)?.teams;
+    const fallbackEv = eventByEid.get(eid);
+    if (!cur) {
+      cur = {
+        eid,
+        game: game || fallbackEv?.shortName || '',
+        start: start || fallbackEv?.date || '',
+        home: tms?.[0]?.name,
+        away: tms?.[1]?.name,
+        pendingBetsCount: 0,
+        shadowLegsCount: 0,
+        stats: new Set<StatKey>(),
+      };
+      pendingByEid.set(eid, cur);
+    } else {
+      if (!cur.game && (game || fallbackEv?.shortName)) cur.game = game || fallbackEv?.shortName || '';
+      if (!cur.start && (start || fallbackEv?.date)) cur.start = start || fallbackEv?.date || '';
+      if (!cur.home && tms?.[0]?.name) cur.home = tms[0].name;
+      if (!cur.away && tms?.[1]?.name) cur.away = tms[1].name;
     }
+    return cur;
+  };
 
-    const pendingByEid = new Map<
-      string,
-      { eid: string; game: string; start: string; home?: string; away?: string; pendingBetsCount: number; shadowLegsCount: number; stats: Set<StatKey> }
-    >();
-
-    const ensureEntry = (eid: string, game = '', start = '') => {
-      let cur = pendingByEid.get(eid);
-      const tms = gameTeamsByEid?.[eid] || eventByEid.get(eid)?.teams;
-      const fallbackEv = eventByEid.get(eid);
-      if (!cur) {
-        cur = {
-          eid,
-          game: game || fallbackEv?.shortName || '',
-          start: start || fallbackEv?.date || '',
-          home: tms?.[0]?.name,
-          away: tms?.[1]?.name,
-          pendingBetsCount: 0,
-          shadowLegsCount: 0,
-          stats: new Set<StatKey>(),
-        };
-        pendingByEid.set(eid, cur);
-      } else {
-        if (!cur.game && (game || fallbackEv?.shortName)) cur.game = game || fallbackEv?.shortName || '';
-        if (!cur.start && (start || fallbackEv?.date)) cur.start = start || fallbackEv?.date || '';
-        if (!cur.home && tms?.[0]?.name) cur.home = tms[0].name;
-        if (!cur.away && tms?.[1]?.name) cur.away = tms[1].name;
-      }
-      return cur;
-    };
-
-    bets.forEach((b) => {
-      if (b.del || b.status !== 'pending') return;
-      b.legs.forEach((l) => {
-        const eid = l.eid || b.eid;
-        if (!eid) return;
-        const entry = ensureEntry(eid, l.game || b.game, l.start || b.start || '');
-        entry.pendingBetsCount++;
-        entry.stats.add(l.stat);
-      });
-    });
-
-    shadowLogs.forEach((l) => {
-      if (!l.eid || l.settled) return;
-      const entry = ensureEntry(l.eid, l.game, l.start);
-      entry.shadowLegsCount++;
+  bets.forEach((b) => {
+    if (b.del || b.status !== 'pending') return;
+    b.legs.forEach((l) => {
+      const eid = l.eid || b.eid;
+      if (!eid) return;
+      const entry = ensureEntry(eid, l.game || b.game, l.start || b.start || '');
+      entry.pendingBetsCount++;
       entry.stats.add(l.stat);
     });
+  });
 
-    const nowMs = Date.now();
-    const parseWatchStartMs = (startStr: string): number => {
-      if (!startStr) return 0;
-      const ms = Date.parse(startStr);
-      return Number.isFinite(ms) && ms > 0 ? ms : 0;
-    };
+  shadowLogs.forEach((l) => {
+    if (!l.eid || l.settled) return;
+    const entry = ensureEntry(l.eid, l.game, l.start);
+    entry.shadowLegsCount++;
+    entry.stats.add(l.stat);
+  });
 
-    const watchedGames = Array.from(pendingByEid.values())
-      .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 1)
-      .sort((a, b) => {
-        const aMs = parseWatchStartMs(a.start);
-        const bMs = parseWatchStartMs(b.start);
-        const aTier = aMs >= nowMs ? 0 : aMs <= 0 ? 1 : 2;
-        const bTier = bMs >= nowMs ? 0 : bMs <= 0 ? 1 : 2;
-        if (aTier !== bTier) return aTier - bTier;
-        if (aTier === 0) return aMs - bMs; // Upcoming: earliest tip-off first
-        if (aTier === 2) return bMs - aMs; // Past-tip unsettled: most recent first
-        return (b.pendingBetsCount + b.shadowLegsCount) - (a.pendingBetsCount + a.shadowLegsCount);
-      })
-      .map((g) => ({
-        eid: g.eid,
-        game: g.game,
-        start: g.start,
-        home: g.home,
-        away: g.away,
-        pendingBetsCount: g.pendingBetsCount,
-        shadowLegsCount: g.shadowLegsCount,
-        markets: Array.from(g.stats).map((s) => MARKET_KEYS[s]).filter(Boolean),
-      }));
+  const nowMs = Date.now();
+  const parseWatchStartMs = (startStr: string): number => {
+    if (!startStr) return 0;
+    const ms = Date.parse(startStr);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  };
 
-    const res = await fetch('/api/research/sync', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        watchedGames,
-        shadowLogs: shadowLogs.slice(-1000),
-        ...(refreshToken ? { refreshToken } : {}),
-      }),
-    });
-    if (res.ok) {
-      if (uid && refreshToken) {
-        syncedClosingAuthUid = uid;
+  const watchedGames = Array.from(pendingByEid.values())
+    .filter((g) => g.pendingBetsCount >= 1 || g.shadowLegsCount >= 1)
+    .sort((a, b) => {
+      const aMs = parseWatchStartMs(a.start);
+      const bMs = parseWatchStartMs(b.start);
+      const aTier = aMs >= nowMs ? 0 : aMs <= 0 ? 1 : 2;
+      const bTier = bMs >= nowMs ? 0 : bMs <= 0 ? 1 : 2;
+      if (aTier !== bTier) return aTier - bTier;
+      if (aTier === 0) return aMs - bMs; // Upcoming: earliest tip-off first
+      if (aTier === 2) return bMs - aMs; // Past-tip unsettled: most recent first
+      return (b.pendingBetsCount + b.shadowLegsCount) - (a.pendingBetsCount + a.shadowLegsCount);
+    })
+    .map((g) => ({
+      eid: g.eid,
+      game: g.game,
+      start: g.start,
+      home: g.home,
+      away: g.away,
+      pendingBetsCount: g.pendingBetsCount,
+      shadowLegsCount: g.shadowLegsCount,
+      markets: Array.from(g.stats).map((s) => MARKET_KEYS[s]).filter(Boolean),
+    }));
+
+  const bodyStr = JSON.stringify({
+    watchedGames,
+    shadowLogs: shadowLogs.slice(-1000),
+    ...(refreshToken ? { refreshToken } : {}),
+  });
+  const useKeepalive = estimateUtf8ByteLength(bodyStr) <= RESEARCH_SYNC_KEEPALIVE_MAX_BYTES;
+  const fetchFn = options?.fetchImpl || fetch;
+  const retryDelays = options?.retryDelaysMs || RESEARCH_SYNC_DEFAULT_RETRY_DELAYS_MS;
+  const myGen = ++researchSyncGeneration;
+
+  let lastStatus: number | undefined;
+  let lastError = 'sync_failed';
+
+  for (let attempt = 0; attempt <= RESEARCH_SYNC_MAX_RETRIES; attempt++) {
+    if (myGen !== researchSyncGeneration) {
+      return {
+        ok: false,
+        superseded: true,
+        attempts: attempt,
+        status: lastStatus,
+        usedKeepalive: useKeepalive,
+        error: 'superseded_by_newer_sync',
+      };
+    }
+
+    try {
+      const init: RequestInit = {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: bodyStr,
+        ...(useKeepalive ? { keepalive: true } : {}),
+      };
+      const res = await fetchFn('/api/research/sync', init);
+      lastStatus = res.status;
+
+      if (res.ok) {
+        if (myGen === researchSyncGeneration) {
+          pendingWatchSyncRetry = false;
+          lastWatchSyncFailure = null;
+        }
+        if (uid && refreshToken) {
+          syncedClosingAuthUid = uid;
+        }
+        const payload = (await res.json().catch(() => ({}))) as { updatedShadowLogs?: ShadowLegLog[] };
+        if (Array.isArray(payload.updatedShadowLogs) && payload.updatedShadowLogs.length > 0) {
+          mergeShadowLogsFromServer(payload.updatedShadowLogs);
+        }
+        return {
+          ok: true,
+          attempts: attempt + 1,
+          status: res.status,
+          usedKeepalive: useKeepalive,
+        };
       }
-      const payload = (await res.json().catch(() => ({}))) as { updatedShadowLogs?: ShadowLegLog[] };
-      if (Array.isArray(payload.updatedShadowLogs) && payload.updatedShadowLogs.length > 0) {
-        mergeShadowLogsFromServer(payload.updatedShadowLogs);
+
+      const isRetryableHttp = res.status >= 500 && res.status < 600;
+      lastError = `http_${res.status}`;
+      console.warn(
+        `[research/sync] attempt ${attempt + 1}/${RESEARCH_SYNC_MAX_RETRIES + 1} failed with HTTP ${res.status}${
+          isRetryableHttp && attempt < RESEARCH_SYNC_MAX_RETRIES ? ' (retrying)' : ' (stopping)'
+        }`
+      );
+
+      if (!isRetryableHttp || attempt >= RESEARCH_SYNC_MAX_RETRIES) {
+        if (myGen === researchSyncGeneration) {
+          pendingWatchSyncRetry = isRetryableHttp;
+          lastWatchSyncFailure = { at: Date.now(), status: res.status, error: lastError };
+        }
+        return {
+          ok: false,
+          attempts: attempt + 1,
+          status: res.status,
+          usedKeepalive: useKeepalive,
+          error: lastError,
+        };
+      }
+    } catch (err) {
+      lastStatus = undefined;
+      lastError = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[research/sync] attempt ${attempt + 1}/${RESEARCH_SYNC_MAX_RETRIES + 1} network error: ${lastError}${
+          attempt < RESEARCH_SYNC_MAX_RETRIES ? ' (retrying)' : ' (stopping)'
+        }`
+      );
+      if (attempt >= RESEARCH_SYNC_MAX_RETRIES) {
+        if (myGen === researchSyncGeneration) {
+          pendingWatchSyncRetry = true;
+          lastWatchSyncFailure = { at: Date.now(), error: lastError };
+        }
+        return {
+          ok: false,
+          attempts: attempt + 1,
+          usedKeepalive: useKeepalive,
+          error: lastError,
+        };
       }
     }
-  } catch {
-    // non-fatal background sync
+
+    const delayMs = retryDelays[attempt] ?? retryDelays[retryDelays.length - 1] ?? 1000;
+    await sleepMs(delayMs);
+    if (myGen !== researchSyncGeneration) {
+      return {
+        ok: false,
+        superseded: true,
+        attempts: attempt + 1,
+        status: lastStatus,
+        usedKeepalive: useKeepalive,
+        error: 'superseded_by_newer_sync',
+      };
+    }
   }
+
+  return {
+    ok: false,
+    attempts: RESEARCH_SYNC_MAX_RETRIES + 1,
+    status: lastStatus,
+    usedKeepalive: useKeepalive,
+    error: lastError,
+  };
 }
 
 export async function syncClosingPricesForEvents(eids: string[]): Promise<void> {

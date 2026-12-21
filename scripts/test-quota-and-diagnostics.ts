@@ -56,6 +56,7 @@ class MockD1Database implements WorkerD1Database {
     closing_cron_lock: new Map<number, MockRow>([
       [1, { id: 1, locked_until: 0, run_id: '', last_status: '', updated_at: 0 }],
     ]),
+    closing_pending_triggers: new Map<string, MockRow>(),
     odds_api_quota: new Map<string, MockRow>(),
     odds_api_daily_stats: new Map<string, MockRow>(),
   };
@@ -262,10 +263,26 @@ class MockD1Database implements WorkerD1Database {
       }
       return okResult();
     }
+    if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = 0')) {
+      const [updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      const requireUncaptured = sql.includes('AND closing_captured_at = 0');
+      if (row && (!requireUncaptured || Number(row.closing_captured_at) === 0)) {
+        row.in_flight_until = 0;
+        row.updated_at = updated_at;
+        return { results: [], success: true, meta: { changes: 1 } };
+      }
+      return { results: [], success: true, meta: { changes: 0 } };
+    }
     if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = ?')) {
       const [inFlight, updated_at, eid, nowCheck] = bindings;
       const row = this.tables.closing_watched_games.get(String(eid));
-      if (row && Number(row.closing_captured_at) === 0 && Number(row.in_flight_until) <= Number(nowCheck)) {
+      const requireUncaptured = sql.includes('AND closing_captured_at = 0');
+      if (
+        row &&
+        (!requireUncaptured || Number(row.closing_captured_at) === 0) &&
+        Number(row.in_flight_until) <= Number(nowCheck)
+      ) {
         row.in_flight_until = inFlight;
         row.updated_at = updated_at;
         return { results: [], success: true, meta: { changes: 1 } };
@@ -298,6 +315,24 @@ class MockD1Database implements WorkerD1Database {
       const rows = bindings.map((e) => this.tables.closing_snapshots.get(String(e))).filter(Boolean) as T[];
       return okResult(rows);
     }
+    if (sql.startsWith('UPDATE closing_snapshots SET captures_json = ?')) {
+      const [captures_json, updated_at, eid] = bindings;
+      const prev = this.tables.closing_snapshots.get(String(eid));
+      if (prev) {
+        prev.captures_json = captures_json;
+        prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_snapshots SET captures_json = ?')) {
+      const [captures_json, updated_at, eid] = bindings;
+      const prev = this.tables.closing_snapshots.get(String(eid));
+      if (prev) {
+        prev.captures_json = captures_json;
+        prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
     if (sql.startsWith('INSERT INTO closing_snapshots')) {
       const [eid, game, start, closing_captured_at, captures_json, updated_at] = bindings;
       const prev = this.tables.closing_snapshots.get(String(eid));
@@ -322,6 +357,11 @@ class MockD1Database implements WorkerD1Database {
     if (sql.includes('FROM closing_shadow_logs WHERE eid IN')) {
       const eidSet = new Set(bindings.map(String));
       const rows = Array.from(this.tables.closing_shadow_logs.values()).filter((r) => eidSet.has(String(r.eid)));
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.includes('FROM closing_shadow_logs WHERE eid = ?')) {
+      const eid = String(bindings[0]);
+      const rows = Array.from(this.tables.closing_shadow_logs.values()).filter((r) => String(r.eid) === eid);
       return okResult(rows as unknown as T[]);
     }
     if (sql.startsWith('UPDATE closing_shadow_logs SET closing_captured_at = ?, payload_json = ?')) {
@@ -400,6 +440,59 @@ class MockD1Database implements WorkerD1Database {
         }
         prev.updated_at = updated_at;
       }
+      return okResult();
+    }
+
+    // closing_pending_triggers
+    if (sql.startsWith('SELECT') && sql.includes('FROM closing_pending_triggers')) {
+      const rows = Array.from(this.tables.closing_pending_triggers.values())
+        .sort((a, b) => Number(a.queued_at || 0) - Number(b.queued_at || 0))
+        .slice(0, 20);
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.startsWith('INSERT INTO closing_pending_triggers')) {
+      let eid: string;
+      let reason: string;
+      let pending_markets_json = '[]';
+      let queued_at: number;
+      let updated_at: number;
+      if (sql.includes("'new_placed_leg_race'")) {
+        eid = String(bindings[0]);
+        reason = 'new_placed_leg_race';
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[1] || 0);
+        updated_at = Number(bindings[2] || 0);
+      } else if (sql.includes("'partial_missing_placed_markets'")) {
+        eid = String(bindings[0]);
+        reason = 'partial_missing_placed_markets';
+        pending_markets_json = String(bindings[1] || '[]');
+        queued_at = Number(bindings[2] || 0);
+        updated_at = Number(bindings[3] || 0);
+      } else if (sql.includes("'in_window_sync'")) {
+        eid = String(bindings[0]);
+        reason = 'in_window_sync';
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[1] || 0);
+        updated_at = Number(bindings[2] || 0);
+      } else {
+        eid = String(bindings[0]);
+        reason = String(bindings[1] || 'in_window_sync');
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[2] || 0);
+        updated_at = Number(bindings[3] || 0);
+      }
+      const prev = this.tables.closing_pending_triggers.get(eid);
+      this.tables.closing_pending_triggers.set(eid, {
+        eid,
+        reason,
+        pending_markets_json,
+        queued_at: prev ? Number(prev.queued_at || queued_at) : queued_at,
+        updated_at,
+      });
+      return okResult();
+    }
+    if (sql.startsWith('DELETE FROM closing_pending_triggers WHERE eid = ?')) {
+      this.tables.closing_pending_triggers.delete(String(bindings[0]));
       return okResult();
     }
 

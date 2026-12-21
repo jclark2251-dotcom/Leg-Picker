@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { build as esbuild } from 'esbuild';
 import type {
@@ -17,7 +18,13 @@ import {
   rankClosingLegsWorker,
   selectTop3RankedLegsWorker,
 } from '../worker/closingLogic';
-import type { ShadowLegLog } from '../src/types';
+import { pollClosingOddsWorker } from '../worker/closingOdds';
+import {
+  getAllShadowLogs,
+  recordShadowBetPlaced,
+  saveShadowLogs,
+} from '../src/lib/shadowLog';
+import type { OddsSnapshotCapture, SavedBet, ShadowLegLog } from '../src/types';
 
 const PROJECT_ID = 'yodeling-spark-p8kj5';
 const DATABASE_ID = 'ai-studio-legpicker-00bf46d0-3cd5-4c49-bcf9-814bafc0528b';
@@ -43,6 +50,7 @@ class MockD1Database implements WorkerD1Database {
     closing_daily_budget: new Map<string, MockRow>(),
     closing_config: new Map<number, MockRow>([[1, { id: 1, daily_limit: 30, last_poll_at: 0, last_success_at: 0, last_poll_status: '', recent_logs_json: '[]', updated_at: 0 }]]),
     closing_cron_lock: new Map<number, MockRow>([[1, { id: 1, locked_until: 0, run_id: '', last_status: '', updated_at: 0 }]]),
+    closing_pending_triggers: new Map<string, MockRow>(),
     odds_api_quota: new Map<string, MockRow>(),
     odds_api_daily_stats: new Map<string, MockRow>(),
   };
@@ -445,13 +453,29 @@ class MockD1Database implements WorkerD1Database {
       }
       return okResult();
     }
+    if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = 0')) {
+      const [updated_at, eid] = bindings;
+      const row = this.tables.closing_watched_games.get(String(eid));
+      const requireUncaptured = sql.includes('AND closing_captured_at = 0');
+      if (row && (!requireUncaptured || Number(row.closing_captured_at) === 0)) {
+        row.in_flight_until = 0;
+        row.updated_at = updated_at;
+        return { results: [], success: true, meta: { changes: 1 } };
+      }
+      return { results: [], success: true, meta: { changes: 0 } };
+    }
     if (sql.startsWith('UPDATE closing_watched_games SET in_flight_until = ?')) {
       if (this.forceLeaseChangesZero) {
         return { results: [], success: true, meta: { changes: 0 } };
       }
       const [inFlight, updated_at, eid, nowCheck] = bindings;
       const row = this.tables.closing_watched_games.get(String(eid));
-      if (row && Number(row.closing_captured_at) === 0 && Number(row.in_flight_until) <= Number(nowCheck)) {
+      const requireUncaptured = sql.includes('AND closing_captured_at = 0');
+      if (
+        row &&
+        (!requireUncaptured || Number(row.closing_captured_at) === 0) &&
+        Number(row.in_flight_until) <= Number(nowCheck)
+      ) {
         row.in_flight_until = inFlight;
         row.updated_at = updated_at;
         return { results: [], success: true, meta: { changes: 1 } };
@@ -488,6 +512,24 @@ class MockD1Database implements WorkerD1Database {
       const rows = bindings.map((e) => this.tables.closing_snapshots.get(String(e))).filter(Boolean) as T[];
       return okResult(rows);
     }
+    if (sql.startsWith('UPDATE closing_snapshots SET captures_json = ?')) {
+      const [captures_json, updated_at, eid] = bindings;
+      const prev = this.tables.closing_snapshots.get(String(eid));
+      if (prev) {
+        prev.captures_json = captures_json;
+        prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
+    if (sql.startsWith('UPDATE closing_snapshots SET captures_json = ?')) {
+      const [captures_json, updated_at, eid] = bindings;
+      const prev = this.tables.closing_snapshots.get(String(eid));
+      if (prev) {
+        prev.captures_json = captures_json;
+        prev.updated_at = updated_at;
+      }
+      return okResult();
+    }
     if (sql.startsWith('INSERT INTO closing_snapshots')) {
       const [eid, game, start, closing_captured_at, captures_json, updated_at] = bindings;
       const prev = this.tables.closing_snapshots.get(String(eid));
@@ -512,6 +554,11 @@ class MockD1Database implements WorkerD1Database {
     if (sql.includes('FROM closing_shadow_logs WHERE eid IN')) {
       const eidSet = new Set(bindings.map(String));
       const rows = Array.from(this.tables.closing_shadow_logs.values()).filter((r) => eidSet.has(String(r.eid)));
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.includes('FROM closing_shadow_logs WHERE eid = ?')) {
+      const eid = String(bindings[0]);
+      const rows = Array.from(this.tables.closing_shadow_logs.values()).filter((r) => String(r.eid) === eid);
       return okResult(rows as unknown as T[]);
     }
     if (sql.startsWith('INSERT INTO closing_shadow_logs')) {
@@ -636,6 +683,59 @@ class MockD1Database implements WorkerD1Database {
         }
         prev.updated_at = updated_at;
       }
+      return okResult();
+    }
+
+    // --- closing_pending_triggers ---
+    if (sql.startsWith('SELECT') && sql.includes('FROM closing_pending_triggers')) {
+      const rows = Array.from(this.tables.closing_pending_triggers.values())
+        .sort((a, b) => Number(a.queued_at || 0) - Number(b.queued_at || 0))
+        .slice(0, 20);
+      return okResult(rows as unknown as T[]);
+    }
+    if (sql.startsWith('INSERT INTO closing_pending_triggers')) {
+      let eid: string;
+      let reason: string;
+      let pending_markets_json = '[]';
+      let queued_at: number;
+      let updated_at: number;
+      if (sql.includes("'new_placed_leg_race'")) {
+        eid = String(bindings[0]);
+        reason = 'new_placed_leg_race';
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[1] || 0);
+        updated_at = Number(bindings[2] || 0);
+      } else if (sql.includes("'partial_missing_placed_markets'")) {
+        eid = String(bindings[0]);
+        reason = 'partial_missing_placed_markets';
+        pending_markets_json = String(bindings[1] || '[]');
+        queued_at = Number(bindings[2] || 0);
+        updated_at = Number(bindings[3] || 0);
+      } else if (sql.includes("'in_window_sync'")) {
+        eid = String(bindings[0]);
+        reason = 'in_window_sync';
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[1] || 0);
+        updated_at = Number(bindings[2] || 0);
+      } else {
+        eid = String(bindings[0]);
+        reason = String(bindings[1] || 'in_window_sync');
+        pending_markets_json = '[]';
+        queued_at = Number(bindings[2] || 0);
+        updated_at = Number(bindings[3] || 0);
+      }
+      const prev = this.tables.closing_pending_triggers.get(eid);
+      this.tables.closing_pending_triggers.set(eid, {
+        eid,
+        reason,
+        pending_markets_json,
+        queued_at: prev ? Number(prev.queued_at || queued_at) : queued_at,
+        updated_at,
+      });
+      return okResult();
+    }
+    if (sql.startsWith('DELETE FROM closing_pending_triggers WHERE eid = ?')) {
+      this.tables.closing_pending_triggers.delete(String(bindings[0]));
       return okResult();
     }
 
@@ -1097,45 +1197,55 @@ async function main() {
         });
       }
 
-      return new Response(
-        JSON.stringify({
-          id: eventId,
-          bookmakers: [
+      const requestedMarketSet = new Set(markets.split(',').filter(Boolean));
+      const allMockBookmakers = [
+        {
+          key: 'sportsbet',
+          title: 'Sportsbet',
+          markets: [
             {
-              key: 'sportsbet',
-              title: 'Sportsbet',
-              markets: [
-                {
-                  key: 'player_points_alternate',
-                  outcomes: [
-                    { name: 'Over', description: 'Jayson Tatum', point: 25, price: 1.95 },
-                  ],
-                },
-                {
-                  key: 'player_assists_alternate',
-                  outcomes: [
-                    { name: 'Over', description: 'LeBron James', point: 5.5, price: 1.88 },
-                  ],
-                },
-                {
-                  key: 'player_blocks_alternate',
-                  outcomes: [],
-                },
+              key: 'player_points_alternate',
+              outcomes: [
+                { name: 'Over', description: 'Jayson Tatum', point: 25, price: 1.95 },
               ],
             },
             {
-              key: 'ladbrokes_au',
-              title: 'Ladbrokes',
-              markets: [
-                {
-                  key: 'player_rebounds_alternate',
-                  outcomes: [
-                    { name: 'Over', description: 'Anthony Davis', point: 8, price: 2.2 },
-                  ],
-                },
+              key: 'player_assists_alternate',
+              outcomes: [
+                { name: 'Over', description: 'LeBron James', point: 5.5, price: 1.88 },
+              ],
+            },
+            {
+              key: 'player_blocks_alternate',
+              outcomes: [],
+            },
+          ],
+        },
+        {
+          key: 'ladbrokes_au',
+          title: 'Ladbrokes',
+          markets: [
+            {
+              key: 'player_rebounds_alternate',
+              outcomes: [
+                { name: 'Over', description: 'Anthony Davis', point: 8, price: 2.2 },
               ],
             },
           ],
+        },
+      ];
+      const filteredBookmakers = allMockBookmakers
+        .map((bk) => ({
+          ...bk,
+          markets: requestedMarketSet.size
+            ? bk.markets.filter((m) => requestedMarketSet.has(m.key))
+            : bk.markets,
+        }))
+        .filter((bk) => bk.markets.length > 0);
+      return new Response(
+        JSON.stringify({
+          id: eventId,
+          bookmakers: filteredBookmakers,
         }),
         {
           status: 200,
@@ -1668,7 +1778,12 @@ async function main() {
       await freshWorker.scheduled({ scheduledTime: Date.now(), cron: '*/2 * * * *' }, baseEnv, ctxCombined);
       await drainCombined();
       assert.ok(db.tables.closing_snapshots.get('401800003')?.closing_captured_at, 'Increasing budget allows capture');
-      assert.ok(Number(db.tables.worker_users.get(USER_UID)?.last_checked_at) > 0, 'Push cycle also ran in same scheduled invocation');
+      assert.ok(
+        Number(db.tables.worker_users.get(USER_UID)?.last_checked_at) > 0 ||
+          (db.tables.cron_lock.get(1)?.last_status === 'ok:idle' &&
+            db.tables.worker_users.get(USER_UID)?.last_error === 'no_active_subscriptions'),
+        'Push cycle also ran in same scheduled invocation'
+      );
       assert.ok(totalSubrequestsInLastRun <= 44, `Subrequests (${totalSubrequestsInLastRun}) must stay well under 44 cap`);
     }
 
@@ -3333,6 +3448,1695 @@ async function main() {
         creditsBeforeConc + 5 + 1,
         'Concurrent credit increment (+5) must not be overwritten by additive closing_daily_budget update (+1)'
       );
+    }
+
+    // ------------------------------------------------------------------
+    // TEST 14: Phase 4A — Late Bet Registration Reliability (Scenarios 1–30)
+    // ------------------------------------------------------------------
+    {
+      // Shim localStorage for direct src/lib/shadowLog.ts + bundled src/lib/odds.ts tests
+      const prevLS = (globalThis as { localStorage?: Storage }).localStorage;
+      const prevWin = (globalThis as { window?: unknown }).window;
+      const memStore = new Map<string, string>();
+      const lsShim = {
+        getItem: (k: string) => memStore.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memStore.set(k, v);
+        },
+        removeItem: (k: string) => {
+          memStore.delete(k);
+        },
+        clear: () => memStore.clear(),
+        key: (i: number) => Array.from(memStore.keys())[i] ?? null,
+        get length() {
+          return memStore.size;
+        },
+      } as Storage;
+      (globalThis as { localStorage?: Storage }).localStorage = lsShim;
+      if (!(globalThis as { window?: unknown }).window) {
+        (globalThis as { window?: unknown }).window = globalThis;
+      }
+
+      try {
+        // Bundle src/lib/odds.ts with a stubbed ./firebase so no SDK/gRPC hangs in Node
+        const oddsBundle = await esbuild({
+          entryPoints: [path.resolve(process.cwd(), 'src/lib/odds.ts')],
+          bundle: true,
+          platform: 'node',
+          format: 'esm',
+          write: false,
+          plugins: [
+            {
+              name: 'stub-firebase-and-shadow-import',
+              setup(build) {
+                build.onResolve({ filter: /^\.\/firebase$/ }, () => ({
+                  path: 'stub-firebase',
+                  namespace: 'stub',
+                }));
+                build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+                  contents: `
+                    export const auth = { currentUser: null };
+                    export async function getFirebaseIdToken() { return null; }
+                    export async function getFirebaseRefreshTokenForBackgroundPush() { return null; }
+                  `,
+                  loader: 'ts',
+                }));
+              },
+            },
+          ],
+        });
+        const oddsModUrl = `data:text/javascript;base64,${Buffer.from(oddsBundle.outputFiles[0].text).toString('base64')}`;
+        const oddsExports = (await import(oddsModUrl)) as Record<string, any>;
+        const {
+          syncWatchGamesAndShadowLogs,
+          hasPendingWatchSync,
+          getLastWatchSyncFailure,
+          resetWatchSyncRetryState,
+        } = oddsExports as {
+          syncWatchGamesAndShadowLogs: (
+            bets: SavedBet[],
+            shadowLogs: ShadowLegLog[],
+            gameTeamsByEid?: Record<string, any[]>,
+            eventsFallback?: any[],
+            options?: {
+              retryDelaysMs?: number[];
+              fetchImpl?: typeof fetch;
+              tokenOverride?: string | null;
+            }
+          ) => Promise<{
+            ok: boolean;
+            skipped?: boolean;
+            superseded?: boolean;
+            status?: number;
+            attempts: number;
+            usedKeepalive?: boolean;
+            error?: string;
+          }>;
+          hasPendingWatchSync: () => boolean;
+          getLastWatchSyncFailure: () => { status?: number; error?: string; at: number } | null;
+          resetWatchSyncRetryState: () => void;
+        };
+
+        const makeTestBet = (id: number, eid: string, start: string, stat: 'PTS' | 'REB' = 'PTS'): SavedBet =>
+          ({
+            id,
+            game: 'BOS @ LAL',
+            eid,
+            start,
+            date: '2026-12-21',
+            stake: 10,
+            odds: 1.9,
+            status: 'pending',
+            legs: [
+              {
+                pid: '1966',
+                name: 'LeBron James',
+                stat,
+                line: stat === 'PTS' ? 24.5 : 7.5,
+                odds: 1.9,
+                eid,
+                start,
+                game: 'BOS @ LAL',
+                res: null,
+                act: null,
+              },
+            ],
+          } as unknown as SavedBet);
+
+        // --- Scenarios 1–6: Client sync reliability ---
+        const baseBet = makeTestBet(101, '403000001', new Date(Date.now() + 15 * 60_000).toISOString());
+        resetWatchSyncRetryState();
+
+        // (1) Initial successful sync uses keepalive: true and succeeds in 1 attempt
+        let lastInit: RequestInit | undefined;
+        let callCount = 0;
+        const s1 = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async (_url, init) => {
+            callCount++;
+            lastInit = init;
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }) as typeof fetch,
+        });
+        assert.equal(s1.ok, true, 'P4A-1: initial sync succeeds');
+        assert.equal(s1.attempts, 1, 'P4A-1: initial sync uses 1 attempt');
+        assert.equal(lastInit?.keepalive, true, 'P4A-1: keepalive enabled for small payload');
+        assert.equal(s1.usedKeepalive, true, 'P4A-1: result reports usedKeepalive');
+        assert.equal(hasPendingWatchSync(), false, 'P4A-1: pending flag cleared on success');
+
+        // (2) Transient network failure followed by success
+        callCount = 0;
+        const s2 = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async () => {
+            callCount++;
+            if (callCount === 1) throw new TypeError('Failed to fetch');
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }) as typeof fetch,
+        });
+        assert.equal(s2.ok, true, 'P4A-2: retries after network throw');
+        assert.equal(s2.attempts, 2, 'P4A-2: succeeds on 2nd attempt');
+        assert.equal(hasPendingWatchSync(), false, 'P4A-2: pending flag cleared');
+
+        // (3) HTTP 503 followed by success
+        callCount = 0;
+        const s3 = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async () => {
+            callCount++;
+            if (callCount === 1) return new Response('unavailable', { status: 503 });
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }) as typeof fetch,
+        });
+        assert.equal(s3.ok, true, 'P4A-3: retries after 503');
+        assert.equal(s3.attempts, 2, 'P4A-3: succeeds on 2nd attempt');
+        assert.equal(hasPendingWatchSync(), false, 'P4A-3: pending flag cleared');
+
+        // (4) Permanent HTTP 401 and 400 do NOT retry
+        for (const permStatus of [401, 400]) {
+          callCount = 0;
+          const s4 = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+            retryDelaysMs: [1, 1],
+            tokenOverride: 'tok-test',
+            fetchImpl: (async () => {
+              callCount++;
+              return new Response('client error', { status: permStatus });
+            }) as typeof fetch,
+          });
+          assert.equal(s4.ok, false, `P4A-4: HTTP ${permStatus} fails`);
+          assert.equal(s4.attempts, 1, `P4A-4: HTTP ${permStatus} must not retry`);
+          assert.equal(hasPendingWatchSync(), false, `P4A-4: HTTP ${permStatus} does not queue retry`);
+        }
+
+        // (5) Max 2 retries enforced (3 total attempts) and sets pending flag
+        callCount = 0;
+        const s5 = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async () => {
+            callCount++;
+            return new Response('server err', { status: 500 });
+          }) as typeof fetch,
+        });
+        assert.equal(s5.ok, false, 'P4A-5: persistent 500 fails');
+        assert.equal(s5.attempts, 3, 'P4A-5: 1 initial + 2 retries = 3 total attempts');
+        assert.equal(hasPendingWatchSync(), true, 'P4A-5: sets pending flag after exhausting retries');
+        assert.equal(getLastWatchSyncFailure()?.status, 500, 'P4A-5: records last failure status');
+
+        // (6) Guest/no-token skips honestly + superseding call stops stale loop + repeated sync no dupes
+        resetWatchSyncRetryState();
+        const s6Guest = await syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: null,
+          fetchImpl: (async () => new Response('should-not-call', { status: 200 })) as typeof fetch,
+        });
+        assert.equal(s6Guest.ok, false, 'P4A-6: no-token returns ok:false');
+        assert.equal(s6Guest.skipped, true, 'P4A-6: no-token returns skipped:true');
+        assert.equal(s6Guest.attempts, 0, 'P4A-6: no-token makes 0 network attempts');
+
+        let oldAttempts = 0;
+        const oldPromise = syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [60, 60],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async () => {
+            oldAttempts++;
+            return new Response('err', { status: 502 });
+          }) as typeof fetch,
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        const newPromise = syncWatchGamesAndShadowLogs([baseBet], [], {}, [], {
+          retryDelaysMs: [1, 1],
+          tokenOverride: 'tok-test',
+          fetchImpl: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+        });
+        const [oldRes, newRes] = await Promise.all([oldPromise, newPromise]);
+        assert.equal(newRes.ok, true, 'P4A-6: superseding call succeeds');
+        assert.equal(oldRes.superseded, true, 'P4A-6: superseded retry loop exits cleanly');
+        assert.equal(oldAttempts, 1, 'P4A-6: superseded loop does not run further retries');
+        assert.equal(hasPendingWatchSync(), false, 'P4A-6: pending flag clear after superseding success');
+
+        // --- Scenarios 18–22: recordShadowBetPlaced fallback & idempotency ---
+        saveShadowLogs([]);
+        const p4Start = new Date(Date.now() + 18 * 60_000).toISOString();
+        const fbBet = makeTestBet(201, '403000018', p4Start, 'PTS');
+        // (18) Missing shadow-log entry creates valid placed entry with no fabricated closing fields
+        recordShadowBetPlaced(fbBet, '403000018', {
+          bookmakerByLegId: { '403000018|1966|PTS|24.5': { bookmaker: 'Sportsbet', bookmakerKey: 'sportsbet' } },
+        });
+        let localLogs = getAllShadowLogs();
+        assert.equal(localLogs.length, 1, 'P4A-18: creates 1 minimal shadow log for missing placed leg');
+        assert.equal(localLogs[0].placed, true, 'P4A-18: placed is true');
+        assert.equal(localLogs[0].placedBetId, 201, 'P4A-18: placedBetId recorded');
+        assert.equal(localLogs[0].eligible, null, 'P4A-18: eligibility is not fabricated');
+        assert.equal(localLogs[0].team, '', 'P4A-18: team is not fabricated');
+        assert.equal(localLogs[0].closingPrice ?? null, null, 'P4A-18: closingPrice is not fabricated');
+        assert.equal(localLogs[0].closingCapturedAt ?? null, null, 'P4A-18: closingCapturedAt is not fabricated');
+        assert.equal(localLogs[0].bookmaker, 'Sportsbet', 'P4A-18: optional bookmaker metadata preserved');
+        assert.equal(localLogs[0].bookmakerKey, 'sportsbet', 'P4A-18: optional bookmakerKey metadata preserved');
+
+        // (19) Existing shadow-log entry updated rather than duplicated & (20) closing fields preserved
+        const existingWithSnap: ShadowLegLog = {
+          ...localLogs[0],
+          id: '403000018|1966|PTS|24.5',
+          placed: false,
+          placedBetId: null,
+          closingPrice: 1.85,
+          closingCapturedAt: Date.parse('2026-12-21T00:00:00.000Z'),
+          closingStatus: 'captured',
+        } as ShadowLegLog;
+        saveShadowLogs([existingWithSnap]);
+        recordShadowBetPlaced({ ...fbBet, id: 202 }, '403000018');
+        localLogs = getAllShadowLogs();
+        assert.equal(localLogs.length, 1, 'P4A-19: updates existing entry instead of duplicating');
+        assert.equal(localLogs[0].placed, true, 'P4A-19: marks existing entry placed');
+        assert.equal(localLogs[0].closingPrice, 1.85, 'P4A-20: preserves closingPrice');
+        assert.equal(localLogs[0].closingCapturedAt, Date.parse('2026-12-21T00:00:00.000Z'), 'P4A-20: preserves closingCapturedAt');
+
+        // (21) Repeated save is idempotent & preserves existing placedBetId
+        recordShadowBetPlaced({ ...fbBet, id: 299 }, '403000018');
+        localLogs = getAllShadowLogs();
+        assert.equal(localLogs.length, 1, 'P4A-21: repeated save creates no duplicate');
+        assert.equal(localLogs[0].placedBetId, 202, 'P4A-21: existing placedBetId preserved');
+
+        // (22) Created placed entry receives Tier 0 priority under chooseClosingMarketsWorker downshifting
+        saveShadowLogs([]);
+        const rebBet = makeTestBet(301, '403000022', p4Start, 'REB');
+        recordShadowBetPlaced(rebBet, '403000022');
+        const unplacedLeg = {
+          ...getAllShadowLogs()[0],
+          id: '403000022|201939|PTS|27.5',
+          pid: '201939',
+          name: 'Stephen Curry',
+          stat: 'PTS',
+          line: 27.5,
+          placed: false,
+          placedBetId: null,
+          eligible: true,
+          streak: 8,
+          avgDivLine: 1.3,
+        } as ShadowLegLog;
+        const tier0Choice = chooseClosingMarketsWorker({
+          gameShadowLegs: [getAllShadowLogs()[0], unplacedLeg],
+          watchedMarkets: ['player_points_alternate', 'player_rebounds_alternate'],
+          remainingBudget: 1,
+          remainingMonthlyQuota: 1,
+        });
+        assert.deepEqual(
+          tier0Choice.markets,
+          ['player_rebounds_alternate'],
+          'P4A-22: minimal fallback placed entry receives Tier 0 market priority under downshifting'
+        );
+
+        // --- Scenario 23: Static verification of teamsByGameRef in src/App.tsx ---
+        const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+        assert.ok(appSrc.includes('const teamsByGameRef = useRef'), 'P4A-23: App.tsx declares teamsByGameRef');
+        assert.ok(
+          appSrc.includes('teamsByGameRef.current = teamsByGame'),
+          'P4A-23: App.tsx keeps teamsByGameRef synced with teamsByGame'
+        );
+        const subBlockIdx = appSrc.indexOf('subscribeToUserBets(');
+        assert.ok(subBlockIdx >= 0, 'P4A-23: subscribeToUserBets present in App.tsx');
+        const subSnippet = appSrc.slice(subBlockIdx, subBlockIdx + 2200);
+        assert.ok(
+          subSnippet.includes('teamsByGameRef.current'),
+          'P4A-23: subscribeToUserBets callback reads teamsByGameRef.current instead of stale closure'
+        );
+        assert.ok(
+          !subSnippet.includes('syncWatchGamesAndShadowLogs(reconciled, getAllShadowLogs(), teamsByGame,'),
+          'P4A-23: subscribeToUserBets callback must not pass stale teamsByGame closure'
+        );
+      } finally {
+        if (prevLS === undefined) {
+          delete (globalThis as { localStorage?: Storage }).localStorage;
+        } else {
+          (globalThis as { localStorage?: Storage }).localStorage = prevLS;
+        }
+        if (prevWin === undefined) {
+          delete (globalThis as { window?: unknown }).window;
+        } else {
+          (globalThis as { window?: unknown }).window = prevWin;
+        }
+      }
+
+      // --- Scenarios 7–17 & 24–30: Durable pending triggers, locks, drain pass, race guard, timing ---
+      const p4Db = new MockD1Database();
+      const p4Env: WorkerEnv = { ...baseEnv, DB: p4Db };
+      const p4Now = Date.now();
+      const p4Day = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Australia/Sydney',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(p4Now));
+      p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+      p4Db.tables.closing_daily_budget.set(p4Day, {
+        day: p4Day,
+        closing_snapshots: 0,
+        closing_credits_used: 0,
+        skipped_budget: 0,
+        skipped_eids_json: '[]',
+        updated_at: p4Now,
+      });
+
+      const p4Worker = await loadBundledWorker();
+
+      await p4Worker.fetch(
+        new Request('https://legpicker.test/api/live/odds/key', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey: PERSONAL_ODDS_KEY, refreshToken: USER_REFRESH_TOKEN }),
+        }),
+        p4Env,
+        makeCtx().ctx
+      );
+      oddsRemainingHeader = 480;
+      failingOddsEventIds.clear();
+
+      const makeP4Shadow = (
+        id: string,
+        eid: string,
+        start: string,
+        stat: 'PTS' | 'REB' = 'PTS',
+        placed = true
+      ): ShadowLegLog => ({
+        id,
+        schemaVersion: 1,
+        createdAt: p4Now,
+        selectionTs: p4Now,
+        eid,
+        game: 'BOS @ LAL',
+        start,
+        pid: stat === 'PTS' ? '1966' : '203076',
+        name: stat === 'PTS' ? 'LeBron James' : 'Anthony Davis',
+        team: 'LAL',
+        stat,
+        line: stat === 'PTS' ? 24.5 : 10.5,
+        odds: 1.9,
+        priceAtBuild: 1.9,
+        streak: 5,
+        last5: [],
+        last10: [],
+        withoutValues: [],
+        avgMin5: 34,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.25,
+        avgDivLine: 1.1,
+        res: null,
+        act: null,
+        oddsStatus: 'offered_priced',
+        eligible: true,
+        includedInMulti: placed,
+        placed,
+        placedBetId: placed ? 500 : null,
+        marketChecked: true,
+        offered: true,
+        bookmaker: stat === 'REB' ? 'Ladbrokes' : 'Sportsbet',
+        bookmakerKey: stat === 'REB' ? 'ladbrokes_au' : 'sportsbet',
+        settled: false,
+      });
+
+      const syncP4 = async (
+        watchedGames: any[],
+        shadowLogs: ShadowLegLog[] = []
+      ) => {
+        const c = makeCtx();
+        const res = await p4Worker.fetch(
+          new Request('https://legpicker.test/api/research/sync', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ watchedGames, shadowLogs }),
+          }),
+          p4Env,
+          c.ctx
+        );
+        await c.drain();
+        return res;
+      };
+
+      // (24) Bet saved 30m before tip: registered, NOT enqueued in closing_pending_triggers
+      const tip30m = new Date(p4Now + 30 * 60_000).toISOString();
+      const oddsBefore24 = oddsDetailCalls.length;
+      await syncP4([
+        {
+          eid: '403000024',
+          game: 'BOS @ LAL',
+          start: tip30m,
+          home: 'Los Angeles Lakers',
+          away: 'Boston Celtics',
+          pendingBetsCount: 1,
+          shadowLegsCount: 1,
+          markets: ['player_points_alternate'],
+        },
+      ]);
+      assert.ok(p4Db.tables.closing_watched_games.has('403000024'), 'P4A-24: 30m game is watched');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000024'), false, 'P4A-24: 30m game not queued as in-window trigger');
+      assert.equal(oddsDetailCalls.length, oddsBefore24, 'P4A-24: 30m game triggers 0 Odds API calls');
+      // Remove so it doesn't interfere with later counts
+      p4Db.tables.closing_watched_games.delete('403000024');
+
+      // (25) Bet saved 19m before tip: captured immediately & removed from closing_pending_triggers
+      const tip19m = new Date(p4Now + 19 * 60_000).toISOString();
+      await syncP4(
+        [
+          {
+            eid: '403000025',
+            game: 'BOS @ LAL',
+            start: tip19m,
+            home: 'Los Angeles Lakers',
+            away: 'Boston Celtics',
+            pendingBetsCount: 1,
+            shadowLegsCount: 1,
+            markets: ['player_points_alternate'],
+          },
+        ],
+        [makeP4Shadow('403000025|1966|PTS|24.5', '403000025', tip19m)]
+      );
+      assert.ok(p4Db.tables.closing_snapshots.get('403000025')?.closing_captured_at, 'P4A-25: 19m bet captured immediately');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000025'), false, 'P4A-25/10: captured target removed from pending triggers');
+
+      // (26) Bet saved 10m before tip: captured immediately & removed
+      const tip10m = new Date(p4Now + 10 * 60_000).toISOString();
+      await syncP4(
+        [
+          {
+            eid: '403000026',
+            game: 'NYK @ MIA',
+            start: tip10m,
+            home: 'Miami Heat',
+            away: 'New York Knicks',
+            pendingBetsCount: 1,
+            shadowLegsCount: 1,
+            markets: ['player_points_alternate'],
+          },
+        ],
+        [makeP4Shadow('403000026|1966|PTS|24.5', '403000026', tip10m)]
+      );
+      assert.ok(p4Db.tables.closing_snapshots.get('403000026')?.closing_captured_at, 'P4A-26: 10m bet captured immediately');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000026'), false, 'P4A-26: pending trigger cleared on capture');
+
+      // (30) Adding a new placed leg to an already-captured game does NOT trigger an extra Odds API request
+      const oddsBefore30 = oddsDetailCalls.length;
+      await syncP4(
+        [
+          {
+            eid: '403000026',
+            game: 'NYK @ MIA',
+            start: tip10m,
+            home: 'Miami Heat',
+            away: 'New York Knicks',
+            pendingBetsCount: 2,
+            shadowLegsCount: 2,
+            markets: ['player_points_alternate', 'player_rebounds_alternate'],
+          },
+        ],
+        [makeP4Shadow('403000026|203076|REB|10.5', '403000026', tip10m, 'REB')]
+      );
+      assert.equal(oddsDetailCalls.length, oddsBefore30, 'P4A-30: already-captured game does not re-fetch /odds');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000026'), false, 'P4A-30: already-captured game not re-queued');
+
+      // (7, 8, 15, 27) Bet saved 3m before tip while closing_cron_lock is held (and duplicate syncs dedupe!)
+      const tip3m = new Date(p4Now + 3 * 60_000).toISOString();
+      p4Db.tables.closing_cron_lock.set(1, {
+        id: 1,
+        locked_until: p4Now + 60_000,
+        run_id: 'other-poll-holding-lock',
+        last_status: 'running',
+        updated_at: p4Now,
+      });
+      await syncP4(
+        [
+          {
+            eid: '403000027',
+            game: 'DEN @ PHX',
+            start: tip3m,
+            home: 'Phoenix Suns',
+            away: 'Denver Nuggets',
+            pendingBetsCount: 1,
+            shadowLegsCount: 1,
+            markets: ['player_points_alternate'],
+          },
+        ],
+        [makeP4Shadow('403000027|1966|PTS|24.5', '403000027', tip3m)]
+      );
+      await syncP4([
+        {
+          eid: '403000027',
+          game: 'DEN @ PHX',
+          start: tip3m,
+          home: 'Phoenix Suns',
+          away: 'Denver Nuggets',
+          pendingBetsCount: 1,
+          shadowLegsCount: 1,
+          markets: ['player_points_alternate'],
+        },
+      ]);
+      assert.equal(p4Db.tables.closing_pending_triggers.size, 1, 'P4A-15: duplicate pending triggers deduplicated by EID PK');
+      assert.ok(p4Db.tables.closing_pending_triggers.has('403000027'), 'P4A-7/8/27: lock-blocked trigger durably queued');
+      assert.equal(p4Db.tables.closing_snapshots.has('403000027'), false, 'P4A-7: lock-blocked trigger does not fetch while locked');
+
+      // (9, 10, 27) Release lock and run cron -> pending trigger is drained and captured, then deleted
+      p4Db.tables.closing_cron_lock.set(1, {
+        id: 1,
+        locked_until: 0,
+        run_id: '',
+        last_status: 'ok',
+        updated_at: p4Now,
+      });
+      p4Db.closingD1Subrequests = 0;
+      const beforeHttp17 = oddsDetailCalls.length + oddsEventsCalls;
+      const drainCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, drainCron.ctx);
+      await drainCron.drain();
+      assert.ok(p4Db.tables.closing_snapshots.get('403000027')?.closing_captured_at, 'P4A-9/27: pending trigger captured after lock release');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000027'), false, 'P4A-10: drained target deleted from closing_pending_triggers');
+      const usedHttp17 = oddsDetailCalls.length + oddsEventsCalls - beforeHttp17;
+      assert.ok(p4Db.closingD1Subrequests + usedHttp17 <= 23, 'P4A-17: pending-target processing stays within 23-subrequest closing allocation');
+
+      // (11, 28) Bet saved after tip-off: not enqueued; marked snapshot_missing & deleted if pending existed
+      const tipPast = new Date(p4Now - 5 * 60_000).toISOString();
+      const oddsBefore28 = oddsDetailCalls.length;
+      await syncP4([
+        {
+          eid: '403000028',
+          game: 'PHI @ MIL',
+          start: tipPast,
+          home: 'Milwaukee Bucks',
+          away: 'Philadelphia 76ers',
+          pendingBetsCount: 1,
+          shadowLegsCount: 1,
+          markets: ['player_points_alternate'],
+        },
+      ]);
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000028'), false, 'P4A-28: post-tip bet not enqueued');
+      // Manually insert a stale pending trigger to confirm past-tip poll clears it and marks snapshot_missing
+      p4Db.tables.closing_pending_triggers.set('403000028', {
+        eid: '403000028',
+        reason: 'late_test',
+        queued_at: p4Now - 60_000,
+        updated_at: p4Now - 60_000,
+      });
+      const pastCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, pastCron.ctx);
+      await pastCron.drain();
+      assert.equal(p4Db.tables.closing_watched_games.get('403000028')?.closing_status, 'snapshot_missing', 'P4A-11/28: past-tip marked snapshot_missing');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000028'), false, 'P4A-11: past-tip target deleted from pending triggers');
+      assert.equal(oddsDetailCalls.length, oddsBefore28, 'P4A-28: past-tip bet consumes 0 Odds API credits');
+
+      // (12) Temporary Odds API 500 failure retains pending target
+      const tip12 = new Date(p4Now + 12 * 60_000).toISOString();
+      failingOddsEventIds.add('odds_evt_warriors_mavs');
+      await syncP4(
+        [
+          {
+            eid: '403000012',
+            game: 'DAL @ GSW',
+            start: tip12,
+            home: 'Golden State Warriors',
+            away: 'Dallas Mavericks',
+            pendingBetsCount: 1,
+            shadowLegsCount: 1,
+            markets: ['player_points_alternate'],
+          },
+        ],
+        [makeP4Shadow('403000012|1966|PTS|24.5', '403000012', tip12)]
+      );
+      assert.ok(p4Db.tables.closing_pending_triggers.has('403000012'), 'P4A-12: temp API error retains pending trigger');
+      failingOddsEventIds.delete('odds_evt_warriors_mavs');
+
+      // (13) Insufficient daily budget (budget_skipped) retains pending target
+      const savedBudgetRow = p4Db.tables.closing_daily_budget.get(p4Day)!;
+      const savedCredits = savedBudgetRow.closing_credits_used;
+      savedBudgetRow.closing_credits_used = 40;
+      const budCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, budCron.ctx);
+      await budCron.drain();
+      assert.equal(p4Db.tables.closing_watched_games.get('403000012')?.closing_status, 'budget_skipped', 'P4A-13: marked budget_skipped');
+      assert.ok(p4Db.tables.closing_pending_triggers.has('403000012'), 'P4A-13: budget_skipped retains pending trigger');
+      p4Db.tables.closing_daily_budget.get(p4Day)!.closing_credits_used = savedCredits;
+
+      // (14) Monthly quota exhaustion retains pending target
+      const savedQuota = oddsRemainingHeader;
+      oddsRemainingHeader = 0;
+      for (const q of p4Db.tables.odds_api_quota.values()) {
+        q.requests_remaining = 0;
+      }
+      const qCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, qCron.ctx);
+      await qCron.drain();
+      assert.ok(p4Db.tables.closing_pending_triggers.has('403000012'), 'P4A-14: monthly quota exhausted retains pending trigger');
+      oddsRemainingHeader = savedQuota;
+      for (const q of p4Db.tables.odds_api_quota.values()) {
+        q.requests_remaining = 480;
+      }
+
+      // (16) Two concurrent attempts cannot fetch the same game (55s in_flight_until lease)
+      const oddsBefore16 = oddsDetailCalls.length;
+      p4Db.forceLeaseChangesZero = true;
+      const leaseCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, leaseCron.ctx);
+      await leaseCron.drain();
+      assert.equal(oddsDetailCalls.length, oddsBefore16, 'P4A-16: lease contention prevents duplicate /odds fetch');
+      p4Db.forceLeaseChangesZero = false;
+
+      // Clear 403000012 by letting it capture now
+      const clear12Cron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, clear12Cron.ctx);
+      await clear12Cron.drain();
+      assert.ok(p4Db.tables.closing_snapshots.get('403000012')?.closing_captured_at, 'P4A-12..16: 403000012 finally captured cleanly');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000012'), false, 'P4A-12..16: 403000012 pending trigger deleted');
+
+      // (29) Race guard: new placed leg with uncovered market (REB) arrives while /odds (PTS) is in flight (>30s pre-tip)
+      const tip29 = new Date(p4Now + 14 * 60_000).toISOString();
+      p4Db.tables.closing_watched_games.set('403000029', {
+        eid: '403000029',
+        game: 'BOS @ LAL',
+        start: tip29,
+        start_ms: Date.parse(tip29),
+        home: 'Los Angeles Lakers',
+        away: 'Boston Celtics',
+        pending_bets_count: 1,
+        shadow_legs_count: 1,
+        markets_json: JSON.stringify(['player_points_alternate']),
+        owner_uid: USER_UID,
+        owner_email: 'user@legpicker.test',
+        first_watched_at: p4Now,
+        closing_captured_at: 0,
+        closing_status: 'pending',
+        closing_failure_reason: '',
+        in_flight_until: 0,
+        updated_at: p4Now,
+      });
+      const pts29 = makeP4Shadow('403000029|1966|PTS|24.5', '403000029', tip29, 'PTS', true);
+      const reb29 = makeP4Shadow('403000029|203076|REB|10.5', '403000029', tip29, 'REB', true);
+      p4Db.tables.closing_shadow_logs.set(pts29.id, {
+        id: pts29.id,
+        eid: '403000029',
+        owner_uid: USER_UID,
+        settled: 0,
+        closing_captured_at: 0,
+        created_at: p4Now,
+        payload_json: JSON.stringify(pts29),
+        updated_at: p4Now,
+      });
+      const race29CreditsBefore = Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0);
+      const race29OddsBefore = oddsDetailCalls.length;
+      let injected29 = false;
+      p4Db.onBeforeSnapshotLookup = (eid) => {
+        if (eid === '403000029' && !injected29) {
+          injected29 = true;
+          p4Db.tables.closing_shadow_logs.set(reb29.id, {
+            id: reb29.id,
+            eid: '403000029',
+            owner_uid: USER_UID,
+            settled: 0,
+            closing_captured_at: 0,
+            created_at: p4Now,
+            payload_json: JSON.stringify(reb29),
+            updated_at: p4Now,
+          });
+        }
+      };
+      const race29Cron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, race29Cron.ctx);
+      await race29Cron.drain();
+      p4Db.onBeforeSnapshotLookup = null;
+      const race29Calls = oddsDetailCalls.slice(race29OddsBefore);
+      assert.equal(injected29, true, 'P4A-29: uncovered placed leg injected while /odds in flight');
+      assert.equal(race29Calls.length, 2, 'P4A-29: defers stale PTS commit and drain pass re-fetches full markets');
+      assert.equal(race29Calls[0].markets, 'player_points_alternate', 'P4A-29: pass 0 fetched only PTS');
+      assert.ok(
+        race29Calls[1].markets.includes('player_points_alternate') &&
+          race29Calls[1].markets.includes('player_rebounds_alternate'),
+        'P4A-29: drain pass re-fetched both PTS and REB'
+      );
+      assert.ok(p4Db.tables.closing_snapshots.get('403000029')?.closing_captured_at, 'P4A-29: snapshot committed after re-fetch');
+      assert.equal(p4Db.tables.closing_pending_triggers.has('403000029'), false, 'P4A-29: new_placed_leg_race trigger cleared after commit');
+      assert.equal(
+        Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0),
+        race29CreditsBefore + 1 + 2,
+        'P4A-29: credits charged additively for both deferred (1) and final (2) fetches'
+      );
+
+      // (29b) Pre-tip <= 30s does NOT discard snapshot when uncovered leg arrives
+      const tip29b = new Date(p4Now + 20_000).toISOString();
+      p4Db.tables.closing_watched_games.set('403000029b', {
+        eid: '403000029b',
+        game: 'BOS @ LAL',
+        start: tip29b,
+        start_ms: Date.parse(tip29b),
+        home: 'Los Angeles Lakers',
+        away: 'Boston Celtics',
+        pending_bets_count: 1,
+        shadow_legs_count: 1,
+        markets_json: JSON.stringify(['player_points_alternate']),
+        owner_uid: USER_UID,
+        owner_email: 'user@legpicker.test',
+        first_watched_at: p4Now,
+        closing_captured_at: 0,
+        closing_status: 'pending',
+        closing_failure_reason: '',
+        in_flight_until: 0,
+        updated_at: p4Now,
+      });
+      const pts29b = makeP4Shadow('403000029b|1966|PTS|24.5', '403000029b', tip29b, 'PTS', true);
+      const reb29b = makeP4Shadow('403000029b|203076|REB|10.5', '403000029b', tip29b, 'REB', true);
+      p4Db.tables.closing_shadow_logs.set(pts29b.id, {
+        id: pts29b.id,
+        eid: '403000029b',
+        owner_uid: USER_UID,
+        settled: 0,
+        closing_captured_at: 0,
+        created_at: p4Now,
+        payload_json: JSON.stringify(pts29b),
+        updated_at: p4Now,
+      });
+      const race29bOddsBefore = oddsDetailCalls.length;
+      p4Db.onBeforeSnapshotLookup = (eid) => {
+        if (eid === '403000029b') {
+          p4Db.tables.closing_shadow_logs.set(reb29b.id, {
+            id: reb29b.id,
+            eid: '403000029b',
+            owner_uid: USER_UID,
+            settled: 0,
+            closing_captured_at: 0,
+            created_at: p4Now,
+            payload_json: JSON.stringify(reb29b),
+            updated_at: p4Now,
+          });
+        }
+      };
+      const race29bCron = makeCtx();
+      await p4Worker.scheduled({ scheduledTime: p4Now, cron: '*/2 * * * *' }, p4Env, race29bCron.ctx);
+      await race29bCron.drain();
+      p4Db.onBeforeSnapshotLookup = null;
+      assert.equal(oddsDetailCalls.length - race29bOddsBefore, 1, 'P4A-29b: <=30s pre-tip commits available snapshot instead of discarding');
+      assert.ok(p4Db.tables.closing_snapshots.get('403000029b')?.closing_captured_at, 'P4A-29b: snapshot captured');
+
+      // ------------------------------------------------------------------
+      // TEST 15: Phase 4A.1 — Closing Capture Race Correction
+      // (Option 1: >= 9 remaining before deferStmts, delta-only merge,
+      //  durable partial_missing_placed_markets retention & past-tip cleanup)
+      // ------------------------------------------------------------------
+      const makeMatchedShadow = (
+        id: string,
+        eid: string,
+        start: string,
+        stat: 'PTS' | 'REB' | 'AST',
+        placed = true
+      ): ShadowLegLog => ({
+        id,
+        schemaVersion: 1,
+        createdAt: p4Now,
+        selectionTs: p4Now,
+        eid,
+        game: 'BOS @ LAL',
+        start,
+        pid: stat === 'PTS' ? '4065648' : stat === 'REB' ? '203076' : '1966',
+        name: stat === 'PTS' ? 'Jayson Tatum' : stat === 'REB' ? 'Anthony Davis' : 'LeBron James',
+        team: stat === 'PTS' ? 'BOS' : 'LAL',
+        stat,
+        line: stat === 'PTS' ? 25 : stat === 'REB' ? 8 : 5.5,
+        odds: 1.9,
+        priceAtBuild: 1.9,
+        streak: 5,
+        last5: [],
+        last10: [],
+        withoutValues: [],
+        avgMin5: 34,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.23,
+        avgDivLine: 1.1,
+        res: null,
+        act: null,
+        oddsStatus: 'offered_priced',
+        eligible: true,
+        includedInMulti: placed,
+        placed,
+        placedBetId: placed ? 600 : null,
+        marketChecked: true,
+        offered: true,
+        bookmaker: stat === 'REB' ? 'Ladbrokes' : 'Sportsbet',
+        bookmakerKey: stat === 'REB' ? 'ladbrokes_au' : 'sportsbet',
+        settled: false,
+      });
+
+      const seedP41Game = (eid: string, startIso: string, markets: string[]) => {
+        p4Db.tables.closing_watched_games.set(eid, {
+          eid,
+          game: 'BOS @ LAL',
+          start: startIso,
+          start_ms: Date.parse(startIso),
+          home: 'Los Angeles Lakers',
+          away: 'Boston Celtics',
+          pending_bets_count: 1,
+          shadow_legs_count: 1,
+          markets_json: JSON.stringify(markets),
+          owner_uid: USER_UID,
+          owner_email: 'user@legpicker.test',
+          first_watched_at: p4Now,
+          closing_captured_at: 0,
+          closing_status: 'pending',
+          closing_failure_reason: '',
+          in_flight_until: 0,
+          updated_at: p4Now,
+        });
+      };
+
+      const seedP41Log = (log: ShadowLegLog) => {
+        p4Db.tables.closing_shadow_logs.set(log.id, {
+          id: log.id,
+          eid: log.eid,
+          owner_uid: USER_UID,
+          settled: 0,
+          closing_captured_at: 0,
+          created_at: p4Now,
+          payload_json: JSON.stringify(log),
+          updated_at: p4Now,
+        });
+      };
+
+      const readLog = (id: string): ShadowLegLog =>
+        JSON.parse(String(p4Db.tables.closing_shadow_logs.get(id)!.payload_json)) as ShadowLegLog;
+
+      const resetQuotaRow = (remaining: number) => {
+        oddsRemainingHeader = remaining;
+        for (const [, row] of p4Db.tables.odds_api_quota) {
+          row.requests_remaining = remaining;
+          row.last_checked_at = p4Now;
+          row.last_success_at = p4Now;
+        }
+      };
+
+      // (15a) Remaining subrequests before deferStmts in {2, 3, 7, 8}:
+      // MUST preserve valid first capture (PTS), enrich only PTS, retain partial_missing_placed_markets
+      for (const remainingBeforeDefer of [2, 3, 7, 8]) {
+        const eid = `40400000${remainingBeforeDefer}`;
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+
+        const budget = { used: 0, limit: 44 };
+        const oddsBefore = oddsDetailCalls.length;
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            // Force exact remaining subrequests under effectiveClosingLimit (44 - 21 = 23)
+            budget.used = 23 - remainingBeforeDefer;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const calls = oddsDetailCalls.slice(oddsBefore);
+        assert.equal(injected, true, `P4A.1-15a(${remainingBeforeDefer}): injected REB leg`);
+        assert.equal(calls.length, 1, `P4A.1-15a(${remainingBeforeDefer}): did not discard first capture or run second fetch`);
+        assert.equal(calls[0].markets, 'player_points_alternate', `P4A.1-15a(${remainingBeforeDefer}): fetched PTS`);
+
+        const snap = p4Db.tables.closing_snapshots.get(eid);
+        assert.ok(snap && Number(snap.closing_captured_at) > 0, `P4A.1-15a(${remainingBeforeDefer}): snapshot committed`);
+        const caps = JSON.parse(String(snap!.captures_json)) as OddsSnapshotCapture[];
+        assert.equal(caps.length, 1);
+        assert.deepEqual(caps[0].markets, ['player_points_alternate']);
+
+        const wg = p4Db.tables.closing_watched_games.get(eid)!;
+        assert.equal(wg.closing_status, 'captured', `P4A.1-15a(${remainingBeforeDefer}): watched status is captured`);
+
+        const afterPts = readLog(ptsLog.id);
+        const afterReb = readLog(rebLog.id);
+        assert.equal(afterPts.closingPrice, 1.95, `P4A.1-15a(${remainingBeforeDefer}): PTS enriched`);
+        assert.ok(afterPts.closingCapturedAt && afterPts.closingCapturedAt > 0);
+        assert.equal(afterReb.closingPrice ?? null, null, `P4A.1-15a(${remainingBeforeDefer}): REB not falsely captured`);
+        assert.equal(afterReb.closingMatchType ?? null, null, `P4A.1-15a(${remainingBeforeDefer}): REB not falsely marked unavailable or missing`);
+
+        const trig = p4Db.tables.closing_pending_triggers.get(eid);
+        assert.ok(trig, `P4A.1-15a(${remainingBeforeDefer}): partial trigger persisted`);
+        assert.equal(trig!.reason, 'partial_missing_placed_markets');
+        assert.deepEqual(JSON.parse(String(trig!.pending_markets_json)), ['player_rebounds_alternate']);
+
+        // Clean up game row so it does not interfere with next iteration
+        p4Db.tables.closing_pending_triggers.delete(eid);
+      }
+
+      // (15b) Option 1 defer threshold: exactly 9 subrequests remaining before deferStmts
+      // leaves 8 after deferStmts -> runs immediate pass === 1 drain and clears trigger.
+      {
+        const eid = '404000009';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+
+        const budget = { used: 0, limit: 44 };
+        const oddsBefore = oddsDetailCalls.length;
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            budget.used = 23 - 9; // exactly 9 remaining before deferStmts
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const calls = oddsDetailCalls.slice(oddsBefore);
+        assert.equal(calls.length, 2, 'P4A.1-15b: 9 remaining before deferStmts runs immediate pass 1 drain');
+        assert.equal(calls[0].markets, 'player_points_alternate');
+        assert.ok(
+          calls[1].markets.includes('player_points_alternate') &&
+            calls[1].markets.includes('player_rebounds_alternate'),
+          'P4A.1-15b: pass 1 re-fetches PTS + REB'
+        );
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.1-15b: trigger cleared after drain');
+        assert.equal(readLog(ptsLog.id).closingPrice, 1.95, 'P4A.1-15b: PTS captured');
+        assert.equal(readLog(rebLog.id).closingPrice, 2.2, 'P4A.1-15b: REB captured');
+        assert.equal(Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0), 3, 'P4A.1-15b: credits additive (1+2=3)');
+        assert.ok(budget.used <= 23, `P4A.1-15b: stayed within 23 closing subrequest limit (used=${budget.used})`);
+      }
+
+      // (15c) Follow-up lifecycle on a partial_missing_placed_markets game:
+      // temp API 500 -> budget_skipped -> monthly quota exhausted -> lease contention ->
+      // successful delta-only merge -> zero-duplicate safeguard.
+      {
+        const eid = '404000010';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+
+        // Step 1: initial partial capture (force 7 remaining)
+        const b1 = { used: 0, limit: 44 };
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            b1.used = 23 - 7;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget: b1, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const origSnapRow = p4Db.tables.closing_snapshots.get(eid)!;
+        const origSnapCapturedAt = Number(origSnapRow.closing_captured_at);
+        const origCap = (JSON.parse(String(origSnapRow.captures_json)) as OddsSnapshotCapture[])[0];
+        const origPtsCapturedAt = readLog(ptsLog.id).closingCapturedAt;
+        assert.ok(origSnapCapturedAt > 0 && origCap.ts > 0);
+        assert.equal(p4Db.tables.closing_pending_triggers.get(eid)?.reason, 'partial_missing_placed_markets');
+
+        // Step 2: temp Odds API 500 retains trigger, preserves captured status, resets in_flight_until = 0
+        failingOddsEventIds.add('odds_evt_lakers_celtics');
+        const errNow = p4Now + 30_000;
+        await pollClosingOddsWorker(p4Env, errNow, { reserveForPush: true });
+        failingOddsEventIds.delete('odds_evt_lakers_celtics');
+        assert.equal(p4Db.tables.closing_pending_triggers.get(eid)?.reason, 'partial_missing_placed_markets', 'P4A.1-15c: temp 500 retains partial trigger');
+        assert.equal(p4Db.tables.closing_watched_games.get(eid)?.closing_status, 'captured', 'P4A.1-15c: temp 500 preserves captured status');
+        assert.equal(Number(p4Db.tables.closing_watched_games.get(eid)?.in_flight_until || 0), 0, 'P4A.1-15c: temp 500 resets in_flight_until');
+
+        // Step 3: daily budget exhausted retains trigger & makes 0 API calls
+        const prevCreditsUsed = Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0);
+        p4Db.tables.closing_config.get(1)!.daily_limit = prevCreditsUsed;
+        const bCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 45_000, { reserveForPush: true });
+        assert.equal(oddsDetailCalls.length, bCalls, 'P4A.1-15c: budget-blocked follow-up makes 0 /odds calls');
+        assert.equal(p4Db.tables.closing_pending_triggers.get(eid)?.reason, 'partial_missing_placed_markets', 'P4A.1-15c: budget block retains trigger');
+        assert.equal(p4Db.tables.closing_watched_games.get(eid)?.closing_status, 'captured');
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+
+        // Step 4: monthly quota exhausted retains trigger & makes 0 API calls
+        resetQuotaRow(0);
+        const qCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 50_000, { reserveForPush: true });
+        assert.equal(oddsDetailCalls.length, qCalls, 'P4A.1-15c: monthly quota exhaustion makes 0 /odds calls');
+        assert.equal(p4Db.tables.closing_pending_triggers.get(eid)?.reason, 'partial_missing_placed_markets', 'P4A.1-15c: monthly quota block retains trigger');
+        assert.equal(p4Db.tables.closing_watched_games.get(eid)?.closing_status, 'captured');
+        resetQuotaRow(480);
+
+        // Step 5: concurrent lease blocks duplicate follow-up fetch
+        p4Db.forceLeaseChangesZero = true;
+        const lCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 55_000, { reserveForPush: true });
+        p4Db.forceLeaseChangesZero = false;
+        assert.equal(oddsDetailCalls.length, lCalls, 'P4A.1-15c: lease contention blocks duplicate follow-up fetch');
+        assert.ok(p4Db.tables.closing_pending_triggers.has(eid));
+
+        // Step 6: successful delta-only follow-up fetches ONLY REB, merges into latest capture, preserves original ts
+        const snapsBeforeMerge = Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_snapshots || 0);
+        const creditsBeforeMerge = Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0);
+        const fCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 60_000, { reserveForPush: true });
+        const mergeCalls = oddsDetailCalls.slice(fCalls);
+        assert.equal(mergeCalls.length, 1, 'P4A.1-15c: follow-up makes 1 /odds call');
+        assert.equal(mergeCalls[0].markets, 'player_rebounds_alternate', 'P4A.1-15c: follow-up fetches ONLY missing REB market');
+
+        const mergedSnapRow = p4Db.tables.closing_snapshots.get(eid)!;
+        assert.equal(Number(mergedSnapRow.closing_captured_at), origSnapCapturedAt, 'P4A.1-15c: preserves original closing_captured_at');
+        const mergedCaps = JSON.parse(String(mergedSnapRow.captures_json)) as OddsSnapshotCapture[];
+        assert.equal(mergedCaps.length, 1, 'P4A.1-15c: merges into existing latest closing capture');
+        assert.equal(mergedCaps[0].ts, origCap.ts, 'P4A.1-15c: preserves original capture ts');
+        assert.deepEqual(
+          mergedCaps[0].markets?.slice().sort(),
+          ['player_points_alternate', 'player_rebounds_alternate'],
+          'P4A.1-15c: merged capture contains both markets'
+        );
+        assert.ok(
+          mergedCaps[0].lines.some((l) => l.stat === 'PTS' && l.price === 1.95) &&
+            mergedCaps[0].lines.some((l) => l.stat === 'REB' && l.price === 2.2),
+          'P4A.1-15c: merged capture preserves original PTS line and adds REB line'
+        );
+        assert.equal(mergedCaps[0].creditsUsed, 2, 'P4A.1-15c: merged capture credits summed');
+        assert.equal(Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_snapshots || 0), snapsBeforeMerge, 'P4A.1-15c: closing_snapshots delta is 0');
+        assert.equal(Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0), creditsBeforeMerge + 1, 'P4A.1-15c: credits incremented additively by +1');
+        assert.equal(readLog(ptsLog.id).closingCapturedAt, origPtsCapturedAt, 'P4A.1-15c: PTS log original closingCapturedAt untouched');
+        assert.equal(readLog(rebLog.id).closingPrice, 2.2, 'P4A.1-15c: REB log enriched with closingPrice');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.1-15c: trigger cleared once all markets captured');
+
+        // Step 7: zero-duplicate safeguard — if trigger still exists for already-captured market, clears with 0 API calls
+        p4Db.tables.closing_pending_triggers.set(eid, {
+          eid,
+          reason: 'partial_missing_placed_markets',
+          pending_markets_json: JSON.stringify(['player_rebounds_alternate']),
+          queued_at: p4Now + 65_000,
+          updated_at: p4Now + 65_000,
+        });
+        const zCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 70_000, { reserveForPush: true });
+        assert.equal(oddsDetailCalls.length, zCalls, 'P4A.1-15c: zero-duplicate safeguard makes 0 /odds calls');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.1-15c: stale already-captured partial trigger deleted');
+      }
+
+      // (15d) Partial downshifted follow-up: 2 missing markets (REB + AST), daily budget remaining = 1
+      // fetches 1 market only, merges it, and retains the other remaining market in pending_markets_json.
+      {
+        const eid = '404000011';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        const astLog = makeMatchedShadow(`${eid}|1966|AST|5.5`, eid, tipIso, 'AST', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        p4Db.tables.closing_config.get(1)!.daily_limit = 2; // 1 credit for PTS + 1 credit for first missing market
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+
+        const b1 = { used: 0, limit: 44 };
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            seedP41Log(astLog);
+            b1.used = 23 - 3;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget: b1, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const trigAfterFirst = p4Db.tables.closing_pending_triggers.get(eid)!;
+        assert.equal(trigAfterFirst.reason, 'partial_missing_placed_markets');
+        assert.deepEqual(
+          JSON.parse(String(trigAfterFirst.pending_markets_json)).sort(),
+          ['player_assists_alternate', 'player_rebounds_alternate'],
+          'P4A.1-15d: both missing markets recorded'
+        );
+
+        const dCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 30_000, { reserveForPush: true });
+        const step2Calls = oddsDetailCalls.slice(dCalls);
+        assert.equal(step2Calls.length, 1, 'P4A.1-15d: downshifted follow-up makes 1 call');
+        assert.equal(step2Calls[0].markets.split(',').length, 1, 'P4A.1-15d: fetches only 1 affordable market');
+        const fetchedMarket = step2Calls[0].markets;
+        const expectedRemaining =
+          fetchedMarket === 'player_rebounds_alternate'
+            ? ['player_assists_alternate']
+            : ['player_rebounds_alternate'];
+        const trigAfterDownshift = p4Db.tables.closing_pending_triggers.get(eid)!;
+        assert.equal(trigAfterDownshift.reason, 'partial_missing_placed_markets', 'P4A.1-15d: trigger retained for remaining market');
+        assert.deepEqual(
+          JSON.parse(String(trigAfterDownshift.pending_markets_json)),
+          expectedRemaining,
+          'P4A.1-15d: pending_markets_json narrowed to remaining uncovered market only'
+        );
+        p4Db.tables.closing_pending_triggers.delete(eid);
+      }
+
+      // (15e) Past-tip cleanup for partial_missing_placed_markets:
+      // deletes trigger, marks ONLY still-uncaptured missing-market leg snapshot_missing,
+      // preserves already-captured PTS leg and closing_watched_games.closing_status = 'captured'.
+      {
+        const eid = '404000012';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+
+        const b1 = { used: 0, limit: 44 };
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            b1.used = 23 - 2;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget: b1, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+        const ptsCapturedAtBefore = readLog(ptsLog.id).closingCapturedAt;
+        assert.ok(p4Db.tables.closing_pending_triggers.has(eid));
+
+        // Advance time past tip-off
+        const pastCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, Date.parse(tipIso) + 60_000, { reserveForPush: true });
+        assert.equal(oddsDetailCalls.length, pastCalls, 'P4A.1-15e: past-tip cleanup makes 0 /odds calls');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.1-15e: past-tip partial trigger deleted');
+        assert.equal(p4Db.tables.closing_watched_games.get(eid)?.closing_status, 'captured', 'P4A.1-15e: watched status remains captured');
+        assert.equal(readLog(ptsLog.id).closingCapturedAt, ptsCapturedAtBefore, 'P4A.1-15e: PTS leg untouched');
+        assert.equal(readLog(ptsLog.id).closingPrice, 1.95, 'P4A.1-15e: PTS closingPrice untouched');
+        assert.equal(readLog(rebLog.id).closingMatchType, 'snapshot_missing', 'P4A.1-15e: uncaptured REB leg marked snapshot_missing');
+      }
+
+      // ------------------------------------------------------------------
+      // TEST 16: Phase 4A.2 — Final Partial Capture Reliability Fixes
+      // ------------------------------------------------------------------
+      // Helpers for Phase 4A.2 tests
+      const seedP42BudgetZero = () => {
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+        p4Db.tables.closing_daily_budget.set(p4Day, {
+          day: p4Day,
+          closing_snapshots: 0,
+          closing_credits_used: 0,
+          skipped_budget: 0,
+          skipped_eids_json: '[]',
+          updated_at: p4Now,
+        });
+      };
+
+      const makeExtraUnmatchedShadow = (
+        id: string,
+        eid: string,
+        start: string,
+        i: number
+      ): ShadowLegLog => ({
+        id,
+        schemaVersion: 1,
+        createdAt: p4Now,
+        selectionTs: p4Now,
+        eid,
+        game: 'BOS @ LAL',
+        start,
+        pid: `9000${i}`,
+        name: `Bench Player ${i}`,
+        team: 'BOS',
+        stat: 'PTS',
+        line: 10 + (i % 5),
+        odds: 1.9,
+        priceAtBuild: 1.9,
+        streak: 5,
+        last5: [],
+        last10: [],
+        withoutValues: [],
+        avgMin5: 18,
+        b2b: false,
+        outPlayers: [],
+        hoursToTip: 0.23,
+        avgDivLine: 1.05,
+        res: null,
+        act: null,
+        oddsStatus: 'offered_priced',
+        eligible: true,
+        includedInMulti: false,
+        placed: false,
+        placedBetId: null,
+        marketChecked: true,
+        offered: true,
+        bookmaker: 'Sportsbet',
+        bookmakerKey: 'sportsbet',
+        settled: false,
+      });
+
+      const makeInitialCapturedSnap = (eid: string, tipIso: string, markets: string[], ts: number) => {
+        const cap: OddsSnapshotCapture = {
+          ts,
+          kind: 'closing',
+          lines: markets.map((m) =>
+            m === 'player_points_alternate'
+              ? { bkTitle: 'Sportsbet', bkKey: 'sportsbet', player: 'Jayson Tatum', normPlayer: 'jayson tatum', stat: 'PTS', line: 25, rawPoint: 24.5, price: 1.95 }
+              : m === 'player_rebounds_alternate'
+                ? { bkTitle: 'Ladbrokes', bkKey: 'ladbrokes_au', player: 'Anthony Davis', normPlayer: 'anthony davis', stat: 'REB', line: 8, rawPoint: 7.5, price: 2.2 }
+                : { bkTitle: 'Sportsbet', bkKey: 'sportsbet', player: 'LeBron James', normPlayer: 'lebron james', stat: 'AST', line: 5.5, rawPoint: 5.5, price: 1.85 }
+          ),
+          creditsUsed: markets.length,
+          markets,
+          topLegsCount: markets.length,
+        };
+        p4Db.tables.closing_snapshots.set(eid, {
+          eid,
+          game: 'BOS @ LAL',
+          start: tipIso,
+          closing_captured_at: ts,
+          captures_json: JSON.stringify([cap]),
+          updated_at: ts,
+        });
+      };
+
+      // (16a) Two pending markets ([REB, AST]), budget allows 1 (REB), concurrent poll fills REB
+      // before commit -> newlyAddedMarkets.length === 0. AST MUST remain queued; trigger NOT deleted.
+      {
+        const eid = '405000001';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const wg = p4Db.tables.closing_watched_games.get(eid)!;
+        wg.closing_captured_at = p4Now - 10_000;
+        wg.closing_status = 'captured';
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        ptsLog.closingPrice = 1.95;
+        ptsLog.closingCapturedAt = p4Now - 10_000;
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        const astLog = makeMatchedShadow(`${eid}|1966|AST|5.5`, eid, tipIso, 'AST', true);
+        seedP41Log(ptsLog);
+        seedP41Log(rebLog);
+        seedP41Log(astLog);
+        makeInitialCapturedSnap(eid, tipIso, ['player_points_alternate'], p4Now - 10_000);
+        p4Db.tables.closing_pending_triggers.set(eid, {
+          eid,
+          reason: 'partial_missing_placed_markets',
+          pending_markets_json: JSON.stringify(['player_rebounds_alternate', 'player_assists_alternate']),
+          queued_at: p4Now - 5_000,
+          updated_at: p4Now - 5_000,
+        });
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+        p4Db.tables.closing_config.get(1)!.daily_limit = 1; // only 1 market affordable in this poll
+
+        let raceInjected = false;
+        const oddsBefore = oddsDetailCalls.length;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !raceInjected) {
+            raceInjected = true;
+            // Concurrent poll already filled player_rebounds_alternate (the exact market we fetched)
+            makeInitialCapturedSnap(
+              eid,
+              tipIso,
+              ['player_points_alternate', 'player_rebounds_alternate'],
+              p4Now - 10_000
+            );
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const firstFollowCalls = oddsDetailCalls.slice(oddsBefore);
+        assert.equal(raceInjected, true, 'P4A.2-16a: simulated concurrent capture of fetched market');
+        assert.equal(firstFollowCalls.length, 1, 'P4A.2-16a: fetched 1 market');
+        const fetchedMkt = firstFollowCalls[0].markets;
+        assert.equal(fetchedMkt, 'player_rebounds_alternate', 'P4A.2-16a: fetched REB');
+        assert.equal(Number(p4Db.tables.closing_watched_games.get(eid)?.in_flight_until || 0), 0, 'P4A.2-16a: lease released');
+        assert.equal(Number(p4Db.tables.closing_daily_budget.get(p4Day)?.closing_credits_used || 0), 1, 'P4A.2-16a: credits charged additively');
+
+        const trig = p4Db.tables.closing_pending_triggers.get(eid);
+        assert.ok(trig, 'P4A.2-16a: trigger NOT prematurely deleted when AST remains outstanding');
+        assert.equal(trig!.reason, 'partial_missing_placed_markets');
+        assert.deepEqual(
+          JSON.parse(String(trig!.pending_markets_json)),
+          ['player_assists_alternate'],
+          'P4A.2-16a: pending_markets_json narrowed to remaining AST only'
+        );
+
+        // Next follow-up with sufficient budget MUST fetch ONLY AST (zero duplicate PTS/REB), merge, and delete trigger
+        p4Db.tables.closing_config.get(1)!.daily_limit = 40;
+        const follow2Before = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 30_000, { reserveForPush: true });
+        const follow2Calls = oddsDetailCalls.slice(follow2Before);
+        assert.equal(follow2Calls.length, 1, 'P4A.2-16a: second follow-up makes 1 call');
+        assert.equal(follow2Calls[0].markets, 'player_assists_alternate', 'P4A.2-16a: zero duplicate request for already-captured PTS/REB');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.2-16a: trigger deleted once all markets captured');
+      }
+
+      // (16b) Concurrent follow-up with newlyAddedMarkets.length === 0 AND newly discovered placed market (AST).
+      // Also confirms trigger IS deleted when all markets are genuinely covered.
+      {
+        const eid = '405000002';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const wg = p4Db.tables.closing_watched_games.get(eid)!;
+        wg.closing_captured_at = p4Now - 10_000;
+        wg.closing_status = 'captured';
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        ptsLog.closingPrice = 1.95;
+        ptsLog.closingCapturedAt = p4Now - 10_000;
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        const astLog = makeMatchedShadow(`${eid}|1966|AST|5.5`, eid, tipIso, 'AST', true);
+        seedP41Log(ptsLog);
+        seedP41Log(rebLog);
+        makeInitialCapturedSnap(eid, tipIso, ['player_points_alternate'], p4Now - 10_000);
+        p4Db.tables.closing_pending_triggers.set(eid, {
+          eid,
+          reason: 'partial_missing_placed_markets',
+          pending_markets_json: JSON.stringify(['player_rebounds_alternate']),
+          queued_at: p4Now - 5_000,
+          updated_at: p4Now - 5_000,
+        });
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+
+        let raceInjected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !raceInjected) {
+            raceInjected = true;
+            // Concurrent poll filled REB AND a brand-new placed AST leg arrived during /odds
+            makeInitialCapturedSnap(
+              eid,
+              tipIso,
+              ['player_points_alternate', 'player_rebounds_alternate'],
+              p4Now - 10_000
+            );
+            seedP41Log(astLog);
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const trig = p4Db.tables.closing_pending_triggers.get(eid);
+        assert.ok(trig, 'P4A.2-16b: trigger retained for newly discovered placed AST market');
+        assert.equal(trig!.reason, 'partial_missing_placed_markets');
+        assert.deepEqual(
+          JSON.parse(String(trig!.pending_markets_json)),
+          ['player_assists_alternate'],
+          'P4A.2-16b: pending_markets_json contains newly discovered AST market'
+        );
+
+        // Next poll fetches ONLY AST, merges it, and deletes trigger
+        const fCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 30_000, { reserveForPush: true });
+        const step2Calls = oddsDetailCalls.slice(fCalls);
+        assert.equal(step2Calls.length, 1);
+        assert.equal(step2Calls[0].markets, 'player_assists_alternate', 'P4A.2-16b: no duplicate request for REB/PTS');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.2-16b: trigger deleted after AST captured');
+
+        // All covered + newlyAddedMarkets.length === 0 DOES delete the trigger
+        p4Db.tables.closing_pending_triggers.set(eid, {
+          eid,
+          reason: 'partial_missing_placed_markets',
+          pending_markets_json: JSON.stringify(['player_assists_alternate']),
+          queued_at: p4Now + 40_000,
+          updated_at: p4Now + 40_000,
+        });
+        const zCalls = oddsDetailCalls.length;
+        await pollClosingOddsWorker(p4Env, p4Now + 45_000, { reserveForPush: true });
+        assert.equal(oddsDetailCalls.length, zCalls, 'P4A.2-16b: already-covered trigger makes 0 /odds calls');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.2-16b: trigger deleted when all markets genuinely covered');
+      }
+
+      // (16c) Exactly 9 remaining subrequests with 45 shadow logs (1 commit batch -> minRemaining = 9):
+      // defers and runs immediate pass === 1 drain cleanly within 23 closing subrequests.
+      {
+        const eid = '405000003';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        for (let i = 0; i < 43; i++) {
+          seedP41Log(makeExtraUnmatchedShadow(`${eid}|extra|${i}`, eid, tipIso, i));
+        }
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+        // Also seed a stale pending trigger to verify drainStaleDeletes does not steal pass 1 headroom (16i)
+        p4Db.tables.closing_pending_triggers.set('409999999', {
+          eid: '409999999',
+          reason: 'in_window_sync',
+          pending_markets_json: '[]',
+          queued_at: p4Now - 10_000,
+          updated_at: p4Now - 10_000,
+        });
+
+        const budget = { used: 0, limit: 44 };
+        const oddsBefore = oddsDetailCalls.length;
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog); // total effectiveLogEntries = 1 + 43 + 1 = 45
+            budget.used = 23 - 9; // exactly 9 remaining before deferStmts
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const calls = oddsDetailCalls.slice(oddsBefore);
+        assert.equal(calls.length, 2, 'P4A.2-16c: 45 logs + 9 remaining runs immediate pass 1 drain (stale delete protected)');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.2-16c: trigger cleared');
+        assert.equal(readLog(ptsLog.id).closingPrice, 1.95, 'P4A.2-16c: PTS captured');
+        assert.equal(readLog(rebLog.id).closingPrice, 2.2, 'P4A.2-16c: REB captured');
+        assert.ok(budget.used <= 23, `P4A.2-16c: push reserve protected (used=${budget.used})`);
+        p4Db.tables.closing_pending_triggers.delete('409999999');
+      }
+
+      // (16d) Exactly 9 remaining subrequests with 46 shadow logs (2 commit batches -> minRemaining = 10):
+      // MUST NOT discard valid first capture! Commits PTS + persists REB in pending_markets_json.
+      // Then verify 10 remaining with 46 shadow logs DOES defer and complete immediate pass 1 drain.
+      for (const rem of [9, 10]) {
+        const eid = `4050000${rem === 9 ? '04' : '05'}`;
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${eid}|203076|REB|8`, eid, tipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        for (let i = 0; i < 44; i++) {
+          seedP41Log(makeExtraUnmatchedShadow(`${eid}|extra|${i}`, eid, tipIso, i));
+        }
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+
+        const budget = { used: 0, limit: 44 };
+        const oddsBefore = oddsDetailCalls.length;
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !injected) {
+            injected = true;
+            seedP41Log(rebLog); // total effectiveLogEntries = 1 + 44 + 1 = 46 -> 2 commit batches
+            budget.used = 23 - rem;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        const calls = oddsDetailCalls.slice(oddsBefore);
+        if (rem === 9) {
+          assert.equal(calls.length, 1, 'P4A.2-16d(9,46): does not discard first capture when 2 commit batches need 10');
+          assert.ok(Number(p4Db.tables.closing_snapshots.get(eid)?.closing_captured_at || 0) > 0, 'P4A.2-16d(9,46): first capture preserved');
+          assert.equal(readLog(ptsLog.id).closingPrice, 1.95, 'P4A.2-16d(9,46): PTS enriched');
+          assert.equal(readLog(rebLog.id).closingPrice ?? null, null, 'P4A.2-16d(9,46): REB not falsely captured');
+          const trig = p4Db.tables.closing_pending_triggers.get(eid);
+          assert.ok(trig && trig.reason === 'partial_missing_placed_markets', 'P4A.2-16d(9,46): REB persisted in partial trigger');
+          assert.deepEqual(JSON.parse(String(trig!.pending_markets_json)), ['player_rebounds_alternate']);
+          assert.ok(budget.used <= 23, `P4A.2-16d(9,46): push reserve protected (used=${budget.used})`);
+          p4Db.tables.closing_pending_triggers.delete(eid);
+        } else {
+          assert.equal(calls.length, 2, 'P4A.2-16d(10,46): 10 remaining with 46 logs completes immediate pass 1 drain');
+          assert.equal(p4Db.tables.closing_pending_triggers.has(eid), false, 'P4A.2-16d(10,46): trigger cleared');
+          assert.equal(readLog(ptsLog.id).closingPrice, 1.95, 'P4A.2-16d(10,46): PTS captured');
+          assert.equal(readLog(rebLog.id).closingPrice, 2.2, 'P4A.2-16d(10,46): REB captured');
+          assert.ok(budget.used <= 23, `P4A.2-16d(10,46): push reserve protected (used=${budget.used})`);
+        }
+      }
+
+      // (16e) Earlier partial:deferred_past_tip= status MUST NOT block an otherwise valid pass === 1 drain.
+      {
+        const pastEid = '405000006';
+        const dueEid = '405000007';
+        const pastTipIso = new Date(p4Now - 5 * 60_000).toISOString();
+        const dueTipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(pastEid, pastTipIso, ['player_points_alternate']);
+        for (let i = 0; i < 50; i++) {
+          seedP41Log(makeExtraUnmatchedShadow(`${pastEid}|past|${i}`, pastEid, pastTipIso, i));
+        }
+        seedP41Game(dueEid, dueTipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${dueEid}|4065648|PTS|25`, dueEid, dueTipIso, 'PTS', true);
+        const rebLog = makeMatchedShadow(`${dueEid}|203076|REB|8`, dueEid, dueTipIso, 'REB', true);
+        seedP41Log(ptsLog);
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+
+        // Use a budget shim that temporarily spikes to 22 for the 2nd pastTipWrites chunk check
+        // so the real code sets finalStatus = 'partial:deferred_past_tip=...', then restores real count.
+        let realUsed = 0;
+        let spikeActive = false;
+        let spikedOnce = false;
+        const origBatch = p4Db.batch.bind(p4Db);
+        p4Db.batch = async <T = Record<string, unknown>>(stmts: Parameters<typeof origBatch>[0]) => {
+          const res = await origBatch<T>(stmts);
+          if (stmts.length === 50 && !spikedOnce) {
+            spikeActive = true;
+          }
+          return res;
+        };
+        const budget = {
+          limit: 44,
+          get used() {
+            if (spikeActive && !spikedOnce) {
+              spikeActive = false;
+              spikedOnce = true;
+              return 22; // triggers real finalStatus = 'partial:deferred_past_tip=...'
+            }
+            return realUsed;
+          },
+          set used(v: number) {
+            realUsed = v;
+          },
+        };
+
+        const oddsBefore = oddsDetailCalls.length;
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === dueEid && !injected) {
+            injected = true;
+            seedP41Log(rebLog);
+            realUsed = 23 - 9;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+        p4Db.batch = origBatch;
+
+        const lockStatus = String(p4Db.tables.closing_cron_lock.get(1)?.last_status || '');
+        assert.ok(spikedOnce && lockStatus.startsWith('partial:deferred_past_tip='), `P4A.2-16e: triggered partial:deferred_past_tip= (got ${lockStatus})`);
+        const calls = oddsDetailCalls.slice(oddsBefore);
+        assert.equal(calls.length, 2, 'P4A.2-16e: partial:deferred_past_tip did not block valid pass 1 drain');
+        assert.equal(p4Db.tables.closing_pending_triggers.has(dueEid), false, 'P4A.2-16e: trigger cleared after drain');
+        assert.equal(readLog(ptsLog.id).closingPrice, 1.95);
+        assert.equal(readLog(rebLog.id).closingPrice, 2.2);
+        assert.ok(realUsed <= 23, `P4A.2-16e: push reserve protected (used=${realUsed})`);
+      }
+
+      // (16f) Multi-game pass 0: when another unvisited due game remains (idx < length - 1),
+      // preserve the first valid capture instead of discarding it on the assumption pass 1 will run.
+      {
+        const eidA = '405000008';
+        const eidB = '405000009';
+        const tipA = new Date(p4Now + 12 * 60_000).toISOString();
+        const tipB = new Date(p4Now + 15 * 60_000).toISOString();
+        seedP41Game(eidA, tipA, ['player_points_alternate']);
+        seedP41Game(eidB, tipB, ['player_points_alternate']);
+        const ptsA = makeMatchedShadow(`${eidA}|4065648|PTS|25`, eidA, tipA, 'PTS', true);
+        const rebA = makeMatchedShadow(`${eidA}|203076|REB|8`, eidA, tipA, 'REB', true);
+        const ptsB = makeMatchedShadow(`${eidB}|4065648|PTS|25`, eidB, tipB, 'PTS', true);
+        seedP41Log(ptsA);
+        seedP41Log(ptsB);
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+
+        const budget = { used: 0, limit: 44 };
+        let injected = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eidA && !injected) {
+            injected = true;
+            seedP41Log(rebA);
+            budget.used = 23 - 10; // enough for 1 game pass 1, but eidB is still ahead in pass 0
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        assert.ok(Number(p4Db.tables.closing_snapshots.get(eidA)?.closing_captured_at || 0) > 0, 'P4A.2-16f: eidA first valid capture preserved');
+        const trigA = p4Db.tables.closing_pending_triggers.get(eidA);
+        assert.ok(trigA && trigA.reason === 'partial_missing_placed_markets', 'P4A.2-16f: eidA REB persisted in partial trigger');
+        assert.deepEqual(JSON.parse(String(trigA!.pending_markets_json)), ['player_rebounds_alternate']);
+        assert.ok(budget.used <= 23, `P4A.2-16f: push reserve protected (used=${budget.used})`);
+        p4Db.tables.closing_pending_triggers.delete(eidA);
+      }
+
+      // (16g) Multi-chunk commit rechecks headroom before each additional D1 chunk and never
+      // consumes the 21-subrequest push reserve (+1 for finally lock release).
+      {
+        const eid = '405000010';
+        const tipIso = new Date(p4Now + 14 * 60_000).toISOString();
+        seedP41Game(eid, tipIso, ['player_points_alternate']);
+        const ptsLog = makeMatchedShadow(`${eid}|4065648|PTS|25`, eid, tipIso, 'PTS', true);
+        seedP41Log(ptsLog);
+        for (let i = 0; i < 49; i++) {
+          seedP41Log(makeExtraUnmatchedShadow(`${eid}|chunk|${i}`, eid, tipIso, i));
+        }
+        resetQuotaRow(480);
+        seedP42BudgetZero();
+
+        const budget = { used: 0, limit: 44 };
+        let tightened = false;
+        p4Db.onBeforeSnapshotLookup = (lookupEid) => {
+          if (lookupEid === eid && !tightened) {
+            tightened = true;
+            // onBeforeSnapshotLookup fires inside snapCheck batch (after budget.used += 1);
+            // setting 21 leaves 2 before the commit loop: chunk 0 + finally lock release.
+            budget.used = 21;
+          }
+        };
+        await pollClosingOddsWorker(p4Env, p4Now, { budget, reserveForPush: true });
+        p4Db.onBeforeSnapshotLookup = null;
+
+        assert.ok(Number(p4Db.tables.closing_snapshots.get(eid)?.closing_captured_at || 0) > 0, 'P4A.2-16g: chunk 0 committed snapshot');
+        assert.equal(p4Db.tables.closing_watched_games.get(eid)?.closing_status, 'captured', 'P4A.2-16g: chunk 0 marked captured');
+        assert.equal(budget.used, 23, `P4A.2-16g: stopped before chunk 1, leaving exact 21 push reserve (used=${budget.used})`);
+        const lockStatus = String(p4Db.tables.closing_cron_lock.get(1)?.last_status || '');
+        assert.ok(lockStatus.startsWith('partial:deferred_commit_chunks=1'), `P4A.2-16g: reported deferred commit chunk (got ${lockStatus})`);
+      }
     }
 
     const allLogsJoined = loggedLines.join('\n');

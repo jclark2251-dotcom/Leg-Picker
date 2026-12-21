@@ -850,11 +850,19 @@ export default {
           refreshToken,
         });
         if (synced.triggerInWindowEids.length > 0) {
+          const targetEids = synced.triggerInWindowEids.slice(0, 3);
           ctx.waitUntil(
-            pollClosingOddsWorker(env, Date.now(), {
-              targetEids: synced.triggerInWindowEids.slice(0, 3),
-            }).catch((err) => {
-              console.error('Research sync closing poll trigger failed:', err instanceof Error ? err.message : String(err));
+            (async () => {
+              const first = await pollClosingOddsWorker(env, Date.now(), { targetEids });
+              if (first.lockActive) {
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+                await pollClosingOddsWorker(env, Date.now(), { targetEids });
+              }
+            })().catch((err) => {
+              console.error(
+                'Research sync closing poll trigger failed:',
+                err instanceof Error ? err.message : String(err)
+              );
             })
           );
         }

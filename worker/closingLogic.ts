@@ -539,6 +539,9 @@ export function enrichShadowLogWithClosingCaptureWorker(
       .map((m) => MARKET_TO_STAT[m])
       .filter((s): s is StatKey => Boolean(s))
   );
+  if (checkedStatSet.size > 0 && !checkedStatSet.has(log.stat)) {
+    return { updated: log, changed: false };
+  }
   const normName = normalizePlayerNameWorker(log.name);
 
   const playerStatMatches = (capture.lines || []).filter((line) => {

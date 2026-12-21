@@ -7,6 +7,7 @@ import type {
   OddsSnapshotCapture,
   OddsSnapshotDoc,
   ShadowLegLog,
+  StatKey,
 } from '../src/types';
 import {
   auDayWorker,
@@ -16,11 +17,14 @@ import {
   DEFAULT_DAILY_ODDS_BUDGET,
   enrichShadowLogWithClosingCaptureWorker,
   extractSnapshotLinesWorker,
+  isConfirmedPlacedBetWorker,
+  MARKET_TO_STAT,
   markShadowLogMissingIfPastTipWorker,
   MAX_SHADOW_LOGS_STORED,
   mergeIncomingShadowLogWorker,
   normalizePlayerNameWorker,
   sanitizeShadowLogWorker,
+  STAT_TO_MARKET,
   VALID_EID_RE,
 } from './closingLogic';
 import { decryptUserSecret, encryptUserSecret } from './crypto';
@@ -59,6 +63,68 @@ const TOKEN_REFRESH_BUFFER_MS = 90_000;
 const PUSH_RESERVE_SUBREQUESTS = 21;
 const MAX_SYNC_WATCHED_GAMES = 60;
 const D1_IN_CLAUSE_CHUNK = 80;
+const PARTIAL_MISSING_MARKETS_REASON = 'partial_missing_placed_markets';
+// Option 1: fixed subrequest cost before deferStmts (1 defer + 1 drainPending + 1 drainBatch +
+// 1 lease + 2 /odds & quota + 1 pre-commit snap/log batch + 1 finally lock release = 8),
+// plus the exact number of 50-statement D1 commit batches required for effectiveLogEntries.
+const RACE_DEFER_MIN_REMAINING_BEFORE_DEFER_BASE = 8;
+const ALLOWED_MARKETS_SET = new Set<string>(ALLOWED_ODDS_MARKETS);
+
+function parsePendingMarketsJson(raw?: string | null): AllowedOddsMarket[] {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<AllowedOddsMarket>();
+    const out: AllowedOddsMarket[] = [];
+    for (const m of parsed) {
+      if (typeof m === 'string' && ALLOWED_MARKETS_SET.has(m) && !seen.has(m as AllowedOddsMarket)) {
+        seen.add(m as AllowedOddsMarket);
+        out.push(m as AllowedOddsMarket);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function findLatestClosingCapture(captures: OddsSnapshotCapture[]): { index: number; capture: OddsSnapshotCapture } | null {
+  for (let i = captures.length - 1; i >= 0; i--) {
+    if (captures[i]?.kind === 'closing') {
+      return { index: i, capture: captures[i] };
+    }
+  }
+  return null;
+}
+
+function mergeClosingSnapshotCaptureWorker(
+  prev: OddsSnapshotCapture,
+  followUp: OddsSnapshotCapture
+): OddsSnapshotCapture {
+  const seenKeys = new Set<string>();
+  const mergedLines: OddsSnapshotCapture['lines'] = [];
+  const pushUnique = (lines: OddsSnapshotCapture['lines'] | undefined) => {
+    for (const line of lines || []) {
+      const k = `${line.bkKey}|${line.normPlayer}|${line.stat}|${line.line}|${line.rawPoint ?? line.line}`;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        mergedLines.push(line);
+      }
+    }
+  };
+  pushUnique(prev.lines);
+  pushUnique(followUp.lines);
+  const mergedMarkets = Array.from(new Set([...(prev.markets || []), ...(followUp.markets || [])]));
+  return {
+    ts: prev.ts, // preserve original first-capture closing timestamp
+    kind: 'closing',
+    lines: mergedLines,
+    creditsUsed: (Number(prev.creditsUsed) || 0) + (Number(followUp.creditsUsed) || 0),
+    markets: mergedMarkets,
+    topLegsCount: Math.max(Number(prev.topLegsCount) || 0, Number(followUp.topLegsCount) || 0),
+  };
+}
 
 function compareWatchedGamesByPriority<T extends { startMs: number; weight?: number }>(
   a: T,
@@ -904,12 +970,24 @@ export async function syncResearchStateWorker(params: {
 
     if (
       closingCapturedAt === 0 &&
+      closingStatus !== 'snapshot_missing' &&
       startMs > 0 &&
       startMs - now >= 0 &&
       startMs - now <= CLOSING_WINDOW_MS &&
       (pendingBetsCount >= 1 || shadowLegsCount >= 1)
     ) {
       triggerInWindowEids.push(g.eid);
+      writeStmts.push(
+        db
+          .prepare(
+            `INSERT INTO closing_pending_triggers (eid, reason, queued_at, updated_at)
+             VALUES (?, 'in_window_sync', ?, ?)
+             ON CONFLICT(eid) DO UPDATE SET
+               reason = excluded.reason,
+               updated_at = excluded.updated_at`
+          )
+          .bind(g.eid, now, now)
+      );
     }
   }
 
@@ -1474,9 +1552,9 @@ export async function pollClosingOddsWorker(
   const targetSet = options?.targetEids?.length ? new Set(options.targetEids) : null;
   const runId = `${nowMs}-${Math.random().toString(36).slice(2, 8)}`;
 
-  // Step 1 (1 D1 subrequest): Read lock, config, daily budget, and uncaptured watched games
+  // Step 1 (1 D1 subrequest): Read lock, config, daily budget, uncaptured watched games, and pending triggers
   budget.used += 1;
-  const [lockRes, cfgRes, budgetRes, watchedRes] = await db.batch([
+  const [lockRes, cfgRes, budgetRes, watchedRes, pendingRes] = await db.batch([
     db.prepare(`SELECT locked_until, run_id, last_status, updated_at FROM closing_cron_lock WHERE id = 1`),
     db.prepare(
       `SELECT daily_limit, last_poll_at, last_success_at, last_poll_status, recent_logs_json, updated_at
@@ -1506,6 +1584,12 @@ export async function pollClosingOddsWorker(
          END ASC
        LIMIT 60`
     ).bind(nowMs, nowMs),
+    db.prepare(
+      `SELECT eid, reason, pending_markets_json, queued_at, updated_at
+       FROM closing_pending_triggers
+       ORDER BY queued_at ASC
+       LIMIT 20`
+    ),
   ]);
 
   const lockRow = (lockRes.results?.[0] as { locked_until?: number } | undefined) || undefined;
@@ -1528,6 +1612,30 @@ export async function pollClosingOddsWorker(
   const dailyBudgetRow =
     (budgetRes.results?.[0] as unknown as ClosingDailyBudgetRow | undefined) || undefined;
   const watchedGames = (watchedRes.results || []) as unknown as WatchedGameRow[];
+  const pendingTriggerRows = (pendingRes?.results || []) as unknown as Array<{
+    eid: string;
+    reason?: string;
+    pending_markets_json?: string;
+    queued_at?: number;
+    updated_at?: number;
+  }>;
+  const pendingTriggerEids = new Set<string>();
+  const partialPendingEids = new Set<string>();
+  const pendingMarketsByEid = new Map<string, AllowedOddsMarket[]>();
+  for (const r of pendingTriggerRows) {
+    const eid = String(r.eid || '');
+    if (!VALID_EID_RE.test(eid)) continue;
+    pendingTriggerEids.add(eid);
+    if (r.reason === PARTIAL_MISSING_MARKETS_REASON) {
+      const markets = parsePendingMarketsJson(r.pending_markets_json);
+      if (markets.length > 0) {
+        partialPendingEids.add(eid);
+        pendingMarketsByEid.set(eid, markets);
+      }
+    }
+  }
+  const watchedByEid = new Map<string, WatchedGameRow>(watchedGames.map((w) => [w.eid, w]));
+  const unknownPendingEids = Array.from(pendingTriggerEids).filter((eid) => !watchedByEid.has(eid));
 
   const dailyLimit = Math.max(0, Number(cfgRow?.daily_limit ?? DEFAULT_DAILY_ODDS_BUDGET));
   let closingSnapshotsToday = Number(dailyBudgetRow?.closing_snapshots || 0);
@@ -1553,8 +1661,11 @@ export async function pollClosingOddsWorker(
     }
     return msToTip >= 0 && msToTip <= CLOSING_WINDOW_MS && w.in_flight_until <= nowMs;
   });
+  const hasUnknownPendingToCheck =
+    unknownPendingEids.length > 0 &&
+    (!targetSet || unknownPendingEids.some((eid) => targetSet.has(eid) && partialPendingEids.has(eid)));
 
-  if (!hasPastTipToFinalize && !hasDueOrMissingTeams) {
+  if (!hasPastTipToFinalize && !hasDueOrMissingTeams && !hasUnknownPendingToCheck) {
     // Fast idle path: 1 D1 update so push cycle keeps 42+ subrequests (never updates last_success_at)
     budget.used += 1;
     await db
@@ -1710,7 +1821,14 @@ export async function pollClosingOddsWorker(
     );
     const logsByEid = new Map<string, Array<{ dbId: string; log: ShadowLegLog }>>();
     const existingSnapshotsByEid = new Map<string, { closingCapturedAt: number; capturesJson: string }>();
-    if (interestingEids.length > 0 || teamResolveWrites.length > 0) {
+    const effectiveClosingLimit = budget.limit - reservePush;
+    const stalePendingEidsToDelete: string[] = [];
+    const partialPastTipGames: WatchedGameRow[] = [];
+    const partialFollowUpLoadEids: string[] = [];
+    const unknownPendingToCheck = !targetSet
+      ? unknownPendingEids
+      : unknownPendingEids.filter((eid) => targetSet.has(eid) && partialPendingEids.has(eid));
+    if (interestingEids.length > 0 || teamResolveWrites.length > 0 || unknownPendingToCheck.length > 0) {
       const stmts: WorkerD1PreparedStatement[] = [...teamResolveWrites];
       const eidChunks: string[][] = [];
       for (let i = 0; i < interestingEids.length; i += D1_IN_CLAUSE_CHUNK) {
@@ -1735,6 +1853,24 @@ export async function pollClosingOddsWorker(
             .prepare(
               `SELECT eid, closing_captured_at, captures_json
                FROM closing_snapshots
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...chunk)
+        );
+      }
+      const unknownChunks: string[][] = [];
+      for (let i = 0; i < unknownPendingToCheck.length; i += D1_IN_CLAUSE_CHUNK) {
+        unknownChunks.push(unknownPendingToCheck.slice(i, i + D1_IN_CLAUSE_CHUNK));
+      }
+      for (const chunk of unknownChunks) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        stmts.push(
+          db
+            .prepare(
+              `SELECT eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
+                      markets_json, owner_uid, owner_email, closing_captured_at, closing_status,
+                      closing_failure_reason, in_flight_until, updated_at
+               FROM closing_watched_games
                WHERE eid IN (${placeholders})`
             )
             .bind(...chunk)
@@ -1766,10 +1902,154 @@ export async function pollClosingOddsWorker(
           });
         }
       }
+      if (unknownChunks.length > 0) {
+        const foundMap = new Map<string, WatchedGameRow>();
+        for (let c = 0; c < unknownChunks.length; c++) {
+          const rows = (batchRes[resIdx++]?.results || []) as unknown as WatchedGameRow[];
+          for (const r of rows) {
+            foundMap.set(r.eid, r);
+          }
+        }
+        for (const eid of unknownPendingToCheck) {
+          const row = foundMap.get(eid);
+          const isBaseIneligible =
+            !row ||
+            row.closing_status === 'snapshot_missing' ||
+            (Number(row.pending_bets_count) < 1 && Number(row.shadow_legs_count) < 1);
+          if (isBaseIneligible) {
+            stalePendingEidsToDelete.push(eid);
+            continue;
+          }
+          if (partialPendingEids.has(eid)) {
+            const pStartMs = row.start_ms > 0 ? row.start_ms : parseStartMs(row.start);
+            if (pStartMs > 0 && pStartMs < nowMs) {
+              partialPastTipGames.push(row);
+              partialFollowUpLoadEids.push(eid);
+            } else if (
+              row.home &&
+              row.away &&
+              pStartMs > 0 &&
+              pStartMs - nowMs >= 0 &&
+              pStartMs - nowMs <= CLOSING_WINDOW_MS &&
+              row.in_flight_until <= nowMs &&
+              (!targetSet || targetSet.has(eid))
+            ) {
+              inWindowCount++;
+              dueGames.push(row);
+              partialFollowUpLoadEids.push(eid);
+            }
+            continue;
+          }
+          if (Number(row.closing_captured_at) > 0) {
+            stalePendingEidsToDelete.push(eid);
+          }
+        }
+      }
+    }
+
+    // Load shadow logs + snapshots for any partial_missing_placed_markets follow-up games
+    if (partialFollowUpLoadEids.length > 0 && effectiveClosingLimit - budget.used > 1) {
+      const pStmts: WorkerD1PreparedStatement[] = [];
+      const pChunks: string[][] = [];
+      for (let i = 0; i < partialFollowUpLoadEids.length; i += D1_IN_CLAUSE_CHUNK) {
+        pChunks.push(partialFollowUpLoadEids.slice(i, i + D1_IN_CLAUSE_CHUNK));
+      }
+      for (const chunk of pChunks) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        pStmts.push(
+          db
+            .prepare(
+              `SELECT id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at
+               FROM closing_shadow_logs
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...chunk)
+        );
+      }
+      for (const chunk of pChunks) {
+        const placeholders = chunk.map(() => '?').join(', ');
+        pStmts.push(
+          db
+            .prepare(
+              `SELECT eid, closing_captured_at, captures_json
+               FROM closing_snapshots
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...chunk)
+        );
+      }
+      budget.used += 1;
+      const pBatchRes = await db.batch(pStmts);
+      let pIdx = 0;
+      for (let c = 0; c < pChunks.length; c++) {
+        for (const r of (pBatchRes[pIdx++]?.results || []) as unknown as ClosingShadowLogRow[]) {
+          const parsed = safeParseShadowLog(r.payload_json);
+          if (!parsed) continue;
+          const arr = logsByEid.get(r.eid) || [];
+          if (!arr.some((item) => item.dbId === r.id)) {
+            arr.push({ dbId: r.id, log: parsed });
+          }
+          logsByEid.set(r.eid, arr);
+        }
+      }
+      for (let c = 0; c < pChunks.length; c++) {
+        for (const r of (pBatchRes[pIdx++]?.results || []) as unknown as Array<{
+          eid: string;
+          closing_captured_at?: number;
+          captures_json?: string;
+        }>) {
+          existingSnapshotsByEid.set(r.eid, {
+            closingCapturedAt: Number(r.closing_captured_at) || 0,
+            capturesJson: typeof r.captures_json === 'string' ? r.captures_json : '[]',
+          });
+        }
+      }
     }
 
     // Mark past-tip uncaptured games as snapshot_missing while preserving any real failure reason
     const pastTipWrites: WorkerD1PreparedStatement[] = [];
+    for (const eid of stalePendingEidsToDelete) {
+      pastTipWrites.push(
+        db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(eid)
+      );
+      pendingTriggerEids.delete(eid);
+      partialPendingEids.delete(eid);
+      pendingMarketsByEid.delete(eid);
+    }
+    for (const w of partialPastTipGames) {
+      // Never modify closing_watched_games.closing_captured_at / closing_status = 'captured'
+      // or already-captured shadow logs; mark only still-uncaptured missing-market legs and clear trigger.
+      const missingMarkets = pendingMarketsByEid.get(w.eid) || [];
+      const missingStatSet = new Set(
+        missingMarkets
+          .map((m) => MARKET_TO_STAT[m])
+          .filter((s): s is StatKey => Boolean(s))
+      );
+      const reason =
+        'Event started before follow-up closing capture completed for newly placed market';
+      for (const entry of logsByEid.get(w.eid) || []) {
+        if (cleanPrice(entry.log.closingPrice) != null) continue;
+        if (missingStatSet.size > 0 && !missingStatSet.has(entry.log.stat)) continue;
+        const marked = markShadowLogMissingIfPastTipWorker(entry.log, reason, nowMs);
+        if (marked.changed) {
+          pastTipWrites.push(
+            db
+              .prepare(
+                `UPDATE closing_shadow_logs
+                 SET payload_json = ?, updated_at = ?
+                 WHERE id = ?`
+              )
+              .bind(JSON.stringify(marked.updated), nowMs, entry.dbId)
+          );
+        }
+      }
+      pastTipWrites.push(
+        db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid)
+      );
+      pendingTriggerEids.delete(w.eid);
+      partialPendingEids.delete(w.eid);
+      pendingMarketsByEid.delete(w.eid);
+    }
     for (const w of pastTipGames) {
       const preservedReason =
         w.closing_failure_reason ||
@@ -1790,6 +2070,14 @@ export async function pollClosingOddsWorker(
           )
           .bind(preservedReason.slice(0, 200), nowMs, w.eid)
       );
+      if (pendingTriggerEids.has(w.eid)) {
+        pastTipWrites.push(
+          db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid)
+        );
+        pendingTriggerEids.delete(w.eid);
+        partialPendingEids.delete(w.eid);
+        pendingMarketsByEid.delete(w.eid);
+      }
       for (const entry of logsByEid.get(w.eid) || []) {
         const marked = markShadowLogMissingIfPastTipWorker(entry.log, preservedReason, nowMs);
         if (marked.changed) {
@@ -1805,7 +2093,6 @@ export async function pollClosingOddsWorker(
         }
       }
     }
-    const effectiveClosingLimit = budget.limit - reservePush;
 
     if (pastTipWrites.length > 0) {
       for (let i = 0; i < pastTipWrites.length; i += 50) {
@@ -1819,28 +2106,72 @@ export async function pollClosingOddsWorker(
       }
     }
 
-    // Process due in-window games (earliest tip-off first)
+    // Process due in-window games (earliest tip-off first), plus at most 1 bounded drain pass
+    // for closing_pending_triggers that arrived while this poll held closing_cron_lock.
     const keyCacheByOwner = new Map<string, ResolvedCronKeyResult>();
     const quotaCacheByKey = new Map<string, OddsQuotaInfo>();
     let cachedOddsEvents: Array<{ id: string; home_team: string; away_team: string }> | null = null;
+    const attemptedThisRun = new Set<string>();
+    const deferredPlacedRaceEids = new Set<string>();
+    let deferredRaceMinPass1Remaining = 0;
+    let currentDueGames: WatchedGameRow[] = dueGames;
+    const lockReleaseReserve = 1;
 
-    for (let idx = 0; idx < dueGames.length; idx++) {
-      const w = dueGames[idx];
-      const existingBatchSnap = existingSnapshotsByEid.get(w.eid);
-      const lockReleaseReserve = 1;
-      if (existingBatchSnap && existingBatchSnap.closingCapturedAt > 0) {
-        // Already captured in closing_snapshots — reconcile closing_watched_games without auth, lease, or Odds API call.
+    for (let pass = 0; pass < 2; pass++) {
+      for (let idx = 0; idx < currentDueGames.length; idx++) {
+        const w = currentDueGames[idx];
+        attemptedThisRun.add(w.eid);
+        const partialPendingMarkets = partialPendingEids.has(w.eid)
+          ? pendingMarketsByEid.get(w.eid) || []
+          : [];
+        const isPartialFollowUp = partialPendingMarkets.length > 0;
+        const existingBatchSnap = existingSnapshotsByEid.get(w.eid);
+        if (!isPartialFollowUp && existingBatchSnap && existingBatchSnap.closingCapturedAt > 0) {
+          // Already captured in closing_snapshots — reconcile closing_watched_games and clear pending trigger.
+          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+            const reconcileStmts: WorkerD1PreparedStatement[] = [
+              db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET closing_captured_at = ?, closing_status = 'captured', closing_failure_reason = '',
+                       in_flight_until = 0, updated_at = ?
+                   WHERE eid = ?`
+                )
+                .bind(existingBatchSnap.closingCapturedAt, nowMs, w.eid),
+            ];
+            if (pendingTriggerEids.has(w.eid)) {
+              reconcileStmts.push(
+                db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid)
+              );
+              pendingTriggerEids.delete(w.eid);
+            }
+            budget.used += 1;
+            await db.batch(reconcileStmts);
+          }
+          continue;
+        }
+
+      const preExistingCaptures = isPartialFollowUp
+        ? safeParseJsonArray<OddsSnapshotCapture>(existingBatchSnap?.capturesJson)
+        : [];
+      const preExistingLatestClosing = isPartialFollowUp
+        ? findLatestClosingCapture(preExistingCaptures)?.capture || null
+        : null;
+      const preExistingMarketSet = new Set<string>(preExistingLatestClosing?.markets || []);
+      const followUpMissingMarkets = isPartialFollowUp
+        ? partialPendingMarkets.filter((m) => !preExistingMarketSet.has(m))
+        : [];
+      if (isPartialFollowUp && followUpMissingMarkets.length === 0) {
+        // Zero-duplicate safeguard: every pending market is already present in the committed snapshot.
         if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
           budget.used += 1;
           await db
-            .prepare(
-              `UPDATE closing_watched_games
-               SET closing_captured_at = ?, closing_status = 'captured', closing_failure_reason = '',
-                   in_flight_until = 0, updated_at = ?
-               WHERE eid = ?`
-            )
-            .bind(existingBatchSnap.closingCapturedAt, nowMs, w.eid)
+            .prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`)
+            .bind(w.eid)
             .run();
+          pendingTriggerEids.delete(w.eid);
+          partialPendingEids.delete(w.eid);
+          pendingMarketsByEid.delete(w.eid);
         }
         continue;
       }
@@ -1848,7 +2179,7 @@ export async function pollClosingOddsWorker(
       const ownerCacheKey = `${w.owner_uid || ''}|${w.owner_email || ''}`;
       const cachedOwnerKey = keyCacheByOwner.get(ownerCacheKey);
       const gameLogEntries = logsByEid.get(w.eid) || [];
-      const commitBatchesNeeded = Math.max(1, Math.ceil((4 + gameLogEntries.length) / 50));
+      const commitBatchesNeeded = Math.max(1, Math.ceil((5 + gameLogEntries.length) / 50));
       const eventsCost = cachedOddsEvents ? 0 : 3; // cache.match + HTTP /events + (cache.put or D1 error write)
       const keyLookupCost = cachedOwnerKey ? 0 : 4; // D1 auth read + optional refresh/upsert + Firestore read
       const quotaReadCost =
@@ -1868,7 +2199,7 @@ export async function pollClosingOddsWorker(
         lockReleaseReserve;
 
       if (effectiveClosingLimit - budget.used < estimatedNeeded) {
-        finalStatus = `partial:deferred_due=${dueGames.length - idx}`;
+        finalStatus = `partial:deferred_due=${currentDueGames.length - idx}`;
         break;
       }
 
@@ -1881,57 +2212,70 @@ export async function pollClosingOddsWorker(
 
       const gameLogs = gameLogEntries.map((e) => e.log);
       const watchedMarkets = safeParseJsonArray<string>(w.markets_json);
+      const missingMarketSet = isPartialFollowUp ? new Set<string>(followUpMissingMarkets) : null;
+      const selectionLegs = missingMarketSet
+        ? gameLogs.filter(
+            (l) =>
+              l.settled !== true &&
+              isConfirmedPlacedBetWorker(l) &&
+              missingMarketSet.has(STAT_TO_MARKET[l.stat])
+          )
+        : gameLogs;
+      const selectionWatchedMarkets = isPartialFollowUp ? followUpMissingMarkets : watchedMarkets;
       const remainingDailyBudget = Math.max(0, dailyLimit - closingCreditsToday);
       const { withinBudget } = chooseClosingMarketsWorker({
-        gameShadowLegs: gameLogs,
-        watchedMarkets,
+        gameShadowLegs: selectionLegs,
+        watchedMarkets: selectionWatchedMarkets,
         remainingBudget: remainingDailyBudget,
       });
 
       if (!withinBudget) {
-        const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
         budgetSkippedCount++;
-        const alreadySkipped =
-          w.closing_status === 'budget_skipped' &&
-          w.closing_failure_reason === reason.slice(0, 200) &&
-          skippedEidsSet.has(w.eid);
-        if (!alreadySkipped) {
-          const budgetStmts: WorkerD1PreparedStatement[] = [
-            db
-              .prepare(
-                `UPDATE closing_watched_games
-                 SET closing_status = 'budget_skipped',
-                     closing_failure_reason = ?,
-                     updated_at = ?
-                 WHERE eid = ? AND closing_captured_at = 0`
-              )
-              .bind(reason.slice(0, 200), nowMs, w.eid),
-          ];
-          if (!skippedEidsSet.has(w.eid)) {
-            skippedEidsSet.add(w.eid);
-            skippedBudgetToday += 1;
-            budgetStmts.push(
+        if (!isPartialFollowUp) {
+          const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
+          const alreadySkipped =
+            w.closing_status === 'budget_skipped' &&
+            w.closing_failure_reason === reason.slice(0, 200) &&
+            skippedEidsSet.has(w.eid);
+          if (!alreadySkipped) {
+            const budgetStmts: WorkerD1PreparedStatement[] = [
               db
                 .prepare(
-                  `INSERT INTO closing_daily_budget (
-                    day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
-                  ) VALUES (?, 0, 0, ?, ?, ?)
-                  ON CONFLICT(day) DO UPDATE SET
-                    skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
-                    skipped_eids_json = excluded.skipped_eids_json,
-                    updated_at = excluded.updated_at`
+                  `UPDATE closing_watched_games
+                   SET closing_status = 'budget_skipped',
+                       closing_failure_reason = ?,
+                       updated_at = ?
+                   WHERE eid = ? AND closing_captured_at = 0`
                 )
-                .bind(
-                  today,
-                  skippedBudgetToday,
-                  JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
-                  nowMs
-                )
-            );
+                .bind(reason.slice(0, 200), nowMs, w.eid),
+            ];
+            if (!skippedEidsSet.has(w.eid)) {
+              skippedEidsSet.add(w.eid);
+              skippedBudgetToday += 1;
+              budgetStmts.push(
+                db
+                  .prepare(
+                    `INSERT INTO closing_daily_budget (
+                      day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                    ) VALUES (?, 0, 0, ?, ?, ?)
+                    ON CONFLICT(day) DO UPDATE SET
+                      skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
+                      skipped_eids_json = excluded.skipped_eids_json,
+                      updated_at = excluded.updated_at`
+                  )
+                  .bind(
+                    today,
+                    skippedBudgetToday,
+                    JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                    nowMs
+                  )
+              );
+            }
+            budget.used += 1;
+            await db.batch(budgetStmts);
           }
-          budget.used += 1;
-          await db.batch(budgetStmts);
         }
+        // Always retain closing_pending_triggers on budget_skipped (including partial follow-ups)
         continue;
       }
 
@@ -1948,18 +2292,20 @@ export async function pollClosingOddsWorker(
 
       if (!keyResult.ok) {
         errorsCount++;
-        const trimmedReason = keyResult.reason.slice(0, 200);
-        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
-          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
-            budget.used += 1;
-            await db
-              .prepare(
-                `UPDATE closing_watched_games
-                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-                 WHERE eid = ? AND closing_captured_at = 0`
-              )
-              .bind(trimmedReason, nowMs, w.eid)
-              .run();
+        if (!isPartialFollowUp) {
+          const trimmedReason = keyResult.reason.slice(0, 200);
+          if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
+            if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+              budget.used += 1;
+              await db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+                   WHERE eid = ? AND closing_captured_at = 0`
+                )
+                .bind(trimmedReason, nowMs, w.eid)
+                .run();
+            }
           }
         }
         continue;
@@ -1983,69 +2329,77 @@ export async function pollClosingOddsWorker(
       }
       if (quota.quotaCacheStatus === 'unavailable') {
         errorsCount++;
-        const reason = 'quota_cache_unavailable: shared D1 quota store unavailable — skipping request to protect quota';
-        const trimmedReason = reason.slice(0, 200);
-        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
-          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
-            budget.used += 1;
-            await db
-              .prepare(
-                `UPDATE closing_watched_games
-                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-                 WHERE eid = ? AND closing_captured_at = 0`
-              )
-              .bind(trimmedReason, nowMs, w.eid)
-              .run();
-          }
-        }
-        continue;
-      }
-      // Re-evaluate market selection using BOTH remaining daily budget and authoritative monthly quota
-      const monthlySelection = chooseClosingMarketsWorker({
-        gameShadowLegs: gameLogs,
-        watchedMarkets,
-        remainingBudget: remainingDailyBudget,
-        remainingMonthlyQuota: quota.remaining,
-      });
-      const marketsToFetch = monthlySelection.markets;
-      const top3ForCapture = monthlySelection.top3;
-
-      if (!monthlySelection.withinBudget || marketsToFetch.length === 0) {
-        if (monthlySelection.limitedBy === 'daily_budget') {
-          const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
-          budgetSkippedCount++;
+        if (!isPartialFollowUp) {
+          const reason = 'quota_cache_unavailable: shared D1 quota store unavailable — skipping request to protect quota';
           const trimmedReason = reason.slice(0, 200);
-          if (w.closing_status !== 'budget_skipped' || w.closing_failure_reason !== trimmedReason) {
+          if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
             if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
               budget.used += 1;
               await db
                 .prepare(
                   `UPDATE closing_watched_games
-                   SET closing_status = 'budget_skipped',
-                       closing_failure_reason = ?,
-                       updated_at = ?
+                   SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
                    WHERE eid = ? AND closing_captured_at = 0`
                 )
                 .bind(trimmedReason, nowMs, w.eid)
                 .run();
             }
           }
+        }
+        continue;
+      }
+      // Re-evaluate market selection using BOTH remaining daily budget and authoritative monthly quota
+      const monthlySelection = chooseClosingMarketsWorker({
+        gameShadowLegs: selectionLegs,
+        watchedMarkets: selectionWatchedMarkets,
+        remainingBudget: remainingDailyBudget,
+        remainingMonthlyQuota: quota.remaining,
+      });
+      const marketsToFetch = isPartialFollowUp
+        ? monthlySelection.markets.filter((m) => !preExistingMarketSet.has(m))
+        : monthlySelection.markets;
+      const top3ForCapture = monthlySelection.top3;
+
+      if (!monthlySelection.withinBudget || marketsToFetch.length === 0) {
+        if (monthlySelection.limitedBy === 'daily_budget') {
+          budgetSkippedCount++;
+          if (!isPartialFollowUp) {
+            const reason = `Skipped: daily closing credit budget reached (${dailyLimit} credits/day)`;
+            const trimmedReason = reason.slice(0, 200);
+            if (w.closing_status !== 'budget_skipped' || w.closing_failure_reason !== trimmedReason) {
+              if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+                budget.used += 1;
+                await db
+                  .prepare(
+                    `UPDATE closing_watched_games
+                     SET closing_status = 'budget_skipped',
+                         closing_failure_reason = ?,
+                         updated_at = ?
+                     WHERE eid = ? AND closing_captured_at = 0`
+                  )
+                  .bind(trimmedReason, nowMs, w.eid)
+                  .run();
+              }
+            }
+          }
           continue;
         }
         errorsCount++;
-        const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining ?? 0} credits left, need at least 1)`;
-        const trimmedReason = reason.slice(0, 200);
-        if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
-          if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
-            budget.used += 1;
-            await db
-              .prepare(
-                `UPDATE closing_watched_games
-                 SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
-                 WHERE eid = ? AND closing_captured_at = 0`
-              )
-              .bind(trimmedReason, nowMs, w.eid)
-              .run();
+        if (!isPartialFollowUp) {
+          const reason = `Skipped: Odds API monthly quota exhausted (${quota.remaining ?? 0} credits left, need at least 1)`;
+          const trimmedReason = reason.slice(0, 200);
+          if (w.closing_status !== 'error' || w.closing_failure_reason !== trimmedReason) {
+            if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+              budget.used += 1;
+              await db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET closing_status = 'error', closing_failure_reason = ?, updated_at = ?
+                   WHERE eid = ? AND closing_captured_at = 0`
+                  )
+                .bind(trimmedReason, nowMs, w.eid)
+                .run();
+            }
           }
         }
         continue;
@@ -2060,20 +2414,29 @@ export async function pollClosingOddsWorker(
         commitBatchesNeeded +
         lockReleaseReserve;
       if (effectiveClosingLimit - budget.used < postAuthNeeded) {
-        finalStatus = `partial:deferred_due=${dueGames.length - idx}`;
+        finalStatus = `partial:deferred_due=${currentDueGames.length - idx}`;
         break;
       }
 
       // Claim per-game lease right before spending Odds API credits and verify D1 meta.changes
       budget.used += 1;
-      const leaseRes = await db
-        .prepare(
-          `UPDATE closing_watched_games
-           SET in_flight_until = ?, updated_at = ?
-           WHERE eid = ? AND closing_captured_at = 0 AND in_flight_until <= ?`
-        )
-        .bind(nowMs + GAME_IN_FLIGHT_TTL_MS, nowMs, w.eid, nowMs)
-        .run();
+      const leaseRes = isPartialFollowUp
+        ? await db
+            .prepare(
+              `UPDATE closing_watched_games
+               SET in_flight_until = ?, updated_at = ?
+               WHERE eid = ? AND in_flight_until <= ?`
+            )
+            .bind(nowMs + GAME_IN_FLIGHT_TTL_MS, nowMs, w.eid, nowMs)
+            .run()
+        : await db
+            .prepare(
+              `UPDATE closing_watched_games
+               SET in_flight_until = ?, updated_at = ?
+               WHERE eid = ? AND closing_captured_at = 0 AND in_flight_until <= ?`
+            )
+            .bind(nowMs + GAME_IN_FLIGHT_TTL_MS, nowMs, w.eid, nowMs)
+            .run();
       if (!leaseRes.success || Number(leaseRes.meta?.changes ?? 0) < 1) {
         continue;
       }
@@ -2113,16 +2476,36 @@ export async function pollClosingOddsWorker(
           topLegsCount: top3ForCapture.length,
         };
 
-        // Re-check snapshot row right before committing to detect concurrent captures & preserve manual captures
+        // Re-check snapshot row AND current shadow logs in 1 D1 batch right before committing
+        // to detect concurrent captures and newly registered placed legs with uncovered markets.
         budget.used += 1;
-        const existingSnapRow = await db
-          .prepare(`SELECT closing_captured_at, captures_json FROM closing_snapshots WHERE eid = ?`)
-          .bind(w.eid)
-          .first<{ closing_captured_at?: number; captures_json?: string }>();
+        const [snapCheckRes, freshLogsRes] = await db.batch([
+          db
+            .prepare(`SELECT closing_captured_at, captures_json FROM closing_snapshots WHERE eid = ?`)
+            .bind(w.eid),
+          db
+            .prepare(
+              `SELECT id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at
+               FROM closing_shadow_logs
+               WHERE eid = ?`
+            )
+            .bind(w.eid),
+        ]);
+        const existingSnapRow =
+          (snapCheckRes?.results?.[0] as unknown as
+            | { closing_captured_at?: number; captures_json?: string }
+            | undefined) || null;
+        const freshLogRows = (freshLogsRes?.results || []) as unknown as ClosingShadowLogRow[];
+        const freshLogEntries: Array<{ dbId: string; log: ShadowLegLog }> = [];
+        for (const r of freshLogRows) {
+          const parsed = safeParseShadowLog(r.payload_json);
+          if (parsed) freshLogEntries.push({ dbId: r.id, log: parsed });
+        }
+        const effectiveLogEntries = freshLogEntries.length > 0 ? freshLogEntries : gameLogEntries;
 
-        if (existingSnapRow && Number(existingSnapRow.closing_captured_at) > 0) {
+        if (!isPartialFollowUp && existingSnapRow && Number(existingSnapRow.closing_captured_at) > 0) {
           // Another process captured closing odds while /odds was in flight; do not overwrite snapshot,
-          // but still record the credits actually spent for this /odds call additively.
+          // record credits additively, and clear any pending trigger for this game.
           const raceStmts: WorkerD1PreparedStatement[] = [
             db
               .prepare(
@@ -2132,6 +2515,7 @@ export async function pollClosingOddsWorker(
                  WHERE eid = ?`
               )
               .bind(Number(existingSnapRow.closing_captured_at), captureTs, w.eid),
+            db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid),
           ];
           if (creditsSpentForGame > 0) {
             raceStmts.push(
@@ -2160,19 +2544,232 @@ export async function pollClosingOddsWorker(
             budget.used += 1;
             await db.batch(raceStmts);
             budgetBatchCommitted = true;
+            pendingTriggerEids.delete(w.eid);
           }
           continue;
+        }
+
+        // Guard against committing a stale market set if a newly placed leg arrived before commit
+        // with an uncovered market while sufficient pre-tip time remains (>30s).
+        // Option 1: NEVER discard the valid first capture unless the immediate pass === 1 drain
+        // has enough actual subrequest headroom for all fixed ops (8) + exact D1 commit batches
+        // for effectiveLogEntries (Math.max(1, Math.ceil((5 + effectiveLogEntries.length) / 50)))
+        // and no later pass 0 game can consume that headroom first.
+        // Otherwise, commit the valid first capture immediately and persist uncovered placed
+        // markets in closing_pending_triggers.pending_markets_json.
+        const commitNowMs = nowMs + Math.max(0, Date.now() - wallStartMs);
+        const commitMsToTip = startMs - commitNowMs;
+        let partialMarketsToPersist: AllowedOddsMarket[] = [];
+        if (!isPartialFollowUp && pass === 0 && freshLogEntries.length > 0 && commitMsToTip > 30_000) {
+          const freshGameLogs = freshLogEntries.map((e) => e.log);
+          const uncoveredPlacedMarkets = Array.from(
+            new Set(
+              freshGameLogs
+                .filter((l) => l.settled !== true && isConfirmedPlacedBetWorker(l))
+                .map((l) => STAT_TO_MARKET[l.stat])
+                .filter((m): m is AllowedOddsMarket => Boolean(m && !marketsToFetch.includes(m)))
+            )
+          );
+          if (uncoveredPlacedMarkets.length > 0) {
+            const freshSelection = chooseClosingMarketsWorker({
+              gameShadowLegs: freshGameLogs,
+              watchedMarkets,
+              remainingBudget: Math.max(0, dailyLimit - closingCreditsToday),
+              remainingMonthlyQuota: resOdds.quota.remaining,
+            });
+            const canDeferFullRefetch =
+              freshSelection.withinBudget &&
+              freshSelection.markets.some((m) => uncoveredPlacedMarkets.includes(m));
+            const raceCommitBatchesNeeded = Math.max(
+              1,
+              Math.ceil((5 + effectiveLogEntries.length) / 50)
+            );
+            const minRemainingBeforeDefer =
+              RACE_DEFER_MIN_REMAINING_BEFORE_DEFER_BASE + raceCommitBatchesNeeded;
+            const hasRemainingPass0Games = idx < currentDueGames.length - 1;
+            const blockedFromDrain =
+              finalStatus.startsWith('partial:deferred_due=') ||
+              finalStatus.startsWith('partial:deferred_commit_chunks=');
+            if (
+              canDeferFullRefetch &&
+              !hasRemainingPass0Games &&
+              !blockedFromDrain &&
+              effectiveClosingLimit - budget.used >= minRemainingBeforeDefer
+            ) {
+              const deferStmts: WorkerD1PreparedStatement[] = [
+                db
+                  .prepare(
+                    `UPDATE closing_watched_games
+                     SET in_flight_until = 0, updated_at = ?
+                     WHERE eid = ? AND closing_captured_at = 0`
+                  )
+                  .bind(commitNowMs, w.eid),
+                db
+                  .prepare(
+                    `INSERT INTO closing_pending_triggers (eid, reason, pending_markets_json, queued_at, updated_at)
+                     VALUES (?, 'new_placed_leg_race', '[]', ?, ?)
+                     ON CONFLICT(eid) DO UPDATE SET
+                       reason = excluded.reason,
+                       pending_markets_json = excluded.pending_markets_json,
+                       updated_at = excluded.updated_at`
+                  )
+                  .bind(w.eid, commitNowMs, commitNowMs),
+              ];
+              if (creditsSpentForGame > 0) {
+                deferStmts.push(
+                  db
+                    .prepare(
+                      `INSERT INTO closing_daily_budget (
+                        day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                      ) VALUES (?, 0, ?, ?, ?, ?)
+                      ON CONFLICT(day) DO UPDATE SET
+                        closing_snapshots = closing_daily_budget.closing_snapshots + excluded.closing_snapshots,
+                        closing_credits_used = closing_daily_budget.closing_credits_used + excluded.closing_credits_used,
+                        skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
+                        skipped_eids_json = excluded.skipped_eids_json,
+                        updated_at = excluded.updated_at`
+                    )
+                    .bind(
+                      today,
+                      creditsSpentForGame,
+                      skippedBudgetToday,
+                      JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                      commitNowMs
+                    )
+                );
+              }
+              budget.used += 1;
+              await db.batch(deferStmts);
+              budgetBatchCommitted = true;
+              pendingTriggerEids.add(w.eid);
+              deferredPlacedRaceEids.add(w.eid);
+              deferredRaceMinPass1Remaining = Math.max(
+                deferredRaceMinPass1Remaining,
+                5 + raceCommitBatchesNeeded
+              );
+              continue;
+            }
+            // Cannot safely run a full pass === 1 re-fetch (insufficient headroom, remaining
+            // unvisited pass 0 games, or remaining budget cannot cover a full re-fetch): preserve
+            // and commit the valid first capture and record uncovered placed markets durably.
+            partialMarketsToPersist = uncoveredPlacedMarkets;
+          }
         }
 
         const prevCaptures = safeParseJsonArray<OddsSnapshotCapture>(
           existingSnapRow?.captures_json ?? existingBatchSnap?.capturesJson
         );
-        let nextCaptures = [...prevCaptures, capture];
-        if (nextCaptures.length > 20) {
-          nextCaptures = [capture, ...nextCaptures.slice(-19)];
+        let nextCaptures: OddsSnapshotCapture[];
+        let remainingPartialMarkets: AllowedOddsMarket[] = partialMarketsToPersist;
+
+        if (isPartialFollowUp) {
+          const latestEntry = findLatestClosingCapture(prevCaptures);
+          if (latestEntry) {
+            const alreadySet = new Set<string>(latestEntry.capture.markets || []);
+            const newlyAddedMarkets = marketsToFetch.filter((m) => !alreadySet.has(m));
+            if (newlyAddedMarkets.length === 0) {
+              // Concurrent poll already filled every market we fetched; recompute remaining
+              // missing markets so other pending or newly discovered placed markets are never dropped.
+              const freshPlacedMissing = freshLogEntries
+                .map((e) => e.log)
+                .filter((l) => l.settled !== true && isConfirmedPlacedBetWorker(l))
+                .map((l) => STAT_TO_MARKET[l.stat])
+                .filter((m): m is AllowedOddsMarket => Boolean(m && !alreadySet.has(m)));
+              const dupRemainingPartialMarkets = Array.from(
+                new Set([
+                  ...partialPendingMarkets.filter((m) => !alreadySet.has(m)),
+                  ...freshPlacedMissing,
+                ])
+              );
+              const dupTriggerStmt =
+                dupRemainingPartialMarkets.length > 0
+                  ? db
+                      .prepare(
+                        `INSERT INTO closing_pending_triggers (eid, reason, pending_markets_json, queued_at, updated_at)
+                         VALUES (?, '${PARTIAL_MISSING_MARKETS_REASON}', ?, ?, ?)
+                         ON CONFLICT(eid) DO UPDATE SET
+                           reason = excluded.reason,
+                           pending_markets_json = excluded.pending_markets_json,
+                           updated_at = excluded.updated_at`
+                      )
+                      .bind(w.eid, JSON.stringify(dupRemainingPartialMarkets), captureTs, captureTs)
+                  : db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid);
+              const dupStmts: WorkerD1PreparedStatement[] = [
+                db
+                  .prepare(`UPDATE closing_watched_games SET in_flight_until = 0, updated_at = ? WHERE eid = ?`)
+                  .bind(captureTs, w.eid),
+                dupTriggerStmt,
+              ];
+              if (creditsSpentForGame > 0) {
+                dupStmts.push(
+                  db
+                    .prepare(
+                      `INSERT INTO closing_daily_budget (
+                        day, closing_snapshots, closing_credits_used, skipped_budget, skipped_eids_json, updated_at
+                      ) VALUES (?, 0, ?, ?, ?, ?)
+                      ON CONFLICT(day) DO UPDATE SET
+                        closing_snapshots = closing_daily_budget.closing_snapshots + excluded.closing_snapshots,
+                        closing_credits_used = closing_daily_budget.closing_credits_used + excluded.closing_credits_used,
+                        skipped_budget = MAX(closing_daily_budget.skipped_budget, excluded.skipped_budget),
+                        skipped_eids_json = excluded.skipped_eids_json,
+                        updated_at = excluded.updated_at`
+                    )
+                    .bind(
+                      today,
+                      creditsSpentForGame,
+                      skippedBudgetToday,
+                      JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
+                      captureTs
+                    )
+                );
+              }
+              if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
+                budget.used += 1;
+                await db.batch(dupStmts);
+                budgetBatchCommitted = true;
+                if (dupRemainingPartialMarkets.length > 0) {
+                  pendingTriggerEids.add(w.eid);
+                  partialPendingEids.add(w.eid);
+                  pendingMarketsByEid.set(w.eid, dupRemainingPartialMarkets);
+                } else {
+                  pendingTriggerEids.delete(w.eid);
+                  partialPendingEids.delete(w.eid);
+                  pendingMarketsByEid.delete(w.eid);
+                }
+              }
+              continue;
+            }
+            const merged = mergeClosingSnapshotCaptureWorker(latestEntry.capture, capture);
+            nextCaptures = prevCaptures.map((c, i) => (i === latestEntry.index ? merged : c));
+            const mergedSet = new Set<string>(merged.markets || []);
+            const freshPlacedMissing = freshLogEntries
+              .map((e) => e.log)
+              .filter((l) => l.settled !== true && isConfirmedPlacedBetWorker(l))
+              .map((l) => STAT_TO_MARKET[l.stat])
+              .filter((m): m is AllowedOddsMarket => Boolean(m && !mergedSet.has(m)));
+            remainingPartialMarkets = Array.from(
+              new Set([...partialPendingMarkets.filter((m) => !mergedSet.has(m)), ...freshPlacedMissing])
+            );
+          } else {
+            nextCaptures = [...prevCaptures, capture];
+            const captureSet = new Set<string>(capture.markets || []);
+            const freshPlacedMissing = freshLogEntries
+              .map((e) => e.log)
+              .filter((l) => l.settled !== true && isConfirmedPlacedBetWorker(l))
+              .map((l) => STAT_TO_MARKET[l.stat])
+              .filter((m): m is AllowedOddsMarket => Boolean(m && !captureSet.has(m)));
+            remainingPartialMarkets = Array.from(
+              new Set([...partialPendingMarkets.filter((m) => !captureSet.has(m)), ...freshPlacedMissing])
+            );
+          }
+        } else {
+          nextCaptures = [...prevCaptures, capture];
+          if (nextCaptures.length > 20) {
+            nextCaptures = [capture, ...nextCaptures.slice(-19)];
+          }
+          closingSnapshotsToday += 1;
         }
 
-        closingSnapshotsToday += 1;
         capturedCount += 1;
         lastSuccessAt = captureTs;
 
@@ -2193,36 +2790,66 @@ export async function pollClosingOddsWorker(
         };
         recentLogs = [...recentLogs, logEntry].slice(-50);
 
+        const triggerCommitStmt =
+          remainingPartialMarkets.length > 0
+            ? db
+                .prepare(
+                  `INSERT INTO closing_pending_triggers (eid, reason, pending_markets_json, queued_at, updated_at)
+                   VALUES (?, '${PARTIAL_MISSING_MARKETS_REASON}', ?, ?, ?)
+                   ON CONFLICT(eid) DO UPDATE SET
+                     reason = excluded.reason,
+                     pending_markets_json = excluded.pending_markets_json,
+                     updated_at = excluded.updated_at`
+                )
+                .bind(w.eid, JSON.stringify(remainingPartialMarkets), captureTs, captureTs)
+            : db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(w.eid);
+
         const commitStmts: WorkerD1PreparedStatement[] = [
-          db
-            .prepare(
-              `INSERT INTO closing_snapshots (
-                eid, game, start, closing_captured_at, captures_json, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(eid) DO UPDATE SET
-                game = CASE WHEN excluded.game != '' THEN excluded.game ELSE closing_snapshots.game END,
-                start = CASE WHEN excluded.start != '' THEN excluded.start ELSE closing_snapshots.start END,
-                closing_captured_at = excluded.closing_captured_at,
-                captures_json = excluded.captures_json,
-                updated_at = excluded.updated_at
-              WHERE closing_snapshots.closing_captured_at = 0`
-            )
-            .bind(
-              w.eid,
-              w.game || `${w.away} @ ${w.home}`,
-              w.start || '',
-              captureTs,
-              JSON.stringify(nextCaptures),
-              captureTs
-            ),
-          db
-            .prepare(
-              `UPDATE closing_watched_games
-               SET closing_captured_at = ?, closing_status = 'captured',
-                   closing_failure_reason = '', in_flight_until = 0, updated_at = ?
-               WHERE eid = ?`
-            )
-            .bind(captureTs, captureTs, w.eid),
+          isPartialFollowUp
+            ? db
+                .prepare(
+                  `UPDATE closing_snapshots
+                   SET captures_json = ?, updated_at = ?
+                   WHERE eid = ?`
+                )
+                .bind(JSON.stringify(nextCaptures), captureTs, w.eid)
+            : db
+                .prepare(
+                  `INSERT INTO closing_snapshots (
+                    eid, game, start, closing_captured_at, captures_json, updated_at
+                  ) VALUES (?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(eid) DO UPDATE SET
+                    game = CASE WHEN excluded.game != '' THEN excluded.game ELSE closing_snapshots.game END,
+                    start = CASE WHEN excluded.start != '' THEN excluded.start ELSE closing_snapshots.start END,
+                    closing_captured_at = excluded.closing_captured_at,
+                    captures_json = excluded.captures_json,
+                    updated_at = excluded.updated_at
+                  WHERE closing_snapshots.closing_captured_at = 0`
+                )
+                .bind(
+                  w.eid,
+                  w.game || `${w.away} @ ${w.home}`,
+                  w.start || '',
+                  captureTs,
+                  JSON.stringify(nextCaptures),
+                  captureTs
+                ),
+          isPartialFollowUp
+            ? db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET in_flight_until = 0, updated_at = ?
+                   WHERE eid = ?`
+                )
+                .bind(captureTs, w.eid)
+            : db
+                .prepare(
+                  `UPDATE closing_watched_games
+                   SET closing_captured_at = ?, closing_status = 'captured',
+                       closing_failure_reason = '', in_flight_until = 0, updated_at = ?
+                   WHERE eid = ?`
+                )
+                .bind(captureTs, captureTs, w.eid),
           db
             .prepare(
               `INSERT INTO closing_daily_budget (
@@ -2237,7 +2864,7 @@ export async function pollClosingOddsWorker(
             )
             .bind(
               today,
-              1,
+              isPartialFollowUp ? 0 : 1,
               creditsSpentForGame,
               skippedBudgetToday,
               JSON.stringify(Array.from(skippedEidsSet).slice(-100)),
@@ -2263,9 +2890,11 @@ export async function pollClosingOddsWorker(
               JSON.stringify(recentLogs),
               captureTs
             ),
+          // Always keep trigger update/delete inside chunk 0 with snapshot commit
+          triggerCommitStmt,
         ];
 
-        for (const entry of gameLogEntries) {
+        for (const entry of effectiveLogEntries) {
           const enriched = enrichShadowLogWithClosingCaptureWorker(
             entry.log,
             capture,
@@ -2291,10 +2920,25 @@ export async function pollClosingOddsWorker(
         }
 
         for (let cStart = 0; cStart < commitStmts.length; cStart += 50) {
+          // Recheck headroom before every D1 commit chunk so multi-chunk commits never
+          // consume the 21-subrequest push reserve (+1 for finally lock release).
+          if (effectiveClosingLimit - budget.used <= lockReleaseReserve) {
+            finalStatus = `partial:deferred_commit_chunks=${Math.ceil((commitStmts.length - cStart) / 50)}`;
+            break;
+          }
           budget.used += 1;
           await db.batch(commitStmts.slice(cStart, cStart + 50));
           if (cStart === 0) {
             budgetBatchCommitted = true;
+            if (remainingPartialMarkets.length > 0) {
+              pendingTriggerEids.add(w.eid);
+              partialPendingEids.add(w.eid);
+              pendingMarketsByEid.set(w.eid, remainingPartialMarkets);
+            } else {
+              pendingTriggerEids.delete(w.eid);
+              partialPendingEids.delete(w.eid);
+              pendingMarketsByEid.delete(w.eid);
+            }
           }
         }
       } catch (err) {
@@ -2308,16 +2952,24 @@ export async function pollClosingOddsWorker(
             : 'Odds API request failed';
         if (effectiveClosingLimit - budget.used > lockReleaseReserve) {
           const errStmts: WorkerD1PreparedStatement[] = [
-            db
-              .prepare(
-                `UPDATE closing_watched_games
-                 SET closing_status = 'error',
-                     closing_failure_reason = ?,
-                     in_flight_until = 0,
-                     updated_at = ?
-                 WHERE eid = ? AND closing_captured_at = 0`
-              )
-              .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid),
+            isPartialFollowUp
+              ? db
+                  .prepare(
+                    `UPDATE closing_watched_games
+                     SET in_flight_until = 0, updated_at = ?
+                     WHERE eid = ?`
+                  )
+                  .bind(Date.now(), w.eid)
+              : db
+                  .prepare(
+                    `UPDATE closing_watched_games
+                     SET closing_status = 'error',
+                         closing_failure_reason = ?,
+                         in_flight_until = 0,
+                         updated_at = ?
+                     WHERE eid = ? AND closing_captured_at = 0`
+                  )
+                  .bind(`Capture error: ${msg}`.slice(0, 200), Date.now(), w.eid),
           ];
           if (creditsSpentForGame > 0 && !budgetBatchCommitted) {
             errStmts.push(
@@ -2348,6 +3000,153 @@ export async function pollClosingOddsWorker(
             budgetBatchCommitted = true;
           }
         }
+      }
+      }
+      // End of pass 0: if sufficient headroom remains, check closing_pending_triggers once
+      // so any in-window bet registered while this poll held closing_cron_lock is drained immediately.
+      // An earlier partial:deferred_past_tip status must not block an otherwise valid second pass.
+      const canDrainAfterPass0 =
+        !finalStatus.startsWith('partial:deferred_due=') &&
+        !finalStatus.startsWith('partial:deferred_commit_chunks=');
+      if (pass === 0 && canDrainAfterPass0 && effectiveClosingLimit - budget.used >= 8) {
+        budget.used += 1;
+        const drainPendingRes = await db
+          .prepare(
+            `SELECT eid, reason, pending_markets_json, queued_at, updated_at
+             FROM closing_pending_triggers
+             ORDER BY queued_at ASC
+             LIMIT 20`
+          )
+          .all<{
+            eid: string;
+            reason?: string;
+            pending_markets_json?: string;
+            queued_at?: number;
+            updated_at?: number;
+          }>();
+        for (const r of drainPendingRes?.results || []) {
+          const eid = String(r.eid || '');
+          if (!VALID_EID_RE.test(eid)) continue;
+          if (r.reason === PARTIAL_MISSING_MARKETS_REASON) {
+            const markets = parsePendingMarketsJson(r.pending_markets_json);
+            if (markets.length > 0) {
+              partialPendingEids.add(eid);
+              pendingMarketsByEid.set(eid, markets);
+            }
+          }
+        }
+        const drainCandidateEids = Array.from(
+          new Set(
+            (drainPendingRes?.results || [])
+              .map((r) => String(r.eid || ''))
+              .filter(
+                (eid) =>
+                  VALID_EID_RE.test(eid) &&
+                  (!attemptedThisRun.has(eid) || deferredPlacedRaceEids.has(eid))
+              )
+          )
+        );
+        if (drainCandidateEids.length === 0 || effectiveClosingLimit - budget.used < 7) {
+          break;
+        }
+        const placeholders = drainCandidateEids.map(() => '?').join(', ');
+        budget.used += 1;
+        const [drainWatchRes, drainLogRes, drainSnapRes] = await db.batch([
+          db
+            .prepare(
+              `SELECT eid, game, start, start_ms, home, away, pending_bets_count, shadow_legs_count,
+                      markets_json, owner_uid, owner_email, closing_captured_at, closing_status,
+                      closing_failure_reason, in_flight_until, updated_at
+               FROM closing_watched_games
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...drainCandidateEids),
+          db
+            .prepare(
+              `SELECT id, eid, owner_uid, settled, closing_captured_at, created_at, payload_json, updated_at
+               FROM closing_shadow_logs
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...drainCandidateEids),
+          db
+            .prepare(
+              `SELECT eid, closing_captured_at, captures_json
+               FROM closing_snapshots
+               WHERE eid IN (${placeholders})`
+            )
+            .bind(...drainCandidateEids),
+        ]);
+        const drainWatchedRows = (drainWatchRes?.results || []) as unknown as WatchedGameRow[];
+        const drainWatchedMap = new Map(drainWatchedRows.map((r) => [r.eid, r]));
+        const drainNowMs = nowMs + Math.max(0, Date.now() - wallStartMs);
+        const nextDueGames: WatchedGameRow[] = [];
+        const drainStaleDeletes: WorkerD1PreparedStatement[] = [];
+
+        for (const r of (drainLogRes?.results || []) as unknown as ClosingShadowLogRow[]) {
+          const parsed = safeParseShadowLog(r.payload_json);
+          if (!parsed) continue;
+          const arr = logsByEid.get(r.eid) || [];
+          const existingIdx = arr.findIndex((item) => item.dbId === r.id);
+          if (existingIdx >= 0) {
+            arr[existingIdx] = { dbId: r.id, log: parsed };
+          } else {
+            arr.push({ dbId: r.id, log: parsed });
+          }
+          logsByEid.set(r.eid, arr);
+        }
+        for (const r of (drainSnapRes?.results || []) as unknown as Array<{
+          eid: string;
+          closing_captured_at?: number;
+          captures_json?: string;
+        }>) {
+          existingSnapshotsByEid.set(r.eid, {
+            closingCapturedAt: Number(r.closing_captured_at) || 0,
+            capturesJson: typeof r.captures_json === 'string' ? r.captures_json : '[]',
+          });
+        }
+
+        for (const eid of drainCandidateEids) {
+          const dw = drainWatchedMap.get(eid);
+          const ds = existingSnapshotsByEid.get(eid);
+          const isDrainPartial = partialPendingEids.has(eid);
+          if (
+            !dw ||
+            dw.closing_status === 'snapshot_missing' ||
+            (Number(dw.pending_bets_count) < 1 && Number(dw.shadow_legs_count) < 1) ||
+            (!isDrainPartial && (Number(dw.closing_captured_at) > 0 || Number(ds?.closingCapturedAt || 0) > 0))
+          ) {
+            drainStaleDeletes.push(
+              db.prepare(`DELETE FROM closing_pending_triggers WHERE eid = ?`).bind(eid)
+            );
+            pendingTriggerEids.delete(eid);
+            partialPendingEids.delete(eid);
+            pendingMarketsByEid.delete(eid);
+            continue;
+          }
+          const dStartMs = dw.start_ms > 0 ? dw.start_ms : parseStartMs(dw.start);
+          const dMsToTip = dStartMs - drainNowMs;
+          if (
+            dw.home &&
+            dw.away &&
+            dStartMs > 0 &&
+            dMsToTip >= 0 &&
+            dMsToTip <= CLOSING_WINDOW_MS &&
+            dw.in_flight_until <= drainNowMs
+          ) {
+            pendingTriggerEids.add(eid);
+            if (!attemptedThisRun.has(eid)) inWindowCount++;
+            nextDueGames.push(dw);
+          }
+        }
+        const drainDeleteReserve = Math.max(lockReleaseReserve, deferredRaceMinPass1Remaining);
+        if (drainStaleDeletes.length > 0 && effectiveClosingLimit - budget.used > drainDeleteReserve) {
+          budget.used += 1;
+          await db.batch(drainStaleDeletes);
+        }
+        if (nextDueGames.length === 0) break;
+        currentDueGames = nextDueGames;
+      } else {
+        break;
       }
     }
 

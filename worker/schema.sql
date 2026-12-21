@@ -149,3 +149,13 @@ CREATE TABLE IF NOT EXISTS odds_api_daily_stats (
   updated_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day, scope_uid)
 );
+
+-- Durable queue for in-window closing-odds capture triggers blocked by closing_cron_lock
+-- or awaiting retry after transient errors, daily budget, monthly quota, or new placed-leg race.
+CREATE TABLE IF NOT EXISTS closing_pending_triggers (
+  eid TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT 'in_window_sync',
+  pending_markets_json TEXT NOT NULL DEFAULT '[]',
+  queued_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
