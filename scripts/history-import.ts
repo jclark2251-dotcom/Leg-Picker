@@ -141,6 +141,18 @@ export interface GameProcessOutcome {
   error?: string;
 }
 
+export interface ParsedDataSummary {
+  finalGamesParsed: number;
+  playerGameRows: number;
+  playedRows: number;
+  dnpRows: number;
+  unknownRows: number;
+  teamGameStatRows: number;
+  incompletePlayerRows: number;
+  missingRequiredFieldValues: number;
+  missingOptionalFieldValues: number;
+}
+
 export interface CollectorRunSummary {
   runId: string;
   cliMode: CollectorMode;
@@ -153,8 +165,49 @@ export interface CollectorRunSummary {
   gamesErrored: number;
   totalRowsWrittenActual: number;
   persistedDayUsage: Record<string, number>;
+  parsedData: ParsedDataSummary;
   outcomes: GameProcessOutcome[];
   warnings: string[];
+}
+
+function createEmptyParsedDataSummary(): ParsedDataSummary {
+  return {
+    finalGamesParsed: 0,
+    playerGameRows: 0,
+    playedRows: 0,
+    dnpRows: 0,
+    unknownRows: 0,
+    teamGameStatRows: 0,
+    incompletePlayerRows: 0,
+    missingRequiredFieldValues: 0,
+    missingOptionalFieldValues: 0,
+  };
+}
+
+function accumulateParsedDataSummary(
+  target: ParsedDataSummary,
+  parsed: ParsedEspnGameSummary
+): void {
+  target.finalGamesParsed += 1;
+  target.playerGameRows += parsed.players.length;
+  target.teamGameStatRows += parsed.teams.length;
+
+  for (const row of parsed.players) {
+    if (row.playerStatus === 'played') {
+      target.playedRows += 1;
+    } else if (row.playerStatus === 'dnp') {
+      target.dnpRows += 1;
+    } else if (row.playerStatus === 'unknown') {
+      target.unknownRows += 1;
+    }
+
+    if (row.playerStatus !== 'dnp' && (!row.structureComplete || !row.valuesComplete)) {
+      target.incompletePlayerRows += 1;
+    }
+
+    target.missingRequiredFieldValues += row.missingRequiredFields.length;
+    target.missingOptionalFieldValues += row.missingOptionalFields.length;
+  }
 }
 
 export class MeteringError extends Error {
@@ -1409,6 +1462,7 @@ export async function runHistoryImport(
 
   const outcomes: GameProcessOutcome[] = [];
   const runWarnings: string[] = [];
+  const parsedData = createEmptyParsedDataSummary();
   let gamesImported = 0;
   let gamesSkipped = 0;
   let gamesErrored = 0;
@@ -1445,6 +1499,7 @@ export async function runHistoryImport(
         gamesErrored: 0,
         totalRowsWrittenActual: budget.totalActualRowsWritten,
         persistedDayUsage: Object.fromEntries(budget.dayTotals),
+        parsedData,
         outcomes: [],
         warnings: ['insufficient_budget_for_run_start'],
       };
@@ -1630,6 +1685,7 @@ export async function runHistoryImport(
       const gameWarnings = [...parsed.warnings, ...dedup.warnings];
 
       if (config.dryRun || !budget || !d1) {
+        accumulateParsedDataSummary(parsedData, parsed);
         gamesImported++;
         outcomes.push({
           eventId,
@@ -1739,6 +1795,7 @@ export async function runHistoryImport(
         break;
       }
 
+      accumulateParsedDataSummary(parsedData, parsed);
       gamesImported++;
       outcomes.push({
         eventId,
@@ -1817,6 +1874,7 @@ export async function runHistoryImport(
     gamesErrored,
     totalRowsWrittenActual: budget ? budget.totalActualRowsWritten : 0,
     persistedDayUsage: budget ? Object.fromEntries(budget.dayTotals) : {},
+    parsedData,
     outcomes,
     warnings: runWarnings,
   };

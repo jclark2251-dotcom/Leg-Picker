@@ -771,6 +771,135 @@ async function main() {
     assert.equal(summary.totalRowsWrittenActual, 0);
     assert.equal(summary.outcomes[0].status, 'dry_run_final');
     assert.equal(summary.outcomes[1].status, 'skipped_nonfinal');
+    assert.deepEqual(summary.parsedData, {
+      finalGamesParsed: 1,
+      playerGameRows: 5,
+      playedRows: 3,
+      dnpRows: 1,
+      unknownRows: 1,
+      teamGameStatRows: 2,
+      incompletePlayerRows: 2,
+      missingRequiredFieldValues: 2,
+      missingOptionalFieldValues: 1,
+    });
+    assert.equal(
+      summary.parsedData.playedRows +
+        summary.parsedData.dnpRows +
+        summary.parsedData.unknownRows,
+      summary.parsedData.playerGameRows
+    );
+  });
+
+  await test('parsedData summary accumulates final games, excludes skipped games, counts structural gaps, and is present on early return', async () => {
+    const mock = makeMockFetch({
+      '300': () => jsonResponse(makeSummaryFixture({ eventId: '300', seasonType: 2 })),
+      '301': () =>
+        jsonResponse(
+          makeSummaryFixture({
+            eventId: '301',
+            seasonType: 3,
+            athletesGS: [
+              // Played complete (0 missing)
+              {
+                athlete: { id: 'g2_ok', displayName: 'Clean Starter', position: { abbreviation: 'G' } },
+                active: true, starter: true, didNotPlay: false,
+                stats: ['35', '22', '8-15', '3-6', '3-3', '4', '6', '2', '1', '0', '1', '3', '2', '+9'],
+              },
+              // Non-DNP with structureComplete=false (short stats array) -> unknown & incomplete
+              {
+                athlete: { id: 'g2_short', displayName: 'Short Stats', position: { abbreviation: 'F' } },
+                active: true, starter: false, didNotPlay: false,
+                stats: ['15', '8'],
+              },
+              // Normal DNP with empty stats -> MUST NOT count as incomplete
+              {
+                athlete: { id: 'g2_dnp', displayName: 'Healthy DNP', position: { abbreviation: 'C' } },
+                active: false, starter: false, didNotPlay: true,
+                reason: "COACH'S DECISION",
+                stats: [],
+              },
+            ],
+            athletesBOS: [
+              // Played with 2 missing required (pts, reb) and 2 missing optional (tov, plusMinus)
+              {
+                athlete: { id: 'g2_miss', displayName: 'Missing Fields', position: { abbreviation: 'F' } },
+                active: true, starter: true, didNotPlay: false,
+                stats: ['29', '--', '4-10', '1-4', '2-2', '--', '3', '--', '1', '1', '0', '2', '3', '--'],
+              },
+            ],
+          })
+        ),
+      // Skipped preseason game (must NOT contribute to parsedData)
+      '302': () =>
+        jsonResponse(makeSummaryFixture({ eventId: '302', seasonType: 1, statusName: 'STATUS_FINAL', completed: true })),
+    });
+
+    const drySummary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        maxGames: 3,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: true,
+        eventIds: ['300', '301', '302'],
+      },
+      { fetchImpl: mock.fetchImpl, sleepImpl: async () => {}, log: () => {} }
+    );
+
+    assert.equal(drySummary.gamesImported, 2);
+    assert.equal(drySummary.gamesSkipped, 1);
+    assert.deepEqual(drySummary.parsedData, {
+      finalGamesParsed: 2,
+      playerGameRows: 9, // 5 from 300 + 4 from 301
+      playedRows: 5, // 3 from 300 + 2 from 301 (g2_ok, g2_miss)
+      dnpRows: 2, // 1 from 300 + 1 from 301 (g2_dnp)
+      unknownRows: 2, // 1 from 300 + 1 from 301 (g2_short)
+      teamGameStatRows: 4, // 2 from 300 + 2 from 301
+      incompletePlayerRows: 4, // 2 from 300 + 2 from 301 (g2_short, g2_miss)
+      missingRequiredFieldValues: 4, // 2 from 300 + 2 from 301 (pts, reb on g2_miss)
+      missingOptionalFieldValues: 3, // 1 from 300 + 2 from 301 (tov, plusMinus on g2_miss)
+    });
+    assert.equal(
+      drySummary.parsedData.playedRows +
+        drySummary.parsedData.dnpRows +
+        drySummary.parsedData.unknownRows,
+      drySummary.parsedData.playerGameRows
+    );
+
+    // Early paused_quota return before run start must also include empty parsedData
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 22, 13, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now);
+    const earlySummary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 1,
+        dailyWriteCap: 1, // too small for run start
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['300'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(earlySummary.status, 'paused_quota');
+    assert.deepEqual(earlySummary.parsedData, {
+      finalGamesParsed: 0,
+      playerGameRows: 0,
+      playedRows: 0,
+      dnpRows: 0,
+      unknownRows: 0,
+      teamGameStatRows: 0,
+      incompletePlayerRows: 0,
+      missingRequiredFieldValues: 0,
+      missingOptionalFieldValues: 0,
+    });
+    db.close();
   });
 
   await test('missing or invalid D1 meta.rows_written fails closed without refund', async () => {
