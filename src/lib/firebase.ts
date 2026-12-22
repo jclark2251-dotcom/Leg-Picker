@@ -21,6 +21,7 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
   query,
@@ -46,7 +47,17 @@ import type {
 import { hasConfirmedBoxscoreStats } from './shadowLog';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+})();
 export const auth = (() => {
   try {
     return initializeAuth(app, {
@@ -128,11 +139,24 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return;
+    } catch (error) {
+      const isOfflineMsg =
+        error instanceof Error && error.message.includes('the client is offline');
+      if (!isOfflineMsg) {
+        // Server responded (e.g. expected permission-denied on test/connection), confirming reachability.
+        return;
+      }
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        console.error('Please check your Firebase configuration.');
+      }
     }
   }
 }
