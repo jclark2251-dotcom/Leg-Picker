@@ -1240,8 +1240,8 @@ export function parseRetryAfterMs(headerVal: string | null, nowMs: number): numb
   return 0;
 }
 
-class EspnPacer {
-  private lastRequestAt = 0;
+export class EspnPacer {
+  private lastCompletedAt = 0;
 
   constructor(
     private readonly pacingMs: number,
@@ -1251,12 +1251,16 @@ class EspnPacer {
 
   async wait(extraDelayMs = 0): Promise<void> {
     const now = this.nowImpl();
-    const minWait = this.lastRequestAt > 0 ? Math.max(0, this.lastRequestAt + this.pacingMs - now) : 0;
+    const minWait =
+      this.lastCompletedAt > 0 ? Math.max(0, this.lastCompletedAt + this.pacingMs - now) : 0;
     const delay = Math.max(minWait, extraDelayMs);
     if (delay > 0) {
       await this.sleepImpl(delay);
     }
-    this.lastRequestAt = this.nowImpl();
+  }
+
+  markCompleted(): void {
+    this.lastCompletedAt = this.nowImpl();
   }
 }
 
@@ -1279,9 +1283,11 @@ export async function fetchEspnSummaryWithRetry(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
 
-    let res: Response;
+    let outcome: EspnFetchResult | null = null;
+    let sleepAfterMs = 0;
+
     try {
-      res = await opts.fetchImpl(url, {
+      const res = await opts.fetchImpl(url, {
         method: 'GET',
         headers: {
           Accept: 'application/json',
@@ -1289,71 +1295,73 @@ export async function fetchEspnSummaryWithRetry(
         },
         signal: controller.signal,
       });
-    } catch (err) {
-      clearTimeout(timer);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (attempt < opts.maxRetries) {
-        const backoff = opts.baseBackoffMs * Math.pow(2, attempt);
-        await opts.sleepImpl(backoff);
-        continue;
-      }
-      return { ok: false, kind: 'transient', status: null, error: `network_or_timeout: ${msg}` };
-    }
-    clearTimeout(timer);
 
-    if (res.status === 200) {
-      try {
-        const data = (await res.json()) as unknown;
-        if (!data || typeof data !== 'object' || Array.isArray(data)) {
-          return { ok: false, kind: 'permanent', status: 200, error: 'invalid_json_root' };
+      if (res.status === 200) {
+        try {
+          const data = (await res.json()) as unknown;
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            outcome = { ok: false, kind: 'permanent', status: 200, error: 'invalid_json_root' };
+          } else {
+            outcome = { ok: true, status: 200, summary: data as RawEspnSummary };
+          }
+        } catch (err) {
+          outcome = {
+            ok: false,
+            kind: 'permanent',
+            status: 200,
+            error: `invalid_json: ${err instanceof Error ? err.message : String(err)}`,
+          };
         }
-        return { ok: true, status: 200, summary: data as RawEspnSummary };
-      } catch (err) {
-        return {
+      } else if (res.status === 429) {
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), opts.nowImpl());
+        if (attempt < opts.maxRetries) {
+          sleepAfterMs = Math.max(retryAfterMs, opts.baseBackoffMs * Math.pow(2, attempt));
+        } else {
+          outcome = {
+            ok: false,
+            kind: 'rate_limit',
+            status: 429,
+            error: `http_429_exhausted_after_${opts.maxRetries + 1}_attempts`,
+          };
+        }
+      } else if (res.status >= 500 && res.status <= 599) {
+        if (attempt < opts.maxRetries) {
+          sleepAfterMs = opts.baseBackoffMs * Math.pow(2, attempt);
+        } else {
+          outcome = {
+            ok: false,
+            kind: 'transient',
+            status: res.status,
+            error: `http_${res.status}_exhausted_after_${opts.maxRetries + 1}_attempts`,
+          };
+        }
+      } else {
+        // 400, 401, 403, 404, 410, 422, etc. are permanent errors — do not retry.
+        outcome = {
           ok: false,
           kind: 'permanent',
-          status: 200,
-          error: `invalid_json: ${err instanceof Error ? err.message : String(err)}`,
+          status: res.status,
+          error: `http_${res.status}_permanent`,
         };
       }
-    }
-
-    if (res.status === 429) {
-      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), opts.nowImpl());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       if (attempt < opts.maxRetries) {
-        const backoff = Math.max(retryAfterMs, opts.baseBackoffMs * Math.pow(2, attempt));
-        await opts.sleepImpl(backoff);
-        continue;
+        sleepAfterMs = opts.baseBackoffMs * Math.pow(2, attempt);
+      } else {
+        outcome = { ok: false, kind: 'transient', status: null, error: `network_or_timeout: ${msg}` };
       }
-      return {
-        ok: false,
-        kind: 'rate_limit',
-        status: 429,
-        error: `http_429_exhausted_after_${opts.maxRetries + 1}_attempts`,
-      };
+    } finally {
+      clearTimeout(timer);
+      opts.pacer.markCompleted();
     }
 
-    if (res.status >= 500 && res.status <= 599) {
-      if (attempt < opts.maxRetries) {
-        const backoff = opts.baseBackoffMs * Math.pow(2, attempt);
-        await opts.sleepImpl(backoff);
-        continue;
-      }
-      return {
-        ok: false,
-        kind: 'transient',
-        status: res.status,
-        error: `http_${res.status}_exhausted_after_${opts.maxRetries + 1}_attempts`,
-      };
+    if (outcome !== null) {
+      return outcome;
     }
-
-    // 400, 401, 403, 404, 410, 422, etc. are permanent errors — do not retry.
-    return {
-      ok: false,
-      kind: 'permanent',
-      status: res.status,
-      error: `http_${res.status}_permanent`,
-    };
+    if (sleepAfterMs > 0) {
+      await opts.sleepImpl(sleepAfterMs);
+    }
   }
 
   return { ok: false, kind: 'transient', status: null, error: 'unexpected_retry_exit' };

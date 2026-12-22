@@ -637,7 +637,7 @@ async function main() {
 
     // Direct invalid JSON check
     const badJson = await fetchEspnSummaryWithRetry('999', {
-      pacer: { wait: async () => {} } as never,
+      pacer: { wait: async () => {}, markCompleted: () => {} } as never,
       fetchImpl: (async () => new Response('{not json', { status: 200 })) as typeof fetch,
       sleepImpl: async () => {},
       nowImpl: () => 0,
@@ -647,6 +647,95 @@ async function main() {
     });
     assert.equal(badJson.ok, false);
     if (!badJson.ok) assert.equal(badJson.kind, 'permanent');
+  });
+
+  await test('slow ESPN responses still wait a full >= 1000ms after completion before next request', async () => {
+    let now = 10_000;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const timeline: Array<{ eventId: string; startAt: number; endAt: number; status: number }> = [];
+    const attempts: Record<string, number> = {};
+
+    const sleepImpl = async (ms: number) => {
+      now += ms;
+    };
+
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const m = String(input).match(/event=(\d+)/);
+      const eventId = m ? m[1] : String(input);
+      attempts[eventId] = (attempts[eventId] || 0) + 1;
+
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const startAt = now;
+
+      // Simulate slow network latency exceeding pacing_ms (1000ms)
+      let durationMs = 2500;
+      let status = 200;
+      let headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      let body: unknown = makeSummaryFixture({ eventId });
+
+      if (eventId === '700') {
+        durationMs = 2500; // slow 200
+      } else if (eventId === '701' && attempts[eventId] === 1) {
+        durationMs = 1800; // slow 503 triggering retry with baseBackoffMs=400
+        status = 503;
+        body = { error: 'temporary' };
+      } else if (eventId === '702') {
+        durationMs = 1500; // slow permanent 404
+        status = 404;
+        body = { error: 'missing' };
+      } else if (eventId === '703' && attempts[eventId] === 1) {
+        durationMs = 1500; // slow 429 with Retry-After: 2
+        status = 429;
+        headers = { ...headers, 'Retry-After': '2' };
+        body = { error: 'rate_limit' };
+      } else {
+        durationMs = 1200;
+      }
+
+      now += durationMs;
+      const endAt = now;
+      inFlight--;
+      timeline.push({ eventId, startAt, endAt, status });
+      return new Response(JSON.stringify(body), { status, headers });
+    }) as typeof fetch;
+
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        maxGames: 4,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: true,
+        maxRetries: 2,
+        baseBackoffMs: 400,
+        eventIds: ['700', '701', '702', '703'],
+      },
+      { fetchImpl, sleepImpl, nowImpl: () => now, log: () => {} }
+    );
+
+    assert.equal(summary.status, 'completed');
+    assert.equal(maxInFlight, 1, 'Requests must remain strictly sequential');
+    // 700 (200), 701 (503, 200), 702 (404), 703 (429, 200) = 6 requests
+    assert.equal(timeline.length, 6);
+
+    for (let i = 1; i < timeline.length; i++) {
+      const prev = timeline[i - 1];
+      const curr = timeline[i];
+      const gap = curr.startAt - prev.endAt;
+      assert.ok(
+        gap >= 1000,
+        `Expected >= 1000ms gap after ${prev.eventId}(${prev.status}) ended at ${prev.endAt} before ${curr.eventId} started at ${curr.startAt}, got ${gap}ms`
+      );
+    }
+
+    // Verify 429 Retry-After: 2 respected from completion of the slow 429 response
+    const idx429 = timeline.findIndex((t) => t.eventId === '703' && t.status === 429);
+    assert.equal(timeline[idx429 + 1].startAt - timeline[idx429].endAt, 2000);
   });
 
   // -------------------------------------------------------------------------
