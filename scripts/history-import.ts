@@ -51,14 +51,25 @@ export const PER_GAME_UPPER_BOUND = 150;
 export const PARSER_VERSION = 1;
 
 /**
- * Curated ESPN event IDs previously verified read-only in this project:
- *   - 401360460: 2021-22 regular season (COACH'S DECISION / active=false on played starter)
- *   - 401442535: 2021-22 Finals G6 (seasontype=3, team turnover split & turnoverPoints)
- *   - 401585183: 2023-24 regular season (COACH'S DECISION / active=false on Dillon Brooks)
- *   - 401607495: 2023-24 NBA Cup Final (season.type=2 + gameNote)
- *   - 401704921: 2024-25 regular season (MIN='--' unknown edge case)
- *   - 401705090: 2024-25 STATUS_POSTPONED (state='post', completed=false exclusion check)
- * Additional verified event IDs (up to 15 total) may be passed explicitly via --event-ids.
+ * Curated ESPN event IDs verified read-only via ESPN public scoreboard & summary APIs
+ * (15 total = TEST_SAMPLE_MAX_GAMES; covers seasons 2021-22 through 2025-26):
+ *   Existing 6:
+ *   - 401360460: 2021-22 (2022, type 2) TOR @ MIL 2022-01-15 (COACH'S DECISION / active=false on played starter)
+ *   - 401442535: 2021-22 (2022, type 3) GS @ BOS Finals G6 2022-06-17 (team turnover split & turnoverPoints)
+ *   - 401585183: 2023-24 (2024, type 2) HOU @ PHI 2024-01-15 (COACH'S DECISION / active=false on Dillon Brooks)
+ *   - 401607495: 2023-24 (2024, type 2) IND @ LAL NBA Cup Final 2023-12-10 (isCupFinal=true via gameNote)
+ *   - 401704921: 2024-25 (2025, type 2) MIN @ GS 2024-12-09 (MIN='--' unknown edge case)
+ *   - 401705090: 2024-25 (2025, type 2) CHA @ LAL 2025-01-10 (STATUS_POSTPONED, completed=false exclusion check)
+ *   Added 9:
+ *   - 401468805: 2022-23 (2023, type 2) GS @ CHI 2023-01-15 (regular season)
+ *   - 401539672: 2022-23 (2023, type 5) MIN @ LAL 2023-04-12 (play-in)
+ *   - 401544850: 2022-23 (2023, type 3) MIA @ DEN Finals G5 2023-06-13 (playoffs)
+ *   - 401654655: 2023-24 (2024, type 5) LAL @ NO 2024-04-16 (play-in)
+ *   - 401656363: 2023-24 (2024, type 3) DAL @ BOS Finals G5 2024-06-18 (playoffs)
+ *   - 401766459: 2024-25 (2025, type 5) MEM @ GS 2025-04-16 (play-in)
+ *   - 401766128: 2024-25 (2025, type 3) IND @ OKC Finals G7 2025-06-23 (playoffs; MIN='--' unknown edge case)
+ *   - 401810435: 2025-26 (2026, type 2) BOS @ MIA 2026-01-16 (regular season)
+ *   - 401859966: 2025-26 (2026, type 3) SA @ NY Finals G4 2026-06-11 (playoffs)
  */
 export const CURATED_TEST_SAMPLE_EVENT_IDS: readonly string[] = [
   '401360460',
@@ -67,6 +78,15 @@ export const CURATED_TEST_SAMPLE_EVENT_IDS: readonly string[] = [
   '401607495',
   '401704921',
   '401705090',
+  '401468805',
+  '401539672',
+  '401544850',
+  '401654655',
+  '401656363',
+  '401766459',
+  '401766128',
+  '401810435',
+  '401859966',
 ];
 
 export type CollectorMode = 'test_sample' | 'discover' | 'backfill' | 'retry' | 'recheck';

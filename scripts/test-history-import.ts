@@ -339,6 +339,76 @@ async function main() {
     );
   });
 
+  await test('expanded curated test sample contains 15 unique verified IDs covering 2021-22 through 2025-26', () => {
+    const originalSix = [
+      '401360460',
+      '401442535',
+      '401585183',
+      '401607495',
+      '401704921',
+      '401705090',
+    ];
+    const verifiedMeta: Array<{
+      eventId: string;
+      dateUtc: string;
+      seasonYear: number;
+      seasonType: 2 | 3 | 5;
+      isFinal: boolean;
+    }> = [
+      { eventId: '401360460', dateUtc: '2022-01-15T23:30Z', seasonYear: 2022, seasonType: 2, isFinal: true },
+      { eventId: '401442535', dateUtc: '2022-06-17T01:00Z', seasonYear: 2022, seasonType: 3, isFinal: true },
+      { eventId: '401585183', dateUtc: '2024-01-15T18:00Z', seasonYear: 2024, seasonType: 2, isFinal: true },
+      { eventId: '401607495', dateUtc: '2023-12-10T01:30Z', seasonYear: 2024, seasonType: 2, isFinal: true },
+      { eventId: '401704921', dateUtc: '2024-12-09T01:30Z', seasonYear: 2025, seasonType: 2, isFinal: true },
+      { eventId: '401705090', dateUtc: '2025-01-10T03:30Z', seasonYear: 2025, seasonType: 2, isFinal: false },
+      { eventId: '401468805', dateUtc: '2023-01-15T20:30Z', seasonYear: 2023, seasonType: 2, isFinal: true },
+      { eventId: '401539672', dateUtc: '2023-04-12T02:00Z', seasonYear: 2023, seasonType: 5, isFinal: true },
+      { eventId: '401544850', dateUtc: '2023-06-13T00:30Z', seasonYear: 2023, seasonType: 3, isFinal: true },
+      { eventId: '401654655', dateUtc: '2024-04-16T23:30Z', seasonYear: 2024, seasonType: 5, isFinal: true },
+      { eventId: '401656363', dateUtc: '2024-06-18T00:30Z', seasonYear: 2024, seasonType: 3, isFinal: true },
+      { eventId: '401766459', dateUtc: '2025-04-16T02:00Z', seasonYear: 2025, seasonType: 5, isFinal: true },
+      { eventId: '401766128', dateUtc: '2025-06-23T00:00Z', seasonYear: 2025, seasonType: 3, isFinal: true },
+      { eventId: '401810435', dateUtc: '2026-01-16T00:30Z', seasonYear: 2026, seasonType: 2, isFinal: true },
+      { eventId: '401859966', dateUtc: '2026-06-11T00:30Z', seasonYear: 2026, seasonType: 3, isFinal: true },
+    ];
+
+    assert.equal(CURATED_TEST_SAMPLE_EVENT_IDS.length, 15);
+    assert.ok(CURATED_TEST_SAMPLE_EVENT_IDS.length <= TEST_SAMPLE_MAX_GAMES);
+    assert.equal(new Set(CURATED_TEST_SAMPLE_EVENT_IDS).size, 15);
+    assert.ok(CURATED_TEST_SAMPLE_EVENT_IDS.every((id) => /^\d+$/.test(id)));
+
+    for (const id of originalSix) {
+      assert.ok(CURATED_TEST_SAMPLE_EVENT_IDS.includes(id), `Missing original curated ID ${id}`);
+    }
+    assert.deepEqual(
+      [...CURATED_TEST_SAMPLE_EVENT_IDS],
+      verifiedMeta.map((m) => m.eventId)
+    );
+
+    const seasonsCovered = new Set(verifiedMeta.map((m) => m.seasonYear));
+    assert.deepEqual([...seasonsCovered].sort(), [2022, 2023, 2024, 2025, 2026]);
+
+    const finalByType = new Map<number, number>();
+    let nonFinalCount = 0;
+    for (const m of verifiedMeta) {
+      if (m.isFinal) {
+        finalByType.set(m.seasonType, (finalByType.get(m.seasonType) || 0) + 1);
+      } else {
+        nonFinalCount++;
+      }
+      assert.ok(m.seasonType === 2 || m.seasonType === 3 || m.seasonType === 5);
+    }
+    // Every season 2022-2026 has at least one final regular-season (2) and playoff (3) game
+    for (const season of [2022, 2023, 2024, 2025, 2026]) {
+      assert.ok(verifiedMeta.some((m) => m.seasonYear === season && m.seasonType === 2 && m.isFinal));
+      assert.ok(verifiedMeta.some((m) => m.seasonYear === season && m.seasonType === 3 && m.isFinal));
+    }
+    assert.equal(finalByType.get(2), 6); // 5 regular-season games + 1 NBA Cup Final (type 2)
+    assert.equal(finalByType.get(3), 5); // 5 playoff games: 2022-2026
+    assert.equal(finalByType.get(5), 3); // 3 play-in games: 2023, 2024, 2025
+    assert.equal(nonFinalCount, 1);
+  });
+
   // -------------------------------------------------------------------------
   // 2. Finality filtering, player classification, missing stats, duplicate IDs
   // -------------------------------------------------------------------------
