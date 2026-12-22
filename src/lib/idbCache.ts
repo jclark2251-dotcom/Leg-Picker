@@ -55,9 +55,27 @@ function openCacheDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_METRICS, { keyPath: 'day' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
@@ -74,6 +92,7 @@ async function idbGet<T>(storeName: string, key: string): Promise<T | null> {
       const req = store.get(key);
       req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -90,6 +109,7 @@ async function idbPut<T>(storeName: string, value: T): Promise<void> {
       store.put(value);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -106,6 +126,7 @@ async function idbGetAll<T>(storeName: string): Promise<T[]> {
       const req = store.getAll();
       req.onsuccess = () => resolve((req.result as T[]) || []);
       req.onerror = () => resolve([]);
+      tx.onabort = () => resolve([]);
     } catch {
       resolve([]);
     }
@@ -185,30 +206,46 @@ export async function pruneExpiredDeviceCache(): Promise<void> {
   const db = await openCacheDb();
   if (!db) return;
   const cutoff = Date.now() - DEVICE_TTL_MS;
-  for (const storeName of [STORE_GAMES, STORE_TEAM_DAY, STORE_SCHEDULES]) {
+  const targets: Array<{ storeName: string; keyPath: string }> = [
+    { storeName: STORE_GAMES, keyPath: 'day' },
+    { storeName: STORE_TEAM_DAY, keyPath: 'docId' },
+    { storeName: STORE_SCHEDULES, keyPath: 'teamId' },
+  ];
+
+  for (const { storeName, keyPath } of targets) {
+    const records = await idbGetAll<
+      Record<string, unknown> & { updatedAt?: number; gamelogs?: Record<string, GameLogEntry[]> }
+    >(storeName);
+
+    const keysToDelete: IDBValidKey[] = [];
+    for (const val of records) {
+      const key = val?.[keyPath];
+      if (typeof key !== 'string' && typeof key !== 'number') continue;
+      if (!val?.updatedAt || val.updatedAt < cutoff) {
+        keysToDelete.push(key);
+      } else if (storeName === STORE_TEAM_DAY) {
+        const values = Object.values(val.gamelogs || {});
+        const sample = values.find((a) => Array.isArray(a) && a.length > 0);
+        const hasDefStats =
+          sample && sample.some((g) => typeof g.BLK === 'number' && typeof g.STL === 'number');
+        if (!hasDefStats) {
+          keysToDelete.push(key);
+        }
+      }
+    }
+
+    if (keysToDelete.length === 0) continue;
+
     await new Promise<void>((resolve) => {
       try {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);
-        const req = store.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (!cursor) return;
-          const val = cursor.value as { updatedAt?: number; gamelogs?: Record<string, GameLogEntry[]> };
-          if (!val?.updatedAt || val.updatedAt < cutoff) {
-            cursor.delete();
-          } else if (storeName === STORE_TEAM_DAY) {
-            const values = Object.values(val.gamelogs || {});
-            const sample = values.find((a) => Array.isArray(a) && a.length > 0);
-            const hasDefStats = sample && sample.some((g) => typeof g.BLK === 'number' && typeof g.STL === 'number');
-            if (!hasDefStats) {
-              cursor.delete();
-            }
-          }
-          cursor.continue();
-        };
+        for (const key of keysToDelete) {
+          store.delete(key);
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch {
         resolve();
       }

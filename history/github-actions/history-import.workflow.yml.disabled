@@ -1,11 +1,18 @@
-# INACTIVE TEMPLATE — DO NOT MOVE TO .github/workflows/ UNTIL PHASE 3 APPROVAL.
+# INACTIVE TEMPLATE — DO NOT MOVE TO .github/workflows/ UNTIL EXPLICITLY APPROVED.
 # Kept outside .github/workflows/ with a .disabled extension so GitHub Actions
 # cannot discover, schedule, or execute this file automatically.
 #
-# When approved in Phase 3:
-#   1. Create scripts/history-import.ts (shared parser + D1 REST API client).
-#   2. Add the 3 GitHub Actions secrets documented in history/SETUP.md.
+# When live Phase 3B is approved:
+#   1. Create dedicated Cloudflare API token (leg-picker-history-d1-importer)
+#      with minimum D1 edit scope and verify token scoping in Cloudflare UI.
+#   2. Add the 3 GitHub Actions secrets documented in history/SETUP.md:
+#        - CLOUDFLARE_API_TOKEN
+#        - CLOUDFLARE_ACCOUNT_ID
+#        - HISTORY_D1_DATABASE_ID (ce896b72-bf03-451b-ac13-0ed3149fc4be)
 #   3. Copy/rename this file to .github/workflows/history-import.yml.
+#
+# Note: workflow input mode 'test_sample' maps internally to
+#       hist_collection_runs.mode = 'recheck' (no schema migration required).
 
 name: Historical NBA Import (leg-picker-history)
 
@@ -13,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode"
+        description: "Run mode (test_sample maps to DB mode 'recheck')"
         required: true
         type: choice
         default: test_sample
@@ -24,27 +31,32 @@ on:
           - retry
           - recheck
       season_year:
-        description: "Optional single season end year (2022=2021-22 .. 2026=2025-26, blank=all)"
+        description: "Optional single season end year (2022=2021-22 .. 2026=2025-26, ignored in test_sample)"
+        required: false
+        type: string
+        default: ""
+      event_ids:
+        description: "Optional comma-separated ESPN event IDs (defaults to curated verified sample in test_sample, max 15)"
         required: false
         type: string
         default: ""
       max_games:
-        description: "Max games to process in this run"
+        description: "Max games to process (hard cap 15 in test_sample)"
         required: true
         type: string
         default: "15"
       daily_write_cap:
-        description: "Hard cap on actual D1 meta.rows_written per UTC day (max 45000)"
+        description: "Hard cap on actual D1 meta.rows_written per UTC day (max 5000 in test_sample, 45000 otherwise)"
         required: true
         type: string
-        default: "45000"
+        default: "5000"
       pacing_ms:
         description: "Delay in ms after each ESPN request (minimum 1000)"
         required: true
         type: string
         default: "1000"
       dry_run:
-        description: "Parse & estimate writes without writing to D1"
+        description: "Parse & report without writing to D1"
         required: true
         type: boolean
         default: true
@@ -76,22 +88,35 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify required secrets are configured
+      - name: Verify target DB ID guard and required secrets
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$HISTORY_D1_DATABASE_ID" ]; then
-            echo "Missing required secrets: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, HISTORY_D1_DATABASE_ID"
+          if [ -z "$HISTORY_D1_DATABASE_ID" ]; then
+            echo "Missing required secret: HISTORY_D1_DATABASE_ID"
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: HISTORY_D1_DATABASE_ID matches protected live DB leg-picker-push."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "REJECTED: HISTORY_D1_DATABASE_ID does not match allowlisted leg-picker-history UUID."
+            exit 1
+          fi
+          if [ "${{ inputs.dry_run }}" != "true" ] && { [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; }; then
+            echo "Missing required secrets for non-dry-run: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID"
             exit 1
           fi
 
-      - name: Run collector script (placeholder — implemented in Phase 3)
+      - name: Install pinned tsx runtime (avoids full app npm install)
+        run: npx --yes tsx@4.21.0 --version
+
+      - name: Run historical NBA collector
         run: |
-          echo "Phase 1 placeholder — collector script is not implemented yet."
-          echo "Inputs: mode=${{ inputs.mode }}, season_year=${{ inputs.season_year }}, max_games=${{ inputs.max_games }}, daily_write_cap=${{ inputs.daily_write_cap }}, pacing_ms=${{ inputs.pacing_ms }}, dry_run=${{ inputs.dry_run }}"
-          # Phase 3 will replace the lines above with:
-          # npx tsx scripts/history-import.ts \
-          #   --mode="${{ inputs.mode }}" \
-          #   --season-year="${{ inputs.season_year }}" \
-          #   --max-games="${{ inputs.max_games }}" \
-          #   --daily-write-cap="${{ inputs.daily_write_cap }}" \
-          #   --pacing-ms="${{ inputs.pacing_ms }}" \
-          #   --dry-run="${{ inputs.dry_run }}"
+          npx --yes tsx@4.21.0 scripts/history-import.ts \
+            --mode="${{ inputs.mode }}" \
+            --season-year="${{ inputs.season_year }}" \
+            --event-ids="${{ inputs.event_ids }}" \
+            --max-games="${{ inputs.max_games }}" \
+            --daily-write-cap="${{ inputs.daily_write_cap }}" \
+            --pacing-ms="${{ inputs.pacing_ms }}" \
+            --dry-run="${{ inputs.dry_run }}"

@@ -1,0 +1,752 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ALLOWED_HISTORY_DB_ID,
+  BLOCKED_LIVE_DB_ID,
+  CURATED_TEST_SAMPLE_EVENT_IDS,
+  PER_GAME_UPPER_BOUND,
+  TEST_SAMPLE_MAX_GAMES,
+  TEST_SAMPLE_MAX_WRITE_CAP,
+  USAGE_WRITE_UPPER_BOUND,
+  MeteringError,
+  SafetyError,
+  buildDailyUsagePreDebitSql,
+  buildDailyUsageReconcileSql,
+  createCloudflareD1HttpClient,
+  deduplicatePlayerRows,
+  extractVerifiedD1Metrics,
+  fetchEspnSummaryWithRetry,
+  runHistoryImport,
+  toDbCollectionRunMode,
+  validateCollectorConfig,
+  validateTargetDatabaseId,
+  type D1Client,
+  type D1QueryMetrics,
+  type SqlParam,
+} from './history-import';
+import type { RawEspnSummary } from '../src/lib/espnBoxscoreParser';
+
+const LABELS = ['MIN', 'PTS', 'FG', '3PT', 'FT', 'REB', 'AST', 'TO', 'STL', 'BLK', 'OREB', 'DREB', 'PF', '+/-'];
+
+interface NodeSqliteStatement {
+  all(...params: unknown[]): Array<Record<string, unknown>>;
+  run(...params: unknown[]): { changes: number | bigint };
+}
+interface NodeSqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): NodeSqliteStatement;
+  close(): void;
+}
+
+const SCHEMA_SQL = fs.readFileSync(
+  path.resolve('history/migrations/0001_initial_schema.sql'),
+  'utf-8'
+);
+
+function makeTeamStats(overrides: Record<string, string> = {}) {
+  const defaults: Record<string, string> = {
+    'fieldGoalsMade-fieldGoalsAttempted': '38-92',
+    fieldGoalPct: '41',
+    'threePointFieldGoalsMade-threePointFieldGoalsAttempted': '19-46',
+    threePointFieldGoalPct: '41',
+    'freeThrowsMade-freeThrowsAttempted': '8-8',
+    freeThrowPct: '100',
+    totalRebounds: '44',
+    offensiveRebounds: '15',
+    defensiveRebounds: '29',
+    assists: '27',
+    steals: '13',
+    blocks: '7',
+    turnovers: '15',
+    teamTurnovers: '2',
+    totalTurnovers: '17',
+    technicalFouls: '0',
+    totalTechnicalFouls: '0',
+    flagrantFouls: '0',
+    turnoverPoints: '27',
+    fastBreakPoints: '13',
+    pointsInPaint: '32',
+    fouls: '20',
+    largestLead: '22',
+  };
+  return Object.entries({ ...defaults, ...overrides }).map(([name, displayValue]) => ({
+    name,
+    displayValue,
+  }));
+}
+
+function makeSummaryFixture(opts: {
+  eventId: string;
+  date?: string;
+  seasonYear?: number;
+  seasonType?: number;
+  statusName?: string;
+  statusState?: string;
+  completed?: boolean;
+  gameNote?: string;
+  athletesGS?: Array<Record<string, unknown>>;
+  athletesBOS?: Array<Record<string, unknown>>;
+}): RawEspnSummary {
+  return {
+    header: {
+      id: opts.eventId,
+      gameNote: opts.gameNote,
+      season: { year: opts.seasonYear ?? 2022, type: opts.seasonType ?? 3, current: false },
+      competitions: [
+        {
+          id: opts.eventId,
+          date: opts.date ?? '2022-06-17T01:00Z',
+          status: {
+            type: {
+              id: '3',
+              name: opts.statusName ?? 'STATUS_FINAL',
+              state: opts.statusState ?? 'post',
+              completed: opts.completed ?? true,
+              shortDetail: opts.completed === false ? 'Postponed' : 'Final',
+              detail: opts.completed === false ? 'Postponed' : 'Final',
+            },
+          },
+          competitors: [
+            {
+              id: '2',
+              homeAway: 'home',
+              winner: false,
+              score: '90',
+              team: { id: '2', abbreviation: 'BOS', displayName: 'Boston Celtics' },
+            },
+            {
+              id: '9',
+              homeAway: 'away',
+              winner: true,
+              score: '103',
+              team: { id: '9', abbreviation: 'GS', displayName: 'Golden State Warriors' },
+            },
+          ],
+        },
+      ],
+    },
+    boxscore: {
+      teams: [
+        {
+          team: { id: '9', abbreviation: 'GS', displayName: 'Golden State Warriors', slug: 'golden-state-warriors' },
+          homeAway: 'away',
+          statistics: makeTeamStats(),
+        },
+        {
+          team: { id: '2', abbreviation: 'BOS', displayName: 'Boston Celtics', slug: 'boston-celtics' },
+          homeAway: 'home',
+          statistics: makeTeamStats({ turnovers: '22', teamTurnovers: '1', totalTurnovers: '23', turnoverPoints: '20' }),
+        },
+      ],
+      players: [
+        {
+          team: { id: '9', abbreviation: 'GS' },
+          statistics: [
+            {
+              labels: LABELS,
+              athletes: (opts.athletesGS || [
+                {
+                  athlete: { id: '3149673', displayName: 'Pascal Siakam', position: { abbreviation: 'F' } },
+                  active: true, starter: true, didNotPlay: false, ejected: false,
+                  reason: "COACH'S DECISION",
+                  stats: ['40', '30', '11-20', '3-3', '5-9', '10', '7', '2', '1', '1', '3', '7', '3', '+7'],
+                },
+                {
+                  athlete: { id: '3155526', displayName: 'Dillon Brooks', position: { abbreviation: 'F' } },
+                  active: false, starter: true, didNotPlay: false, ejected: false,
+                  stats: ['31', '12x', '7-9', '2-3', '2-4', '6', '0', '0', '2', '0', '2', '4', '2', '--'],
+                },
+                {
+                  athlete: { id: '4433134', displayName: 'Scottie Barnes', position: { abbreviation: 'F' } },
+                  active: false, starter: false, didNotPlay: true, ejected: false,
+                  reason: 'RIGHT KNEE INJURY',
+                  stats: [],
+                },
+                {
+                  athlete: { id: '4397999', displayName: 'Cameron Parker', position: { abbreviation: 'G' } },
+                  active: false, starter: false, didNotPlay: false, ejected: false,
+                  stats: ['--', '0', '0-0', '0-0', '0-0', '0', '0', '0', '0', '0', '0', '0', '0', '0'],
+                },
+              ]) as NonNullable<NonNullable<RawEspnSummary['boxscore']>['players']>[number]['statistics'] extends Array<infer S>
+                ? S extends { athletes?: infer A } ? A : never
+                : never,
+            },
+          ],
+        },
+        {
+          team: { id: '2', abbreviation: 'BOS' },
+          statistics: [
+            {
+              labels: LABELS,
+              athletes: (opts.athletesBOS || [
+                {
+                  athlete: { id: '4065648', displayName: 'Jayson Tatum', position: { abbreviation: 'F' } },
+                  active: true, starter: true, didNotPlay: false, ejected: false,
+                  stats: ['38', '24', '9-18', '3-8', '3-4', '7', '4', '3', '1', '0', '1', '6', '2', '-8'],
+                },
+              ]) as NonNullable<NonNullable<RawEspnSummary['boxscore']>['players']>[number]['statistics'] extends Array<infer S>
+                ? S extends { athletes?: infer A } ? A : never
+                : never,
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+class SqliteMockD1 implements D1Client {
+  sqlLog: Array<{ sql: string; params: SqlParam[]; label: string; changes: number; rowsWritten: number }> = [];
+  trueRowsWritten = 0;
+  trueRowsWrittenByDay = new Map<string, number>();
+  constructor(
+    readonly db: NodeSqliteDatabase,
+    private readonly nowFn: () => number,
+    private readonly meterOverride?: (label: string, sql: string, changes: number) => number
+  ) {}
+
+  async query(sql: string, params: SqlParam[] = [], label = 'query'): Promise<D1QueryMetrics> {
+    assert.ok(!/INSERT\s+OR\s+REPLACE/i.test(sql), `Forbidden INSERT OR REPLACE in ${label}`);
+    const trimmed = sql.trim();
+    const isRead = /^(SELECT|PRAGMA|EXPLAIN)/i.test(trimmed);
+    const stmt = this.db.prepare(trimmed);
+
+    if (isRead) {
+      const results = stmt.all(...params);
+      this.sqlLog.push({ sql: trimmed, params, label, changes: 0, rowsWritten: 0 });
+      return { rowsWritten: 0, changes: 0, results };
+    }
+
+    const res = stmt.run(...params);
+    const changes = Number(res.changes);
+    const defaultRw = changes > 0 ? 1 : 0;
+    const rowsWritten = this.meterOverride ? this.meterOverride(label, trimmed, changes) : defaultRw;
+    this.trueRowsWritten += rowsWritten;
+    const day = new Date(this.nowFn()).toISOString().slice(0, 10);
+    this.trueRowsWrittenByDay.set(day, (this.trueRowsWrittenByDay.get(day) || 0) + rowsWritten);
+    this.sqlLog.push({ sql: trimmed, params, label, changes, rowsWritten });
+    return { rowsWritten, changes, results: [] };
+  }
+}
+
+function makeMockFetch(
+  handlers: Record<string, (attempt: number) => Response | Promise<Response>>
+): { fetchImpl: typeof fetch; attempts: Record<string, number>; urls: string[] } {
+  const attempts: Record<string, number> = {};
+  const urls: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    urls.push(url);
+    const m = url.match(/event=(\d+)/);
+    const eid = m ? m[1] : url;
+    attempts[eid] = (attempts[eid] || 0) + 1;
+    const fn = handlers[eid];
+    if (!fn) return new Response('Not found', { status: 404 });
+    return fn(attempts[eid]);
+  }) as typeof fetch;
+  return { fetchImpl, attempts, urls };
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...headers },
+  });
+}
+
+async function openInMemoryDb(): Promise<NodeSqliteDatabase> {
+  const mod = (await import('node:sqlite' as string)) as {
+    DatabaseSync: new (filename: string) => NodeSqliteDatabase;
+  };
+  const db = new mod.DatabaseSync(':memory:');
+  db.exec(SCHEMA_SQL);
+  return db;
+}
+
+async function main() {
+  let passed = 0;
+  async function test(name: string, fn: () => void | Promise<void>) {
+    await fn();
+    passed++;
+    console.log(`PASS: ${name}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. Database ID protection & config validation
+  // -------------------------------------------------------------------------
+  await test('database ID protection blocks live DB and unknown UUIDs', async () => {
+    assert.throws(() => validateTargetDatabaseId(BLOCKED_LIVE_DB_ID), SafetyError);
+    assert.throws(() => validateTargetDatabaseId('00000000-0000-0000-0000-000000000000'), SafetyError);
+    assert.throws(() => validateTargetDatabaseId(''), SafetyError);
+    assert.equal(validateTargetDatabaseId(ALLOWED_HISTORY_DB_ID), ALLOWED_HISTORY_DB_ID);
+
+    // HTTP client also rejects INSERT OR REPLACE and blocked DB ID
+    assert.throws(
+      () =>
+        createCloudflareD1HttpClient({
+          accountId: 'acc',
+          databaseId: BLOCKED_LIVE_DB_ID,
+          apiToken: 'tok',
+        }),
+      SafetyError
+    );
+    const client = createCloudflareD1HttpClient({
+      accountId: 'acc',
+      databaseId: ALLOWED_HISTORY_DB_ID,
+      apiToken: 'tok',
+      fetchImpl: (async () => {
+        throw new Error('fetch must not be called');
+      }) as typeof fetch,
+    });
+    await assert.rejects(
+      () => client.query('INSERT OR REPLACE INTO hist_teams VALUES (1,2,3,4,5)'),
+      SafetyError
+    );
+  });
+
+  await test('test_sample enforces max 15 games, max 5000 writes, min 1000ms pacing, no season discovery, mode mapping', () => {
+    assert.equal(toDbCollectionRunMode('test_sample'), 'recheck');
+    assert.equal(toDbCollectionRunMode('backfill'), 'backfill');
+    assert.ok(CURATED_TEST_SAMPLE_EVENT_IDS.length <= TEST_SAMPLE_MAX_GAMES);
+
+    const base = {
+      mode: 'test_sample' as const,
+      accountId: 'acc',
+      databaseId: ALLOWED_HISTORY_DB_ID,
+      apiToken: 'tok',
+      maxGames: 15,
+      dailyWriteCap: TEST_SAMPLE_MAX_WRITE_CAP,
+      pacingMs: 1000,
+      dryRun: false,
+    };
+    const ok = validateCollectorConfig(base);
+    assert.equal(ok.dbMode, 'recheck');
+    assert.equal(ok.eventIds.length, CURATED_TEST_SAMPLE_EVENT_IDS.length);
+
+    assert.throws(() => validateCollectorConfig({ ...base, maxGames: 16 }), SafetyError);
+    assert.throws(() => validateCollectorConfig({ ...base, dailyWriteCap: 5001 }), SafetyError);
+    assert.throws(() => validateCollectorConfig({ ...base, mode: 'backfill', dailyWriteCap: 45001 }), SafetyError);
+    assert.throws(() => validateCollectorConfig({ ...base, pacingMs: 999 }), SafetyError);
+    assert.throws(() => validateCollectorConfig({ ...base, eventIds: ['bad-id'] }), SafetyError);
+    assert.throws(
+      () =>
+        validateCollectorConfig({
+          ...base,
+          eventIds: Array.from({ length: 16 }, (_, i) => String(401000000 + i)),
+        }),
+      SafetyError
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 2. Finality filtering, player classification, missing stats, duplicate IDs
+  // -------------------------------------------------------------------------
+  await test('finality filtering skips postponed, unfinished, and preseason games cleanly', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now);
+    const mock = makeMockFetch({
+      '100': () => jsonResponse(makeSummaryFixture({ eventId: '100', seasonType: 2 })),
+      '101': () => jsonResponse(makeSummaryFixture({ eventId: '101', statusName: 'STATUS_POSTPONED', statusState: 'post', completed: false })),
+      '102': () => jsonResponse(makeSummaryFixture({ eventId: '102', statusName: 'STATUS_IN_PROGRESS', statusState: 'in', completed: false })),
+      '103': () => jsonResponse(makeSummaryFixture({ eventId: '103', seasonType: 1, statusName: 'STATUS_FINAL', completed: true })),
+    });
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 10,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['100', '101', '102', '103'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async (ms) => { now += ms; }, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(summary.status, 'completed');
+    assert.equal(summary.dbMode, 'recheck');
+    assert.equal(summary.gamesImported, 1);
+    assert.equal(summary.gamesSkipped, 3);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c, 1);
+    const qRows = db.prepare('SELECT event_id, state, discovered_season_type FROM hist_game_queue ORDER BY event_id').all();
+    assert.deepEqual(qRows.map((r) => [r.event_id, r.state, r.discovered_season_type]), [
+      ['100', 'imported', 2],
+      ['101', 'skipped_nonfinal', 3],
+      ['102', 'skipped_nonfinal', 3],
+      ['103', 'skipped_nonfinal', null],
+    ]);
+    db.close();
+  });
+
+  await test('player classifications, nullable stats, JSON completeness, and duplicate quarantine', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 10, 5, 0);
+    const d1 = new SqliteMockD1(db, () => now);
+    const dupFixture = makeSummaryFixture({
+      eventId: '200',
+      athletesGS: [
+        // played full
+        { athlete: { id: 'p_ok', displayName: 'Full Played', position: { abbreviation: 'G' } }, active: true, starter: true, didNotPlay: false, stats: ['30', '18', '7-12', '2-4', '2-2', '5', '4', '1', '1', '0', '1', '4', '2', '+5'] },
+        // played missing required (PTS malformed) + missing optional (plusMinus='--')
+        { athlete: { id: 'p_part', displayName: 'Partial Played', position: { abbreviation: 'F' } }, active: false, starter: true, didNotPlay: false, reason: "COACH'S DECISION", stats: ['28', 'bad', '5-9', '1-2', '0-0', '4', '2', '1', '0', '0', '1', '3', '2', '--'] },
+        // DNP
+        { athlete: { id: 'p_dnp', displayName: 'Injured DNP', position: { abbreviation: 'C' } }, active: false, starter: false, didNotPlay: true, reason: 'ANKLE SPRAIN', stats: [] },
+        // unknown (MIN='--')
+        { athlete: { id: 'p_unk', displayName: 'Dash Min', position: { abbreviation: 'G' } }, active: false, starter: false, didNotPlay: false, stats: ['--', '0', '0-0', '0-0', '0-0', '0', '0', '0', '0', '0', '0', '0', '0', '0'] },
+        // identical duplicate (must dedupe to 1 row)
+        { athlete: { id: 'p_dup_same', displayName: 'Same Dup', position: { abbreviation: 'F' } }, active: true, starter: false, didNotPlay: false, stats: ['12', '4', '2-3', '0-0', '0-0', '2', '1', '0', '0', '0', '0', '2', '1', '0'] },
+        { athlete: { id: 'p_dup_same', displayName: 'Same Dup', position: { abbreviation: 'F' } }, active: true, starter: false, didNotPlay: false, stats: ['12', '4', '2-3', '0-0', '0-0', '2', '1', '0', '0', '0', '0', '2', '1', '0'] },
+        // conflicting duplicate (must quarantine — 0 rows written)
+        { athlete: { id: 'p_dup_conflict', displayName: 'Conflict Dup', position: { abbreviation: 'G' } }, active: true, starter: false, didNotPlay: false, stats: ['10', '6', '3-4', '0-0', '0-0', '1', '1', '0', '0', '0', '0', '1', '1', '+1'] },
+      ],
+      athletesBOS: [
+        { athlete: { id: 'p_dup_conflict', displayName: 'Conflict Dup', position: { abbreviation: 'G' } }, active: true, starter: false, didNotPlay: false, stats: ['10', '14', '6-8', '2-2', '0-0', '1', '1', '0', '0', '0', '0', '1', '1', '-2'] },
+      ],
+    });
+    const mock = makeMockFetch({ '200': () => jsonResponse(dupFixture) });
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['200'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.deepEqual(summary.outcomes[0].dedupedPlayerIds, ['p_dup_same']);
+    assert.deepEqual(summary.outcomes[0].quarantinedPlayerIds, ['p_dup_conflict']);
+    const rows = db.prepare('SELECT player_id, player_status, stats_complete, values_complete, missing_required_fields, missing_optional_fields, pts, plus_minus, raw_reason FROM hist_player_game_stats ORDER BY player_id').all();
+    assert.equal(rows.length, 5);
+    const byId = new Map(rows.map((r) => [String(r.player_id), r]));
+    assert.equal(byId.has('p_dup_conflict'), false);
+    assert.equal(byId.get('p_ok')!.values_complete, 1);
+    assert.equal(byId.get('p_part')!.player_status, 'played');
+    assert.equal(byId.get('p_part')!.stats_complete, 1);
+    assert.equal(byId.get('p_part')!.values_complete, 0);
+    assert.equal(byId.get('p_part')!.missing_required_fields, '["pts"]');
+    assert.equal(byId.get('p_part')!.missing_optional_fields, '["plusMinus"]');
+    assert.equal(byId.get('p_part')!.pts, null);
+    assert.equal(byId.get('p_part')!.plus_minus, null);
+    assert.equal(byId.get('p_part')!.raw_reason, null);
+    assert.equal(byId.get('p_dnp')!.player_status, 'dnp');
+    assert.equal(byId.get('p_dnp')!.stats_complete, 0);
+    assert.equal(byId.get('p_dnp')!.values_complete, 0);
+    assert.equal(byId.get('p_dnp')!.missing_required_fields, '[]');
+    assert.equal(byId.get('p_unk')!.player_status, 'unknown');
+    assert.equal(byId.get('p_unk')!.missing_required_fields, '["min"]');
+    assert.equal(deduplicatePlayerRows([]).safeRows.length, 0);
+    db.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // 3. UPSERT idempotency + metadata change detection + revision bump
+  // -------------------------------------------------------------------------
+  await test('re-importing unchanged sample produces 0 data changes; metadata change bumps revision', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 11, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now);
+    let activeFlag = false;
+    const mock = makeMockFetch({
+      '401442535': () => {
+        const fx = makeSummaryFixture({ eventId: '401442535' });
+        fx.boxscore!.players![0].statistics![0].athletes![1].active = activeFlag;
+        return jsonResponse(fx);
+      },
+    });
+    const cfg = {
+      mode: 'test_sample' as const,
+      accountId: 'acc',
+      databaseId: ALLOWED_HISTORY_DB_ID,
+      apiToken: 'tok',
+      maxGames: 5,
+      dailyWriteCap: 5000,
+      pacingMs: 1000,
+      dryRun: false,
+      eventIds: ['401442535'],
+    };
+
+    // Run 1: initial import
+    const r1 = await runHistoryImport(cfg, { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
+    assert.equal(r1.gamesImported, 1);
+    assert.ok(r1.outcomes[0].changesCount > 0);
+    assert.equal(db.prepare('SELECT revision FROM hist_games WHERE event_id = ?').all('401442535')[0].revision, 1);
+
+    // Run 2: exact same data at a later timestamp -> MUST produce 0 changes!
+    now += 60_000;
+    const logStart = d1.sqlLog.length;
+    const r2 = await runHistoryImport(cfg, { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
+    assert.equal(r2.outcomes[0].changesCount, 0, 'Unchanged re-import must yield 0 changes');
+    assert.equal(r2.outcomes[0].actualRowsWritten, 0, 'Unchanged re-import must yield 0 data rows written');
+    const gameDataLogs = d1.sqlLog
+      .slice(logStart)
+      .filter(
+        (l) =>
+          /^(team|game|player|tgs|pgs|queue_imported)_/.test(l.label) &&
+          !l.label.endsWith('_pre_debit') &&
+          !l.label.endsWith('_reconcile')
+      );
+    assert.ok(gameDataLogs.length > 0, 'Expected game data UPSERT logs');
+    assert.ok(gameDataLogs.every((l) => l.changes === 0), 'Every table UPSERT must report 0 changes on unchanged re-import');
+    assert.equal(db.prepare('SELECT revision FROM hist_games WHERE event_id = ?').all('401442535')[0].revision, 1);
+
+    // Run 3: metadata-only change (espn_active_flag false -> true) MUST update player row & bump revision
+    now += 60_000;
+    activeFlag = true;
+    const r3 = await runHistoryImport(cfg, { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
+    assert.ok(r3.outcomes[0].changesCount >= 2, 'Metadata change + revision bump must register');
+    assert.equal(db.prepare('SELECT revision FROM hist_games WHERE event_id = ?').all('401442535')[0].revision, 2);
+    assert.equal(db.prepare('SELECT espn_active_flag FROM hist_player_game_stats WHERE event_id = ? AND player_id = ?').all('401442535', '3155526')[0].espn_active_flag, 1);
+    db.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. Negative reconciliation protection + UTC rollover + daily cap stop
+  // -------------------------------------------------------------------------
+  await test('negative reconciliation uses safe UPDATE on pre-debited UTC day and stays >= true writes', async () => {
+    assert.throws(() => buildDailyUsagePreDebitSql('2026-12-22', -1, 0), SafetyError);
+    const recon = buildDailyUsageReconcileSql('2026-12-22', -77, 1, 72, 100);
+    assert.ok(/^UPDATE\s+hist_daily_usage/i.test(recon.sql));
+    assert.ok(/MAX\(0,/i.test(recon.sql));
+
+    const db = await openInMemoryDb();
+    // Simulate midnight UTC rollover mid-game (Step A on 2026-12-22, Step C on 2026-12-23!)
+    let callClock = 0;
+    const nowFn = () => {
+      callClock++;
+      return callClock <= 5
+        ? Date.UTC(2026, 11, 22, 23, 59, 59)
+        : Date.UTC(2026, 11, 23, 0, 0, 5);
+    };
+    const d1 = new SqliteMockD1(db, nowFn, (label, _sql, changes) => {
+      if (label.endsWith('_pre_debit') || label.endsWith('_reconcile') || label.startsWith('collection_run_')) return 1;
+      return changes > 0 ? 2 : 0; // simulate 2 writes/row including secondary index
+    });
+    const mock = makeMockFetch({ '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })) });
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['401442535'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: nowFn, log: () => {} }
+    );
+    assert.equal(summary.status, 'completed');
+    const usageRows = db.prepare('SELECT day_utc, rows_written_actual FROM hist_daily_usage ORDER BY day_utc').all();
+    const totalPersisted = usageRows.reduce((s, r) => s + Number(r.rows_written_actual), 0);
+    assert.ok(totalPersisted >= d1.trueRowsWritten, `persisted ${totalPersisted} < true ${d1.trueRowsWritten}`);
+    assert.ok(usageRows.every((r) => Number(r.rows_written_actual) >= 0));
+    db.close();
+  });
+
+  await test('daily write cap stops cleanly before exceeding cap and accounts for collection_runs', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const cap = 200; // allows run_start + 2 reconciled games, blocks game 3 before exceeding cap
+    const d1 = new SqliteMockD1(db, () => now, () => 1);
+    const mock = makeMockFetch({
+      '1': () => jsonResponse(makeSummaryFixture({ eventId: '1' })),
+      '2': () => jsonResponse(makeSummaryFixture({ eventId: '2' })),
+      '3': () => jsonResponse(makeSummaryFixture({ eventId: '3' })),
+    });
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 3,
+        dailyWriteCap: cap,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['1', '2', '3'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(summary.status, 'paused_quota');
+    assert.equal(summary.gamesImported, 2);
+    assert.ok(d1.trueRowsWritten <= cap, `true writes ${d1.trueRowsWritten} > cap ${cap}`);
+    const runRow = db.prepare('SELECT status, rows_written_actual FROM hist_collection_runs').all()[0];
+    assert.equal(runRow.status, 'paused_quota');
+    db.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // 5. ESPN 429 Retry-After, 5xx backoff, 404 permanent, pacing, timeout
+  // -------------------------------------------------------------------------
+  await test('ESPN 429 Retry-After, 5xx exponential backoff, 404 permanent, and pacing', async () => {
+    const sleeps: number[] = [];
+    let now = 1_000_000;
+    const sleepImpl = async (ms: number) => {
+      sleeps.push(ms);
+      now += ms;
+    };
+    const mock = makeMockFetch({
+      '500': (a) => (a === 1 ? new Response('err', { status: 503 }) : jsonResponse(makeSummaryFixture({ eventId: '500' }))),
+      '429': (a) =>
+        a === 1
+          ? new Response('rate limit', { status: 429, headers: { 'Retry-After': '2' } })
+          : jsonResponse(makeSummaryFixture({ eventId: '429' })),
+      '404': () => new Response('missing', { status: 404 }),
+      '4290': () => new Response('still limited', { status: 429 }),
+    });
+
+    const db = await openInMemoryDb();
+    const d1 = new SqliteMockD1(db, () => now, () => 1);
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 4,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 2,
+        baseBackoffMs: 500,
+        eventIds: ['500', '429', '404', '4290'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(summary.status, 'paused_rate_limit');
+    assert.equal(mock.attempts['500'], 2);
+    assert.equal(mock.attempts['429'], 2);
+    assert.equal(mock.attempts['404'], 1); // permanent error — no retry!
+    assert.equal(mock.attempts['4290'], 3); // initial + 2 retries
+    assert.ok(sleeps.includes(2000), `expected 2000ms Retry-After sleep, got ${sleeps.join(',')}`);
+    assert.ok(sleeps.some((s) => s >= 1000), 'expected >= 1000ms pacing delay');
+    const q404 = db.prepare('SELECT state, attempts, last_http_status FROM hist_game_queue WHERE event_id = ?').all('404')[0];
+    assert.equal(q404.state, 'permanent_error');
+    assert.equal(q404.attempts, 1);
+    assert.equal(q404.last_http_status, 404);
+    db.close();
+
+    // Direct invalid JSON check
+    const badJson = await fetchEspnSummaryWithRetry('999', {
+      pacer: { wait: async () => {} } as never,
+      fetchImpl: (async () => new Response('{not json', { status: 200 })) as typeof fetch,
+      sleepImpl: async () => {},
+      nowImpl: () => 0,
+      timeoutMs: 1000,
+      maxRetries: 1,
+      baseBackoffMs: 100,
+    });
+    assert.equal(badJson.ok, false);
+    if (!badJson.ok) assert.equal(badJson.kind, 'permanent');
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Dry-run mode + invalid D1 metering + cleanup SQL sanity check
+  // -------------------------------------------------------------------------
+  await test('dry-run mode executes zero D1 queries/writes', async () => {
+    let d1Called = false;
+    const d1: D1Client = {
+      async query() {
+        d1Called = true;
+        throw new Error('D1 must not be called in dry-run');
+      },
+    };
+    const mock = makeMockFetch({
+      '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })),
+      '401705090': () => jsonResponse(makeSummaryFixture({ eventId: '401705090', statusName: 'STATUS_POSTPONED', completed: false })),
+    });
+    const summary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        maxGames: 2,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: true,
+        eventIds: ['401442535', '401705090'],
+      },
+      { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, log: () => {} }
+    );
+    assert.equal(d1Called, false);
+    assert.equal(summary.totalRowsWrittenActual, 0);
+    assert.equal(summary.outcomes[0].status, 'dry_run_final');
+    assert.equal(summary.outcomes[1].status, 'skipped_nonfinal');
+  });
+
+  await test('missing or invalid D1 meta.rows_written fails closed without refund', async () => {
+    assert.throws(() => extractVerifiedD1Metrics({ success: false, errors: [{ message: 'boom' }] }), MeteringError);
+    assert.throws(() => extractVerifiedD1Metrics({ success: true, result: [] }), MeteringError);
+    assert.throws(() => extractVerifiedD1Metrics({ success: true, result: [{ success: true, meta: {} }] }), MeteringError);
+    assert.throws(() => extractVerifiedD1Metrics({ success: true, result: [{ success: true, meta: { rows_written: '5' } }] }), MeteringError);
+    assert.throws(() => extractVerifiedD1Metrics({ success: true, result: [{ success: true, meta: { rows_written: 1.5 } }] }), MeteringError);
+    assert.throws(() => extractVerifiedD1Metrics({ success: true, result: [{ success: true, meta: { rows_written: -1 } }] }), MeteringError);
+    assert.deepEqual(
+      extractVerifiedD1Metrics({ success: true, result: [{ success: true, meta: { rows_written: 3, changes: 2 }, results: [{ a: 1 }] }] }),
+      { rowsWritten: 3, changes: 2, results: [{ a: 1 }] }
+    );
+
+    // Oversized batch write aborts without refunding full pre-debit!
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 22, 14, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now, (label) => {
+      if (label.startsWith('pgs_')) return PER_GAME_UPPER_BOUND + 5;
+      return USAGE_WRITE_UPPER_BOUND;
+    });
+    const mock = makeMockFetch({ '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })) });
+    await assert.rejects(
+      () =>
+        runHistoryImport(
+          {
+            mode: 'test_sample',
+            accountId: 'acc',
+            databaseId: ALLOWED_HISTORY_DB_ID,
+            apiToken: 'tok',
+            maxGames: 1,
+            dailyWriteCap: 5000,
+            pacingMs: 1000,
+            dryRun: false,
+            eventIds: ['401442535'],
+          },
+          { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+        ),
+      MeteringError
+    );
+    // Pre-debit for game (150+2) remained unrefunded!
+    const persisted = Number(db.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0].rows_written_actual);
+    assert.ok(persisted >= PER_GAME_UPPER_BOUND, `expected unrefunded pre-debit >= ${PER_GAME_UPPER_BOUND}, got ${persisted}`);
+    db.close();
+  });
+
+  await test('cleanup_test_sample.sql preview query runs cleanly against real schema', async () => {
+    const db = await openInMemoryDb();
+    const cleanupSql = fs.readFileSync(path.resolve('history/verify/cleanup_test_sample.sql'), 'utf-8');
+    const preview = cleanupSql
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('--'))
+      .join('\n')
+      .trim()
+      .replace(/;$/, '');
+    const rows = db.prepare(preview).all();
+    assert.equal(rows.length, 4);
+    assert.ok(rows.every((r) => r.matching_rows === 0));
+    db.close();
+  });
+
+  console.log(`\nALL ${passed} HISTORY IMPORT OFFLINE TESTS PASSED`);
+}
+
+main().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

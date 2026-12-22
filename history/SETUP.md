@@ -1,17 +1,17 @@
-# Leg Picker Historical NBA Database — Phase 3A Setup & Operations Guide
+# Leg Picker Historical NBA Database — Phase 3B Setup & Operations Guide
 
-> **Status: Local Schema Preparation Complete — Remote SQL Not Yet Applied.**  
-> The empty database **`leg-picker-history`** (`ce896b72-bf03-451b-ac13-0ed3149fc4be`) exists in Cloudflare, but **do not** apply `0001_initial_schema.sql`, create API tokens/secrets, or activate the GitHub Actions workflow until explicitly approved.
+> **Status: Offline Collector Implemented — Remote Execution Not Yet Approved.**  
+> `leg-picker-history` (`ce896b72-bf03-451b-ac13-0ed3149fc4be`) has its verified schema, and `scripts/history-import.ts` is implemented and tested offline. Do **not** create API tokens/secrets, move the disabled workflow into `.github/workflows/`, or run live imports until explicitly approved.
 
 This directory is **completely isolated** from the live Leg Picker system:
 
 | Role | Database Name | Database ID (UUID) | Status |
 | :--- | :--- | :--- | :--- |
 | **Protected live DB (HARD BLOCKLIST)** | `leg-picker-push` | `99dc6e92-c0f8-457c-8422-e392b93c21d4` | Bound as `DB` in `wrangler.jsonc` — **never modify** |
-| **Historical DB (target)** | `leg-picker-history` | `ce896b72-bf03-451b-ac13-0ed3149fc4be` | Created empty — **no `HISTORY_DB` binding in `wrangler.jsonc`** |
+| **Historical DB (target)** | `leg-picker-history` | `ce896b72-bf03-451b-ac13-0ed3149fc4be` | Schema applied & verified — **no `HISTORY_DB` binding in `wrangler.jsonc`** |
 
 - Zero Odds API dependencies.
-- **No `HISTORY_DB` binding is needed** to apply or verify SQL through the Cloudflare Dashboard Console. Keep `wrangler.jsonc` unchanged during Phase 3A.
+- **No `HISTORY_DB` binding is needed** in `wrangler.jsonc` (neither for Dashboard Console SQL nor for the standalone GitHub Actions D1 REST collector).
 
 ---
 
@@ -19,20 +19,23 @@ This directory is **completely isolated** from the live Leg Picker system:
 
 | Stage | Scope | Touches Cloudflare / Live DB? |
 | :--- | :--- | :--- |
-| **Local schema preparation (current)** | Editing & offline-testing `history/migrations/0001_initial_schema.sql`, `history/verify/verify_schema.sql`, `history/verify/test_schema_offline.py`, and `history/SETUP.md` | **No** (100% offline) |
-| **Remote schema setup (next, when approved)** | Pasting `0001_initial_schema.sql` and `verify_schema.sql` into the **`leg-picker-history`** (`ce896b72-bf03-451b-ac13-0ed3149fc4be`) Dashboard Console | Only `leg-picker-history`; **`leg-picker-push` untouched** |
-| **Collector & import (later phases)** | Dedicated importer script + GitHub Actions `workflow_dispatch` with hard blocklist on `99dc6e92-c0f8-457c-8422-e392b93c21d4` | Only `leg-picker-history`; **`leg-picker-push` untouched** |
+| **Phase 3A remote schema (done)** | `0001_initial_schema.sql` & `verify_schema.sql` executed on `leg-picker-history` via Dashboard Console | Only `leg-picker-history`; **`leg-picker-push` untouched** |
+| **Phase 3B offline implementation (current)** | `scripts/history-import.ts`, `scripts/test-history-import.ts`, `history/verify/cleanup_test_sample.sql`, updated `SETUP.md` & `.disabled` workflow | **No** (100% offline) |
+| **Phase 3B live test import (future, when approved)** | Manual `workflow_dispatch` (`mode=test_sample`, `<= 15` games, `<= 5,000` writes, `>= 1,000ms` pacing) + re-run idempotency check | Only `leg-picker-history`; **`leg-picker-push` untouched** |
 
 ---
 
-## Files in `/history/`
+## Files in `/history/` & `/scripts/`
 
 | File | Purpose |
 | :--- | :--- |
 | `history/migrations/0001_initial_schema.sql` | Complete 8-table `WITHOUT ROWID` schema + 4 secondary indexes + structural/value completeness columns & JSON CHECKs |
 | `history/verify/verify_schema.sql` | Read-only SQL checks for tables, PKs, indexes, completeness/JSON validity, all 17 DNP stat NULL checks, constraints, and query plans |
 | `history/verify/test_schema_offline.py` | Offline Python SQLite verification test suite (tests constraints, JSON checks, UPSERT behavior, and `verify_schema.sql`) |
+| `history/verify/cleanup_test_sample.sql` | Guarded cleanup SQL for `test_sample` rows inside `leg-picker-history` (keeps `hist_daily_usage` by default) |
 | `history/github-actions/history-import.workflow.yml.disabled` | Inactive `workflow_dispatch` template (stored outside `.github/workflows/` so it cannot run) |
+| `scripts/history-import.ts` | Dedicated collector with hard DB allowlist/blocklist, safe UPSERTs for all 8 tables, duplicate quarantine, pacing/retries, and dry-run mode |
+| `scripts/test-history-import.ts` | Offline mocked test suite for `scripts/history-import.ts` |
 | `history/SETUP.md` | This guide |
 
 ---
@@ -85,19 +88,20 @@ In GitHub (iPhone Safari or desktop) → **Repository → Settings → Secrets a
 
 ---
 
-## 3. GitHub Actions Setup (iPhone Workflow — Inactive Until Phase 3)
+## 3. GitHub Actions Setup (iPhone Workflow — Inactive Until Approved)
 
-Do **not** activate yet. When Phase 3 is approved and `scripts/history-import.ts` exists:
+Do **not** activate yet. When a live Phase 3B run is approved:
 1. Move/rename `history/github-actions/history-import.workflow.yml.disabled` → `.github/workflows/history-import.yml`.
 2. In the **GitHub iPhone app** → repository → **Actions** → **Historical NBA Import (leg-picker-history)** → **Run workflow**.
 3. Pick options from the dropdowns:
-   - `mode`: `test_sample`, `discover`, `backfill`, `retry`, or `recheck`
-   - `season_year`: blank (all 5) or `2022`..`2026`
-   - `max_games`: e.g. `15` for Phase 3 test, `650` for daily Free Tier chunk
-   - `daily_write_cap`: `45000` (hard ceiling leaving `55,000/day` for live Leg Picker)
-   - `pacing_ms`: `1000` minimum sequential delay between ESPN requests
-   - `dry_run`: `true` first to verify parsing and estimated writes, then `false`
-4. **Pause anytime:** Tap **Cancel workflow** in the GitHub app. Committed games remain safely stored; the next run resumes automatically from `hist_game_queue`.
+   - `mode`: `test_sample` *(mapped internally to `hist_collection_runs.mode = 'recheck'` so no schema migration is required)*, `discover`, `backfill`, `retry`, or `recheck`
+   - `season_year`: blank (all) or `2022`..`2026` *(ignored during `test_sample`; no season discovery runs in `test_sample`)*
+   - `event_ids`: optional comma-separated ESPN event IDs *(defaults to the 6 curated verified sample IDs in `test_sample`; hard-capped at `<= 15`)*
+   - `max_games`: default `"15"` *(hard-rejected if `> 15` in `test_sample`)*
+   - `daily_write_cap`: default `"5000"` *(hard-rejected if `> 5000` in `test_sample`, or `> 45000` in any mode)*
+   - `pacing_ms`: `"1000"` minimum sequential delay between ESPN requests
+   - `dry_run`: `true` first (zero D1 write requests), then `false`
+4. **Pause anytime:** Tap **Cancel workflow** in the GitHub app. Committed games remain safely stored; the next run resumes cleanly.
 
 *Note on GitHub Free private repos:* Manual `workflow_dispatch` works fully on Free private repos. Automated `schedule` (cron) runs may have plan restrictions and will be confirmed separately before Phase 5 (ongoing daily updates).
 
@@ -112,38 +116,37 @@ Cloudflare D1 Free Tier enforces **100,000 rows written per UTC day account-wide
 ### Why Naïve Self-Tracking Is Circular
 Updating `hist_daily_usage` itself consumes D1 write(s), and Cloudflare returns that update's exact `meta.rows_written` only **after** execution. If a run writes the tracking row at the end without pre-charging it, the persisted total undercounts by at least that write on every run — allowing repeated runs on the same UTC day to drift above the cap.
 
-### Phase 2 Pre-Debit & Reconciliation Protocol
-The collector maintains conservative upper-bound constants (to be calibrated against real D1 responses in Phase 3):
-- `USAGE_WRITE_UPPER_BOUND = 2` (upper bound for a single `hist_daily_usage` upsert on a `WITHOUT ROWID` table with 0 secondary indexes)
-- `PER_GAME_UPPER_BOUND = 150` (conservative ceiling for one game's team, player, game, and queue writes including secondary index writes)
-- `daily_write_cap <= 45000` (hard ceiling leaving `55,000/day` headroom for live Leg Picker)
+### Phase 2/3B Pre-Debit & Safe `UPDATE` Reconciliation Protocol
+The collector maintains conservative upper-bound constants (to be calibrated against real D1 responses during the live Phase 3B run):
+- `USAGE_WRITE_UPPER_BOUND = 2` (upper bound per `hist_daily_usage` or `hist_collection_runs` write)
+- `PER_GAME_UPPER_BOUND = 150` (conservative ceiling for one game's teams, players, game, team/player stats, and queue writes including secondary index writes)
+- `TEST_SAMPLE_MAX_WRITE_CAP = 5000` (hard cap in `test_sample`; `HARD_MAX_DAILY_WRITE_CAP = 45000` in all other modes)
+- `reserveForRunFinish = USAGE_WRITE_UPPER_BOUND * 4` (withheld before each game so run-finish `hist_collection_runs` `UPDATE` + tracking always fit inside the cap)
 
-For each game batch:
+**Both** game batches (`upperBound = 150`) **and** `hist_collection_runs` `INSERT`/`UPDATE` writes (`upperBound = 2`) execute through `DailyBudgetTracker.executeBudgetedUnit()`:
 1. **Startup / UTC day rollover:**
-   - Read `usedToday = hist_daily_usage.rows_written_actual` for the current `day_utc` (or `0` if no row exists yet).
-   - Initialize in-memory `pendingDelta = 0` (always `<= 0` when actual usage-row writes stay within `USAGE_WRITE_UPPER_BOUND`).
-   - If the UTC date rolls over mid-run, switch `day_utc`, reload `usedToday` from the new day's row, and reset `pendingDelta = 0`.
-2. **Pre-flight reserve check before fetching/writing the game:**
-   - Compute `reserve = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND * 2` (covers the game batch **plus** both the pre-debit write and reconciliation write).
-   - If `usedToday + reserve > daily_write_cap`, **stop cleanly** before starting the game.
-3. **Step A — Pre-debit *before* writing game data:**
-   - Write `preDelta = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND + pendingDelta` to `hist_daily_usage` (additive `ON CONFLICT(day_utc) DO UPDATE SET rows_written_actual = rows_written_actual + excluded.rows_written_actual`).
-   - Advance `usedToday += preDelta`.
-   - Record the returned `preMeta = meta.rows_written` and set `pendingDelta = preMeta - USAGE_WRITE_UPPER_BOUND` (typically `1 - 2 = -1`).
-   - *Crash safety:* If the runner crashes during Step A or Step B, the full `PER_GAME_UPPER_BOUND` (and tracking write upper bound) remains debited in `hist_daily_usage`, so the next run sees a safe **overcharge**, never an undercount.
-4. **Step B — Execute the game batch writes:**
-   - Execute the game's D1 writes and sum every statement's returned `meta.rows_written` into `actualGameWrites`.
-5. **Step C — Reconcile after the batch succeeds:**
-   - Write `reconDelta = (actualGameWrites - PER_GAME_UPPER_BOUND) + USAGE_WRITE_UPPER_BOUND + pendingDelta` to `hist_daily_usage`.
-   - This refunds only the unused portion of `PER_GAME_UPPER_BOUND` while pre-charging the reconciliation write's own upper bound.
-   - Advance `usedToday += reconDelta`.
-   - Record `reconMeta = meta.rows_written` and set `pendingDelta = reconMeta - USAGE_WRITE_UPPER_BOUND` (left unrefunded when the run exits, so even a completed run's final tracking write is conservatively overcharged rather than missed).
+   - Read `usedToday = hist_daily_usage.rows_written_actual` for `batchDay = currentUtcDay()` (or `0` if absent).
+   - Reset `pendingDelta = 0` whenever `batchDay` changes (each day keeps its own persisted conservative overcharge).
+2. **Pre-flight reserve check:**
+   - `reserveNeeded = upperBound + USAGE_WRITE_UPPER_BOUND * 2 + reserveExtra`.
+   - If `usedToday + reserveNeeded > dailyWriteCap`, **stop cleanly** (`paused_quota`) before starting the unit.
+3. **Step A — Pre-debit (strictly non-negative `INSERT ... ON CONFLICT DO UPDATE`):**
+   - `preDelta = upperBound + USAGE_WRITE_UPPER_BOUND + pendingDelta` *(guaranteed `>= upperBound >= 0`)*.
+   - Upsert `hist_daily_usage` for `batchDay`; validate `meta.rows_written` is a finite non-negative integer `<= USAGE_WRITE_UPPER_BOUND` (otherwise abort without refund!).
+   - Advance `usedToday += preDelta` and set `pendingDelta = preMeta - USAGE_WRITE_UPPER_BOUND`.
+4. **Step B — Execute unit writes:**
+   - Sum every statement's validated integer `meta.rows_written` into `actualBatchWrites` (teams, game, players, team stats, player stats, optional revision bump, queue — or `hist_collection_runs` start/finish).
+   - Abort immediately (**without** running Step C refund) if any statement returns missing/invalid `meta.rows_written` or `actualBatchWrites > upperBound`.
+5. **Step C — Reconcile via safe `UPDATE` on the exact same `batchDay`:**
+   - `reconDelta = (actualBatchWrites - upperBound) + USAGE_WRITE_UPPER_BOUND + pendingDelta` *(may be negative on a normal game!)*.
+   - Execute **`UPDATE hist_daily_usage SET rows_written_actual = MAX(0, rows_written_actual + ?1), games_imported = games_imported + ?2, last_batch_rows_written = ?3, updated_at = ?4 WHERE day_utc = ?5`** — **never** `INSERT` a negative delta!
+   - Validate `reconMeta <= USAGE_WRITE_UPPER_BOUND`, update `usedToday = MAX(0, usedToday + reconDelta)`, and keep `pendingDelta = reconMeta - USAGE_WRITE_UPPER_BOUND` unrefunded at run end so the final tracking write is always covered.
 
-**Invariant (whenever `actualMeta <= USAGE_WRITE_UPPER_BOUND` and `actualGameWrites <= PER_GAME_UPPER_BOUND`):**
+**Invariant (whenever actual writes stay within `PER_GAME_UPPER_BOUND` / `USAGE_WRITE_UPPER_BOUND`):**
 - `persistedTotal >= trueD1Total` across arbitrary runs, crashes, and UTC rollovers.
-- `trueD1Total <= daily_write_cap`.
+- `trueD1Total <= dailyWriteCap`.
 
-*(If Phase 3 live testing shows any statement or usage write exceeding `PER_GAME_UPPER_BOUND` or `USAGE_WRITE_UPPER_BOUND`, raise those constants and/or lower `max_games` before proceeding.)*
+*(If live Phase 3B testing reports higher `meta.rows_written` than these bounds, the collector fails closed without refunding — raise the bounds and re-test before scaling up.)*
 
 ---
 
@@ -223,10 +226,17 @@ ON CONFLICT (event_id, player_id) DO UPDATE SET
   pf = excluded.pf, plus_minus = excluded.plus_minus,
   updated_at = excluded.updated_at
 WHERE
-  hist_player_game_stats.player_status IS NOT excluded.player_status
+  hist_player_game_stats.team_id IS NOT excluded.team_id
+  OR hist_player_game_stats.opp_team_id IS NOT excluded.opp_team_id
+  OR hist_player_game_stats.is_home IS NOT excluded.is_home
+  OR hist_player_game_stats.game_date_utc IS NOT excluded.game_date_utc
+  OR hist_player_game_stats.season_year IS NOT excluded.season_year
+  OR hist_player_game_stats.season_type IS NOT excluded.season_type
+  OR hist_player_game_stats.player_status IS NOT excluded.player_status
   OR hist_player_game_stats.did_not_play IS NOT excluded.did_not_play
   OR hist_player_game_stats.starter IS NOT excluded.starter
   OR hist_player_game_stats.ejected IS NOT excluded.ejected
+  OR hist_player_game_stats.espn_active_flag IS NOT excluded.espn_active_flag
   OR hist_player_game_stats.raw_reason IS NOT excluded.raw_reason
   OR hist_player_game_stats.min_raw IS NOT excluded.min_raw
   OR hist_player_game_stats.stats_complete IS NOT excluded.stats_complete
@@ -251,7 +261,11 @@ WHERE
   OR hist_player_game_stats.pf IS NOT excluded.pf
   OR hist_player_game_stats.plus_minus IS NOT excluded.plus_minus;
 ```
-Apply the exact same `ON CONFLICT (...) DO UPDATE ... WHERE (... IS NOT ...)` pattern to `hist_team_game_stats` and `hist_games` (incrementing `hist_games.revision = hist_games.revision + 1` whenever the game, team, or any player row for that game reports `changes > 0`), and guard `hist_players` with `WHERE excluded.last_game_date >= COALESCE(hist_players.last_game_date, '')`.
+Authoritative parameterized SQL builders for **all 8 tables** (`hist_teams`, `hist_games` + revision bump, `hist_players`, `hist_team_game_stats`, `hist_player_game_stats`, `hist_game_queue`, `hist_collection_runs`, and `hist_daily_usage`) live in `scripts/history-import.ts`. Key rules:
+- **`hist_players`:** strictly uses `excluded.last_game_date > COALESCE(hist_players.last_game_date, '')` (not `>=`), plus `full_name` / non-null `position` change checks, so re-importing the same game produces **0 unnecessary writes**.
+- **`hist_collection_runs.mode`:** workflow/CLI `test_sample` maps to permitted DB mode `'recheck'` (no schema migration required).
+- **Duplicate player IDs:** identical duplicates are collapsed to one row; conflicting duplicates are quarantined (skipped from SQL writes and flagged in warnings).
+- **Cleanup:** see `history/verify/cleanup_test_sample.sql` for guarded test-sample deletion inside `leg-picker-history` (keeps `hist_daily_usage` intact until after `00:00 UTC`).
 
 ---
 
