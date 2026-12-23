@@ -1080,9 +1080,13 @@ export function buildQueueUpsertSql(
 /**
  * Discovery-safe queue UPSERT:
  *   - Inserts newly discovered events as state='pending', attempts=0, next_retry_at=0.
- *   - On conflict with an existing event_id, ONLY updates schedule metadata when
- *     values actually change (0 writes when unchanged) and NEVER resets state,
- *     attempts, last_http_status, last_error, or next_retry_at.
+ *   - On conflict with an existing event_id, updates schedule metadata when
+ *     values actually change (0 writes when unchanged).
+ *   - Never resets state, attempts, last_http_status, last_error, or
+ *     next_retry_at for imported, error, permanent_error, or pending rows.
+ *   - Promotes previously skipped_nonfinal rows (excluding preseason_excluded)
+ *     back to state='pending' (clearing last_http_status/last_error and setting
+ *     next_retry_at=0) if ESPN later reports schedule_status = 'STATUS_FINAL'.
  */
 export function buildQueueDiscoverUpsertSql(
   event: DiscoveredScheduleEvent,
@@ -1109,12 +1113,45 @@ export function buildQueueDiscoverUpsertSql(
         discovered_season_type = excluded.discovered_season_type,
         scheduled_date_utc = COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc),
         schedule_status = COALESCE(excluded.schedule_status, hist_game_queue.schedule_status),
+        state = CASE
+          WHEN hist_game_queue.state = 'skipped_nonfinal'
+            AND excluded.schedule_status = 'STATUS_FINAL'
+            AND hist_game_queue.last_error IS NOT 'preseason_excluded'
+          THEN 'pending'
+          ELSE hist_game_queue.state
+        END,
+        last_http_status = CASE
+          WHEN hist_game_queue.state = 'skipped_nonfinal'
+            AND excluded.schedule_status = 'STATUS_FINAL'
+            AND hist_game_queue.last_error IS NOT 'preseason_excluded'
+          THEN NULL
+          ELSE hist_game_queue.last_http_status
+        END,
+        last_error = CASE
+          WHEN hist_game_queue.state = 'skipped_nonfinal'
+            AND excluded.schedule_status = 'STATUS_FINAL'
+            AND hist_game_queue.last_error IS NOT 'preseason_excluded'
+          THEN NULL
+          ELSE hist_game_queue.last_error
+        END,
+        next_retry_at = CASE
+          WHEN hist_game_queue.state = 'skipped_nonfinal'
+            AND excluded.schedule_status = 'STATUS_FINAL'
+            AND hist_game_queue.last_error IS NOT 'preseason_excluded'
+          THEN 0
+          ELSE hist_game_queue.next_retry_at
+        END,
         updated_at = excluded.updated_at
       WHERE
         hist_game_queue.discovered_season_year IS NOT excluded.discovered_season_year
         OR hist_game_queue.discovered_season_type IS NOT excluded.discovered_season_type
         OR hist_game_queue.scheduled_date_utc IS NOT COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc)
         OR hist_game_queue.schedule_status IS NOT COALESCE(excluded.schedule_status, hist_game_queue.schedule_status)
+        OR (
+          hist_game_queue.state = 'skipped_nonfinal'
+          AND excluded.schedule_status = 'STATUS_FINAL'
+          AND hist_game_queue.last_error IS NOT 'preseason_excluded'
+        )
     `.trim(),
     params: [
       event.eventId,

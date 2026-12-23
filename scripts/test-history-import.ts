@@ -1488,12 +1488,14 @@ async function main() {
     let now = Date.UTC(2026, 11, 22, 17, 0, 0);
     const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
 
-    // Pre-seed 4 terminal/non-pending rows to ensure re-discovery NEVER resets them
+    // Pre-seed 5 terminal/non-pending rows to ensure re-discovery preserves protected states
+    // while allowing postponed skipped_nonfinal rows to recover if they later become STATUS_FINAL.
     const seedStates: Array<[string, string, number, number | null, string | null, number, string | null, string | null]> = [
       ['400000001', 'imported', 1, 200, null, 0, '2024-01-01T00:00Z', 'STATUS_FINAL'],
       ['400000002', 'error', 2, 503, 'http_503', now + 60_000, '2024-01-02T00:00Z', 'STATUS_FINAL'],
       ['400000003', 'permanent_error', 1, 404, 'http_404', 0, '2024-01-03T00:00Z', 'STATUS_FINAL'],
-      ['400000004', 'skipped_nonfinal', 0, 200, 'postponed', 0, '2024-01-04T00:00Z', 'STATUS_POSTPONED'],
+      ['400000004', 'skipped_nonfinal', 0, 200, 'nonfinal_or_incomplete_metadata(STATUS_POSTPONED,completed=false)', 0, '2024-01-04T00:00Z', 'STATUS_POSTPONED'],
+      ['400000005', 'skipped_nonfinal', 0, 200, 'nonfinal_or_incomplete_metadata(STATUS_POSTPONED,completed=false)', 0, '2024-01-05T00:00Z', 'STATUS_POSTPONED'],
     ];
     for (const [eid, state, attempts, httpStatus, lastErr, nextRetry, dateUtc, schedStatus] of seedStates) {
       db.prepare(
@@ -1517,6 +1519,7 @@ async function main() {
           { id: '400000002', date: date2, seasonYear: 2024, statusName: 'STATUS_FINAL' },
           { id: '400000003', date: '2024-01-03T00:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
           { id: '400000004', date: '2024-01-04T00:00Z', seasonYear: 2024, statusName: status4 },
+          { id: '400000005', date: '2024-01-05T00:00Z', seasonYear: 2024, statusName: 'STATUS_POSTPONED' },
           ...Array.from({ length: batchTotal }, (_, i) => ({
             id: String(400000100 + i),
             date: `2024-02-${String((i % 28) + 1).padStart(2, '0')}T00:00Z`,
@@ -1541,43 +1544,43 @@ async function main() {
       dryRun: false,
     };
 
-    // Pass 1: inserts 30 new rows, 0 changes on the 4 pre-seeded unchanged rows
+    // Pass 1: inserts 30 new rows, 0 changes on the 5 pre-seeded unchanged rows
     const r1 = await runHistoryImport(cfg, { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
     assert.equal(r1.status, 'completed');
     assert.equal(r1.dbMode, 'discover');
-    assert.equal(r1.gamesRequested, 4 + batchTotal);
+    assert.equal(r1.gamesRequested, 5 + batchTotal);
     assert.equal(r1.discovery!.eventsQueued, batchTotal);
-    assert.equal(r1.discovery!.eventsAlreadyCurrent, 4);
+    assert.equal(r1.discovery!.eventsAlreadyCurrent, 5);
     assert.ok(d1.sqlLog.some((l) => l.label === `discover_queue_batch_${DISCOVER_BATCH_SIZE}_pre_debit`), 'Expected second discovery batch');
 
     const runRow = db.prepare('SELECT mode, status, games_discovered, rows_written_actual FROM hist_collection_runs').all()[0];
     assert.equal(runRow.mode, 'discover');
     assert.equal(runRow.status, 'completed');
-    assert.equal(runRow.games_discovered, 4 + batchTotal);
+    assert.equal(runRow.games_discovered, 5 + batchTotal);
     assert.equal(Number(runRow.rows_written_actual), r1.writeAccounting.collectionRunStoredRowsWritten);
     assert.equal(
       r1.writeAccounting.collectionRunStoredRowsWritten + r1.writeAccounting.collectionRunFinishRowsWritten,
       r1.totalRowsWrittenActual
     );
 
-    // Pass 2: unchanged re-discovery -> 0 queued, all 34 already current
+    // Pass 2: unchanged re-discovery -> 0 queued, all 35 already current
     now += 60_000;
     const r2 = await runHistoryImport(cfg, { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
     assert.equal(r2.discovery!.eventsQueued, 0);
-    assert.equal(r2.discovery!.eventsAlreadyCurrent, 4 + batchTotal);
+    assert.equal(r2.discovery!.eventsAlreadyCurrent, 5 + batchTotal);
 
-    // Pass 3: event 400000004 status changes to STATUS_FINAL (updates schedule_status ONLY, keeps state),
-    //         event 400000002 date temporarily becomes null (COALESCE preserves existing date!).
+    // Pass 3: event 400000004 becomes STATUS_FINAL -> promotes skipped_nonfinal back to pending,
+    //         while 400000005 stays STATUS_POSTPONED (skipped_nonfinal) and 400000002 keeps date via COALESCE.
     now += 60_000;
     status4 = 'STATUS_FINAL';
     date2 = null;
     const r3 = await runHistoryImport(cfg, { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} });
     assert.equal(r3.discovery!.eventsQueued, 1);
-    assert.equal(r3.discovery!.eventsAlreadyCurrent, 3 + batchTotal);
+    assert.equal(r3.discovery!.eventsAlreadyCurrent, 4 + batchTotal);
 
     const qRows = new Map(
-      db.prepare('SELECT * FROM hist_game_queue WHERE event_id IN (?, ?, ?, ?)').all(
-        '400000001', '400000002', '400000003', '400000004'
+      db.prepare('SELECT * FROM hist_game_queue WHERE event_id IN (?, ?, ?, ?, ?)').all(
+        '400000001', '400000002', '400000003', '400000004', '400000005'
       ).map((r) => [String(r.event_id), r])
     );
     assert.equal(qRows.get('400000001')!.state, 'imported');
@@ -1586,8 +1589,237 @@ async function main() {
     assert.equal(qRows.get('400000002')!.last_error, 'http_503');
     assert.equal(qRows.get('400000002')!.scheduled_date_utc, '2024-01-02T00:00Z'); // preserved despite null!
     assert.equal(qRows.get('400000003')!.state, 'permanent_error');
-    assert.equal(qRows.get('400000004')!.state, 'skipped_nonfinal');
-    assert.equal(qRows.get('400000004')!.schedule_status, 'STATUS_FINAL'); // updated!
+    assert.equal(qRows.get('400000004')!.state, 'pending'); // re-queued for backfill!
+    assert.equal(qRows.get('400000004')!.schedule_status, 'STATUS_FINAL');
+    assert.equal(qRows.get('400000004')!.last_error, null);
+    assert.equal(qRows.get('400000004')!.last_http_status, null);
+    assert.equal(qRows.get('400000004')!.next_retry_at, 0);
+    assert.equal(qRows.get('400000005')!.state, 'skipped_nonfinal'); // still postponed -> stays skipped
+    db.close();
+  });
+
+  await test('Phase 4A: postponed skipped_nonfinal game re-queues when rediscovered final and backfills cleanly without touching imported or error rows', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 17, 30, 0);
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+
+    let gameAFinal = false;
+    let gameAScheduleDate = '2024-01-10T02:00Z';
+    let gameAScheduleStatus = 'STATUS_POSTPONED';
+    const fetchedSummaryIds: string[] = [];
+
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('seasontype=2')) {
+        return jsonResponse(
+          makeTeamScheduleResponse({
+            requestedYear: 2024,
+            requestedType: 2,
+            events: [
+              // Game A: initially postponed, later rescheduled and final
+              { id: '7001', date: gameAScheduleDate, seasonYear: 2024, statusName: gameAScheduleStatus },
+              // Game B: already imported (must NEVER be reprocessed by backfill)
+              { id: '7002', date: '2024-01-05T01:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
+              // Game C: transient error waiting on retry window (must stay state='error')
+              { id: '7003', date: '2024-01-06T01:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
+            ],
+          })
+        );
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+      }
+
+      const m = url.match(/event=(\d+)/);
+      const eid = m ? m[1] : '';
+      fetchedSummaryIds.push(eid);
+      if (eid === '7001') {
+        if (!gameAFinal) {
+          return jsonResponse(
+            makeSummaryFixture({
+              eventId: '7001',
+              seasonYear: 2024,
+              seasonType: 2,
+              date: '2024-01-10T02:00Z',
+              statusName: 'STATUS_POSTPONED',
+              statusState: 'post',
+              completed: false,
+            })
+          );
+        }
+        return jsonResponse(
+          makeSummaryFixture({
+            eventId: '7001',
+            seasonYear: 2024,
+            seasonType: 2,
+            date: '2024-02-20T02:00Z',
+            statusName: 'STATUS_FINAL',
+            statusState: 'post',
+            completed: true,
+          })
+        );
+      }
+      if (eid === '7002') {
+        return jsonResponse(
+          makeSummaryFixture({
+            eventId: '7002',
+            seasonYear: 2024,
+            seasonType: 2,
+            date: '2024-01-05T01:00Z',
+            statusName: 'STATUS_FINAL',
+          })
+        );
+      }
+      return new Response('unexpected fetch', { status: 500 });
+    }) as typeof fetch;
+
+    // Seed initial states: 7002 already imported (with its hist_games row), 7001 postponed -> skipped_nonfinal, 7003 errored
+    const imp7002 = await runHistoryImport(
+      {
+        mode: 'recheck',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['7002', '7001'], // 7002 imports, 7001 skips as postponed -> skipped_nonfinal
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(imp7002.gamesImported, 1);
+    assert.equal(imp7002.gamesSkipped, 1);
+
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES ('7003', 2024, 2, '2024-01-06T01:00Z', 'STATUS_FINAL', 'error', 1, 503, 'http_503', ?1, ?2)`
+    ).run(now + 300_000, now);
+
+    // Step 1: Discover while 7001 is rescheduled to STATUS_SCHEDULED (still non-final) -> metadata updates, stays skipped_nonfinal
+    now += 60_000;
+    gameAScheduleStatus = 'STATUS_SCHEDULED';
+    gameAScheduleDate = '2024-02-20T02:00Z';
+    const d1Run = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 100,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(d1Run.status, 'completed');
+    assert.equal(d1Run.discovery!.eventsQueued, 1); // metadata update on 7001
+    const qAfterNonFinal = db.prepare('SELECT state, schedule_status, scheduled_date_utc FROM hist_game_queue WHERE event_id = ?').all('7001')[0];
+    assert.equal(qAfterNonFinal.state, 'skipped_nonfinal');
+    assert.equal(qAfterNonFinal.schedule_status, 'STATUS_SCHEDULED');
+    assert.equal(qAfterNonFinal.scheduled_date_utc, '2024-02-20T02:00Z');
+
+    // Backfill now finds nothing pending
+    fetchedSummaryIds.length = 0;
+    const bfEmpty = await runHistoryImport(
+      {
+        mode: 'backfill',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 100,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(bfEmpty.gamesRequested, 0);
+    assert.deepEqual(fetchedSummaryIds, []);
+
+    // Step 2: Game 7001 is played and ESPN schedule now reports STATUS_FINAL
+    now += 60_000;
+    gameAFinal = true;
+    gameAScheduleStatus = 'STATUS_FINAL';
+    const d2Run = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 100,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(d2Run.status, 'completed');
+    assert.equal(d2Run.discovery!.eventsQueued, 1); // ONLY 7001 transitioned
+    assert.equal(d2Run.discovery!.eventsAlreadyCurrent, 2); // 7002 & 7003 untouched
+
+    const qBeforeBackfill = new Map(
+      db.prepare('SELECT * FROM hist_game_queue WHERE event_id IN (?, ?, ?)').all('7001', '7002', '7003')
+        .map((r) => [String(r.event_id), r])
+    );
+    assert.equal(qBeforeBackfill.get('7001')!.state, 'pending');
+    assert.equal(qBeforeBackfill.get('7001')!.schedule_status, 'STATUS_FINAL');
+    assert.equal(qBeforeBackfill.get('7001')!.last_error, null);
+    assert.equal(qBeforeBackfill.get('7001')!.last_http_status, null);
+    assert.equal(qBeforeBackfill.get('7001')!.next_retry_at, 0);
+    assert.equal(qBeforeBackfill.get('7002')!.state, 'imported');
+    assert.equal(qBeforeBackfill.get('7003')!.state, 'error');
+    assert.equal(qBeforeBackfill.get('7003')!.attempts, 1);
+
+    // Repeating discover before backfill is idempotent (0 writes)
+    now += 60_000;
+    const d3Run = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 100,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(d3Run.discovery!.eventsQueued, 0);
+    assert.equal(d3Run.discovery!.eventsAlreadyCurrent, 3);
+
+    // Step 3: Backfill runs -> imports ONLY 7001 (never 7002 or 7003) and marks 7001 imported
+    fetchedSummaryIds.length = 0;
+    const bfFinal = await runHistoryImport(
+      {
+        mode: 'backfill',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 100,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(bfFinal.status, 'completed');
+    assert.equal(bfFinal.gamesRequested, 1);
+    assert.equal(bfFinal.gamesImported, 1);
+    assert.deepEqual(fetchedSummaryIds, ['7001']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c, 2);
+    assert.equal(db.prepare('SELECT state FROM hist_game_queue WHERE event_id = ?').all('7001')[0].state, 'imported');
+    assert.equal(db.prepare('SELECT state FROM hist_game_queue WHERE event_id = ?').all('7003')[0].state, 'error');
     db.close();
   });
 
