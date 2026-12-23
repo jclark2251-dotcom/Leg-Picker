@@ -958,6 +958,12 @@ async function main() {
       { fetchImpl: mock.fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
     );
     assert.equal(earlySummary.status, 'paused_quota');
+    assert.deepEqual(earlySummary.writeAccounting, {
+      collectionRunStoredRowsWritten: 0,
+      collectionRunFinishRowsWritten: 0,
+      totalRowsWrittenActual: 0,
+      finalUsageCarryBuffer: 0,
+    });
     assert.deepEqual(earlySummary.parsedData, {
       finalGamesParsed: 0,
       playerGameRows: 0,
@@ -1029,6 +1035,156 @@ async function main() {
     assert.equal(rows.length, 4);
     assert.ok(rows.every((r) => r.matching_rows === 0));
     db.close();
+  });
+
+  await test('write accounting reconciles hist_collection_runs, summary total, and hist_daily_usage without finish pre-debit leak', async () => {
+    // Case A: Reproduces the exact live-run meter shape (1 write per usage/finish stmt,
+    // USAGE_WRITE_UPPER_BOUND = 2 -> carry buffer = 1, finish unit = 3 writes).
+    const dbA = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 22, 16, 0, 0);
+    const d1A = new SqliteMockD1(dbA, () => now, (_label, _sql, changes) => (changes > 0 ? 1 : 0));
+    const mockA = makeMockFetch({
+      '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })),
+      '401705090': () => jsonResponse(makeSummaryFixture({ eventId: '401705090', statusName: 'STATUS_POSTPONED', completed: false })),
+    });
+    const summaryA = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 2,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['401442535', '401705090'],
+      },
+      { fetchImpl: mockA.fetchImpl, d1Client: d1A, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+
+    const finishPreDebitIdx = d1A.sqlLog.findIndex((l) => l.label === 'collection_run_finish_pre_debit');
+    assert.ok(finishPreDebitIdx > 0, 'Expected collection_run_finish_pre_debit write');
+    const writesBeforeFinish = d1A.sqlLog
+      .slice(0, finishPreDebitIdx)
+      .reduce((sum, l) => sum + l.rowsWritten, 0);
+    const finishUnitWrites = d1A.sqlLog
+      .slice(finishPreDebitIdx)
+      .reduce((sum, l) => sum + l.rowsWritten, 0);
+
+    const runRowA = dbA.prepare('SELECT status, rows_written_actual FROM hist_collection_runs').all()[0];
+    const usageRowA = dbA.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0];
+
+    assert.equal(runRowA.status, 'completed');
+    assert.equal(finishUnitWrites, 3, 'Expected pre_debit(1) + finish UPDATE(1) + reconcile(1)');
+    // Previously buggy code stored writesBeforeFinish + 1 (leaking finish pre_debit)!
+    assert.equal(Number(runRowA.rows_written_actual), writesBeforeFinish);
+    assert.equal(summaryA.writeAccounting.collectionRunStoredRowsWritten, writesBeforeFinish);
+    assert.equal(summaryA.writeAccounting.collectionRunFinishRowsWritten, finishUnitWrites);
+    assert.equal(
+      summaryA.writeAccounting.collectionRunStoredRowsWritten +
+        summaryA.writeAccounting.collectionRunFinishRowsWritten,
+      summaryA.totalRowsWrittenActual
+    );
+    assert.equal(summaryA.totalRowsWrittenActual, d1A.trueRowsWritten);
+    assert.equal(summaryA.writeAccounting.totalRowsWrittenActual, summaryA.totalRowsWrittenActual);
+    assert.equal(summaryA.writeAccounting.finalUsageCarryBuffer, USAGE_WRITE_UPPER_BOUND - 1);
+    assert.equal(
+      Number(usageRowA.rows_written_actual),
+      summaryA.totalRowsWrittenActual + summaryA.writeAccounting.finalUsageCarryBuffer
+    );
+    dbA.close();
+
+    // Case B: When reconcile consumes full USAGE_WRITE_UPPER_BOUND (2 writes), carry buffer is 0
+    // and hist_daily_usage.rows_written_actual equals totalRowsWrittenActual exactly.
+    const dbB = await openInMemoryDb();
+    const d1B = new SqliteMockD1(dbB, () => now, (label) =>
+      label.endsWith('_reconcile') ? USAGE_WRITE_UPPER_BOUND : 1
+    );
+    const mockB = makeMockFetch({ '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })) });
+    const summaryB = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 1,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: false,
+        eventIds: ['401442535'],
+      },
+      { fetchImpl: mockB.fetchImpl, d1Client: d1B, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    const runRowB = dbB.prepare('SELECT rows_written_actual FROM hist_collection_runs').all()[0];
+    const usageRowB = dbB.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0];
+    assert.equal(summaryB.writeAccounting.finalUsageCarryBuffer, 0);
+    assert.equal(Number(usageRowB.rows_written_actual), summaryB.totalRowsWrittenActual);
+    assert.equal(
+      Number(runRowB.rows_written_actual) + summaryB.writeAccounting.collectionRunFinishRowsWritten,
+      summaryB.totalRowsWrittenActual
+    );
+    assert.equal(summaryB.writeAccounting.collectionRunFinishRowsWritten, 4); // pre(1) + update(1) + reconcile(2)
+    dbB.close();
+
+    // Case C: Dry-run reports all-zero writeAccounting.
+    const drySummary = await runHistoryImport(
+      {
+        mode: 'test_sample',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        maxGames: 1,
+        dailyWriteCap: 5000,
+        pacingMs: 1000,
+        dryRun: true,
+        eventIds: ['401442535'],
+      },
+      { fetchImpl: mockB.fetchImpl, sleepImpl: async () => {}, log: () => {} }
+    );
+    assert.deepEqual(drySummary.writeAccounting, {
+      collectionRunStoredRowsWritten: 0,
+      collectionRunFinishRowsWritten: 0,
+      totalRowsWrittenActual: 0,
+      finalUsageCarryBuffer: 0,
+    });
+
+    // Case D: Non-metering failure path also excludes collection_run_finish_failed_pre_debit.
+    const dbD = await openInMemoryDb();
+    const d1D = new SqliteMockD1(dbD, () => now, (_label, _sql, changes) => (changes > 0 ? 1 : 0));
+    // Inject a non-metering error from D1 during the first game's team write
+    const originalQuery = d1D.query.bind(d1D);
+    d1D.query = async (sql, params, label) => {
+      if (label === 'team_2_401442535') throw new Error('simulated_non_metering_d1_error');
+      return originalQuery(sql, params, label);
+    };
+    const mockD = makeMockFetch({ '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })) });
+    await assert.rejects(
+      () =>
+        runHistoryImport(
+          {
+            mode: 'test_sample',
+            accountId: 'acc',
+            databaseId: ALLOWED_HISTORY_DB_ID,
+            apiToken: 'tok',
+            maxGames: 1,
+            dailyWriteCap: 5000,
+            pacingMs: 1000,
+            dryRun: false,
+            eventIds: ['401442535'],
+          },
+          { fetchImpl: mockD.fetchImpl, d1Client: d1D, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+        ),
+      /simulated_non_metering_d1_error/
+    );
+    const failPreDebitIdx = d1D.sqlLog.findIndex((l) => l.label === 'collection_run_finish_failed_pre_debit');
+    assert.ok(failPreDebitIdx > 0, 'Expected collection_run_finish_failed_pre_debit write');
+    const writesBeforeFailFinish = d1D.sqlLog
+      .slice(0, failPreDebitIdx)
+      .reduce((sum, l) => sum + l.rowsWritten, 0);
+    const runRowD = dbD.prepare('SELECT status, rows_written_actual FROM hist_collection_runs').all()[0];
+    assert.equal(runRowD.status, 'failed');
+    assert.equal(Number(runRowD.rows_written_actual), writesBeforeFailFinish);
+    dbD.close();
   });
 
   console.log(`\nALL ${passed} HISTORY IMPORT OFFLINE TESTS PASSED`);

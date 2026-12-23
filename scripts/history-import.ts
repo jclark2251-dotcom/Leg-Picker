@@ -173,6 +173,37 @@ export interface ParsedDataSummary {
   missingOptionalFieldValues: number;
 }
 
+/**
+ * Exact reconciliation breakdown for D1 meta.rows_written across a single run.
+ *
+ * Non-circular accounting boundary:
+ *   - hist_collection_runs.rows_written_actual stores `collectionRunStoredRowsWritten`,
+ *     captured strictly BEFORE the final `collection_run_finish` (or `_failed`)
+ *     budgeted unit starts. It INCLUDES:
+ *       * the `collection_run_start` budgeted unit (pre_debit, INSERT, reconcile)
+ *       * all game/queue/skip/error/rate-limit budgeted units (data writes,
+ *         queue writes, pre_debit, reconcile)
+ *     It EXCLUDES:
+ *       * the final `collection_run_finish` budgeted unit itself (pre_debit,
+ *         UPDATE hist_collection_runs, reconcile), because D1 only returns
+ *         those statements' meta.rows_written after they execute.
+ *   - `totalRowsWrittenActual` counts every D1 write executed during the run
+ *     and satisfies:
+ *       collectionRunStoredRowsWritten + collectionRunFinishRowsWritten === totalRowsWrittenActual
+ *     (whenever `collection_run_finish` executed).
+ *   - `hist_daily_usage.rows_written_actual` is a conservative enforcement ledger
+ *     that retains `finalUsageCarryBuffer = USAGE_WRITE_UPPER_BOUND - lastReconcileRowsWritten`
+ *     (>= 0) for the final reconcile write whose exact meta.rows_written is only
+ *     available after execution. On a single-run UTC day starting from 0:
+ *       hist_daily_usage.rows_written_actual === totalRowsWrittenActual + finalUsageCarryBuffer
+ */
+export interface WriteAccountingSummary {
+  collectionRunStoredRowsWritten: number;
+  collectionRunFinishRowsWritten: number;
+  totalRowsWrittenActual: number;
+  finalUsageCarryBuffer: number;
+}
+
 export interface CollectorRunSummary {
   runId: string;
   cliMode: CollectorMode;
@@ -185,6 +216,7 @@ export interface CollectorRunSummary {
   gamesErrored: number;
   totalRowsWrittenActual: number;
   persistedDayUsage: Record<string, number>;
+  writeAccounting: WriteAccountingSummary;
   parsedData: ParsedDataSummary;
   outcomes: GameProcessOutcome[];
   warnings: string[];
@@ -1199,6 +1231,15 @@ export class DailyBudgetTracker {
     return this.totalRowsWritten;
   }
 
+  /**
+   * Conservative carry buffer currently retained in hist_daily_usage above
+   * returned meta.rows_written (USAGE_WRITE_UPPER_BOUND - lastReconcileRowsWritten
+   * after a completed budgeted unit, or 0 before any unit runs on the active day).
+   */
+  get usageCarryBuffer(): number {
+    return Math.max(0, -this.pendingDelta);
+  }
+
   private async ensureDayLoaded(dayUtc: string): Promise<void> {
     if (this.currentDay === dayUtc) return;
     const res = await this.d1.query(
@@ -1488,6 +1529,8 @@ export async function runHistoryImport(
   let gamesErrored = 0;
   let finalStatus: DbCollectionRunStatus = 'completed';
   let runRowInserted = false;
+  let collectionRunStoredRowsWritten = 0;
+  let collectionRunFinishRowsWritten = 0;
 
   // Reserve budget so the end-of-run hist_collection_runs UPDATE + tracking always fits inside cap
   const reserveForRunFinish = USAGE_WRITE_UPPER_BOUND * 4;
@@ -1519,6 +1562,12 @@ export async function runHistoryImport(
         gamesErrored: 0,
         totalRowsWrittenActual: budget.totalActualRowsWritten,
         persistedDayUsage: Object.fromEntries(budget.dayTotals),
+        writeAccounting: {
+          collectionRunStoredRowsWritten: 0,
+          collectionRunFinishRowsWritten: 0,
+          totalRowsWrittenActual: budget.totalActualRowsWritten,
+          finalUsageCarryBuffer: budget.usageCarryBuffer,
+        },
         parsedData,
         outcomes: [],
         warnings: ['insufficient_budget_for_run_start'],
@@ -1835,6 +1884,7 @@ export async function runHistoryImport(
     // Best-effort finish update unless this was a metering failure
     if (runRowInserted && budget && d1 && !(err instanceof MeteringError)) {
       try {
+        const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
         await budget.executeBudgetedUnit({
           upperBound: USAGE_WRITE_UPPER_BOUND,
           label: 'collection_run_finish_failed',
@@ -1846,7 +1896,7 @@ export async function runHistoryImport(
               gamesImported,
               gamesSkipped,
               gamesErrored,
-              rowsWrittenActual: budget.totalActualRowsWritten,
+              rowsWrittenActual: rowsWrittenBeforeFinish,
               status: 'failed',
             });
             const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish_failed');
@@ -1860,9 +1910,12 @@ export async function runHistoryImport(
     throw err;
   }
 
-  // Finalize hist_collection_runs row (budgeted!)
+  // Finalize hist_collection_runs row (budgeted!).
+  // Capture the exact pre-finalize write total BEFORE Step A pre_debit runs so
+  // hist_collection_runs.rows_written_actual never includes a partial mid-unit total.
   if (runRowInserted && budget && d1) {
-    await budget.executeBudgetedUnit({
+    const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
+    const finishRes = await budget.executeBudgetedUnit({
       upperBound: USAGE_WRITE_UPPER_BOUND,
       label: 'collection_run_finish',
       runUnit: async () => {
@@ -1873,14 +1926,22 @@ export async function runHistoryImport(
           gamesImported,
           gamesSkipped,
           gamesErrored,
-          rowsWrittenActual: budget.totalActualRowsWritten,
+          rowsWrittenActual: rowsWrittenBeforeFinish,
           status: finalStatus,
         });
         const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish');
         return { actualBatchWrites: r.rowsWritten, value: r };
       },
     });
+    if (finishRes.ok) {
+      collectionRunStoredRowsWritten = rowsWrittenBeforeFinish;
+      collectionRunFinishRowsWritten = budget.totalActualRowsWritten - rowsWrittenBeforeFinish;
+    } else {
+      runWarnings.push('collection_run_finish_skipped_quota');
+    }
   }
+
+  const totalRowsWrittenActual = budget ? budget.totalActualRowsWritten : 0;
 
   return {
     runId,
@@ -1892,8 +1953,14 @@ export async function runHistoryImport(
     gamesImported,
     gamesSkipped,
     gamesErrored,
-    totalRowsWrittenActual: budget ? budget.totalActualRowsWritten : 0,
+    totalRowsWrittenActual,
     persistedDayUsage: budget ? Object.fromEntries(budget.dayTotals) : {},
+    writeAccounting: {
+      collectionRunStoredRowsWritten,
+      collectionRunFinishRowsWritten,
+      totalRowsWrittenActual,
+      finalUsageCarryBuffer: budget ? budget.usageCarryBuffer : 0,
+    },
     parsedData,
     outcomes,
     warnings: runWarnings,

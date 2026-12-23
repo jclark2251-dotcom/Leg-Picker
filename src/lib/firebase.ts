@@ -51,7 +51,7 @@ export const db = (() => {
   try {
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      { experimentalForceLongPolling: true },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
@@ -139,14 +139,19 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));
       return;
     } catch (error) {
-      const isOfflineMsg =
-        error instanceof Error && error.message.includes('the client is offline');
-      if (!isOfflineMsg) {
+      const code = (error as { code?: string } | null)?.code;
+      const isOfflineOrUnavailable =
+        code === 'unavailable' ||
+        (error instanceof Error && error.message.includes('the client is offline'));
+      if (!isOfflineOrUnavailable) {
         // Server responded (e.g. expected permission-denied on test/connection), confirming reachability.
         return;
       }
@@ -155,7 +160,7 @@ async function testConnection() {
         continue;
       }
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-        console.error('Please check your Firebase configuration.');
+        console.warn('Firestore backend temporarily unavailable; continuing in offline mode.');
       }
     }
   }
