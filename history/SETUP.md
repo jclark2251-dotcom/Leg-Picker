@@ -308,3 +308,44 @@ Because `leg-picker-history` is a **separate D1 database** with **no binding** i
 4. **Zero-minute / edge-case `played` rows:** Our `CHECK` constraint requires `player_status = 'played'` to have `min > 0`. Rows with `did_not_play = 0` and `min = 0` or `min = '--'` (like Cameron Parker in `401704921`) are intentionally routed to `player_status = 'unknown'` with `min_raw` preserved — inspect frequency during Phase 3B.
 5. **GitHub Actions Free private-repo cron:** Manual `workflow_dispatch` works on Free private repos; scheduled daily cron (Phase 5) needs confirming on your repo/plan before Phase 5 begins.
 6. **Exact `rows_written` when `WHERE` skips an update:** Re-run the exact same 10–15 games a second time in Phase 3B and verify `meta.rows_written` on unchanged rows.
+
+---
+
+## 9. Phase 4A — Full Season Discovery & Queue-Driven Backfill / Retry (Offline Implemented)
+
+Phase 4A adds offline-tested schedule discovery and queue-driven resumable processing to `scripts/history-import.ts` without changing the D1 schema or workflow files.
+
+### ESPN Schedule Discovery (`mode=discover`)
+- **Endpoints used:**
+  1. `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams?limit=50` (returns all 30 NBA teams in 1 request).
+  2. `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{teamId}/schedule?season={year}&seasontype={2|3|5}` for seasons `2022..2026` (2021–22 through 2025–26) and season types `2` (regular + NBA Cup Final), `3` (playoffs), and `5` (play-in).
+  - Preseason (`seasontype=1`) is never requested and is rejected if present in a payload.
+  - Date-range `scoreboard?dates=YYYYMMDD-YYYYMMDD&limit=1000` is **not** used because ESPN NBA returns HTTP 400 on that query.
+- **Verified ESPN schedule quirks handled explicitly:**
+  - Top-level `data.season` returns the *current* season even for historical queries — ignored in favor of `requestedSeason.year` / `event.season.year`.
+  - Individual `event.season` omits `type` on schedule responses — `requestedSeason.type` (validated against `2 | 3 | 5`) is authoritative.
+  - Game status lives at `event.competitions[0].status.type.name`.
+  - Teams that missed the play-in or playoffs return HTTP 200 with `events: []` and `requestedSeason: null`.
+  - Home/away schedule duplicates are collapsed by `event_id`, merging non-null dates and preferring `STATUS_FINAL`.
+- **Idempotent queue writes (`buildQueueDiscoverUpsertSql`):**
+  - Newly discovered events insert as `state = 'pending'`, `attempts = 0`, `next_retry_at = 0` in budgeted batches of `DISCOVER_BATCH_SIZE = 25` (`DISCOVER_WRITES_PER_ROW_BOUND = 4`).
+  - Existing rows update only schedule metadata (`discovered_season_year`, `discovered_season_type`, `scheduled_date_utc`, `schedule_status`) when values actually change, coalescing non-null metadata so `null` never overwrites existing values, and **never** resetting `state`, `attempts`, `last_http_status`, `last_error`, or `next_retry_at`.
+  - Explicit `--event-ids` are rejected in `discover` mode.
+
+### Queue-Driven Backfill & Retry (`mode=backfill`, `mode=retry`)
+- **`backfill` (when `--event-ids` is omitted):** Selects `state = 'pending'` rows matching optional `--season-year` and `discovered_season_type IN (2, 3, 5)` (or `NULL`), ordered deterministically by `COALESCE(scheduled_date_utc, '9999-12-31T23:59:59Z') ASC, event_id ASC` up to `--max-games`. Interrupted or quota-paused runs resume from remaining pending rows without re-fetching imported games.
+- **`retry` (when `--event-ids` is omitted):** Selects `state = 'error'` rows with `next_retry_at <= nowMs`, `attempts < maxQueueAttempts` (default `5`, configurable via `--max-queue-attempts`), matching optional `--season-year` and supported season types, ordered by `next_retry_at ASC, event_id ASC` (backed by `idx_hist_queue_state_retry`). `permanent_error`, `imported`, `skipped_nonfinal`, `pending`, future `next_retry_at`, and exhausted rows are excluded.
+- **Metadata preservation on error:** `buildQueueUpsertSql` coalesces schedule metadata (`discovered_season_year`, `discovered_season_type`, `scheduled_date_utc`, `schedule_status`) on conflict so transient errors/429s never erase discovered season metadata.
+- **Dry-run guarantee:** `dry_run = true` performs **zero D1 reads or writes** in all modes. For `backfill`/`retry` without `--event-ids`, it emits warning `dry_run_queue_read_skipped_no_event_ids` and processes 0 games.
+- **CLI defaults:** `--max-games` defaults to `15` for `test_sample`, `10000` for `discover`, and `100` for `backfill`/`retry`/`recheck`; `--max-queue-attempts` defaults to `5`.
+- **Run accounting:** `hist_collection_runs.games_discovered` records `gamesRequested` (queue-selected count in `backfill`/`retry`, selected discovered events in `discover`), while `writeAccounting` keeps the exact pre-finish boundary.
+
+### Scale Estimates & Items Requiring Live Testing Before Full Backfill
+- **1 season:** `1 + 30 × 3 = 91` ESPN requests (~1.6 min at `1,000ms` pacing); ~1,320 unique games (~2,640 queue row writes assuming 2 writes/row including PK + secondary index).
+- **All 5 seasons (`2022..2026`):** `1 + 5 × 90 = 451` ESPN requests (~8 min at `1,000ms` pacing); ~6,608 unique games (~13,216 queue row writes, within the `45,000` daily cap).
+- **Must verify live before running full 5-season backfill:**
+  1. Actual D1 `meta.rows_written` for batched `discover` queue UPSERTs vs `DISCOVER_WRITES_PER_ROW_BOUND = 4` on a single-season / small `--max-games` run.
+  2. Live `SELECT` latency and read-row counts for `queue_select_pending` and `queue_select_retry` against populated `hist_game_queue`.
+  3. Full single-season and 5-season ESPN runtime and HTTP 429 rate-limit behavior under `1,000ms` sequential pacing.
+  4. Explicit `max_games` override when running via `.github/workflows/history-import.yml` (whose workflow default remains `"15"`).
+

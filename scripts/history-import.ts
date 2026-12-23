@@ -51,6 +51,19 @@ export const PER_GAME_UPPER_BOUND = 150;
 export const PARSER_VERSION = 1;
 
 /**
+ * Phase 4A historical discovery & queue-driven backfill/retry defaults.
+ * Season years use the ending-year convention matching ESPN header.season.year
+ * and requestedSeason.year (2021-22 -> 2022 .. 2025-26 -> 2026).
+ */
+export const HISTORICAL_SEASON_YEARS: readonly number[] = [2022, 2023, 2024, 2025, 2026];
+export const SUPPORTED_SEASON_TYPES: readonly (2 | 3 | 5)[] = [2, 3, 5];
+export const DISCOVER_BATCH_SIZE = 25;
+export const DISCOVER_WRITES_PER_ROW_BOUND = 4;
+export const DEFAULT_MAX_QUEUE_ATTEMPTS = 5;
+export const DEFAULT_DISCOVER_MAX_GAMES = 10_000;
+export const DEFAULT_QUEUE_BATCH_GAMES = 100;
+
+/**
  * Curated ESPN event IDs verified read-only via ESPN public scoreboard & summary APIs
  * (15 total = TEST_SAMPLE_MAX_GAMES; covers seasons 2021-22 through 2025-26):
  *   Existing 6:
@@ -137,6 +150,7 @@ export interface CollectorConfig {
   pacingMs: number;
   dryRun: boolean;
   eventIds?: string[];
+  maxQueueAttempts?: number;
   timeoutMs?: number;
   maxRetries?: number;
   baseBackoffMs?: number;
@@ -204,6 +218,32 @@ export interface WriteAccountingSummary {
   finalUsageCarryBuffer: number;
 }
 
+export interface DiscoveredScheduleEvent {
+  eventId: string;
+  seasonYear: number;
+  seasonType: 2 | 3 | 5;
+  scheduledDateUtc: string | null;
+  scheduleStatus: string | null;
+}
+
+export interface DiscoverySummary {
+  seasonsRequested: number[];
+  seasonTypesRequested: Array<2 | 3 | 5>;
+  teamsDiscovered: number;
+  scheduleRequestsSucceeded: number;
+  scheduleRequestsFailed: number;
+  totalRawEventsSeen: number;
+  preseasonOrInvalidSkipped: number;
+  duplicatesCollapsed: number;
+  uniqueEventsDiscovered: number;
+  eventsSelected: number;
+  eventsQueued: number;
+  eventsAlreadyCurrent: number;
+  eventsBySeason: Record<string, number>;
+  eventsBySeasonType: Record<string, number>;
+  eventsByScheduleStatus: Record<string, number>;
+}
+
 export interface CollectorRunSummary {
   runId: string;
   cliMode: CollectorMode;
@@ -218,6 +258,7 @@ export interface CollectorRunSummary {
   persistedDayUsage: Record<string, number>;
   writeAccounting: WriteAccountingSummary;
   parsedData: ParsedDataSummary;
+  discovery?: DiscoverySummary;
   outcomes: GameProcessOutcome[];
   warnings: string[];
 }
@@ -348,6 +389,20 @@ export function validateCollectorConfig(config: CollectorConfig): {
     if (!Number.isInteger(config.seasonYear) || config.seasonYear < 2000 || config.seasonYear > 2100) {
       throw new SafetyError(`season_year (${config.seasonYear}) must be between 2000 and 2100.`);
     }
+  }
+
+  if (config.maxQueueAttempts !== undefined) {
+    if (!Number.isInteger(config.maxQueueAttempts) || config.maxQueueAttempts <= 0) {
+      throw new SafetyError(
+        `max_queue_attempts (${config.maxQueueAttempts}) must be a positive integer.`
+      );
+    }
+  }
+
+  if (config.mode === 'discover' && config.eventIds && config.eventIds.length > 0) {
+    throw new SafetyError(
+      'Mode "discover" discovers games from ESPN schedules and does not accept explicit --event-ids.'
+    );
   }
 
   let eventIds: string[] = [];
@@ -984,10 +1039,10 @@ export function buildQueueUpsertSql(
         ?7, ?8, ?9, ?10, ?11
       )
       ON CONFLICT (event_id) DO UPDATE SET
-        discovered_season_year = excluded.discovered_season_year,
-        discovered_season_type = excluded.discovered_season_type,
-        scheduled_date_utc = excluded.scheduled_date_utc,
-        schedule_status = excluded.schedule_status,
+        discovered_season_year = COALESCE(excluded.discovered_season_year, hist_game_queue.discovered_season_year),
+        discovered_season_type = COALESCE(excluded.discovered_season_type, hist_game_queue.discovered_season_type),
+        scheduled_date_utc = COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc),
+        schedule_status = COALESCE(excluded.schedule_status, hist_game_queue.schedule_status),
         state = excluded.state,
         attempts = hist_game_queue.attempts + ?12,
         last_http_status = excluded.last_http_status,
@@ -995,10 +1050,10 @@ export function buildQueueUpsertSql(
         next_retry_at = excluded.next_retry_at,
         updated_at = excluded.updated_at
       WHERE
-        hist_game_queue.discovered_season_year IS NOT excluded.discovered_season_year
-        OR hist_game_queue.discovered_season_type IS NOT excluded.discovered_season_type
-        OR hist_game_queue.scheduled_date_utc IS NOT excluded.scheduled_date_utc
-        OR hist_game_queue.schedule_status IS NOT excluded.schedule_status
+        hist_game_queue.discovered_season_year IS NOT COALESCE(excluded.discovered_season_year, hist_game_queue.discovered_season_year)
+        OR hist_game_queue.discovered_season_type IS NOT COALESCE(excluded.discovered_season_type, hist_game_queue.discovered_season_type)
+        OR hist_game_queue.scheduled_date_utc IS NOT COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc)
+        OR hist_game_queue.schedule_status IS NOT COALESCE(excluded.schedule_status, hist_game_queue.schedule_status)
         OR hist_game_queue.state IS NOT excluded.state
         OR hist_game_queue.last_http_status IS NOT excluded.last_http_status
         OR hist_game_queue.last_error IS NOT excluded.last_error
@@ -1019,6 +1074,111 @@ export function buildQueueUpsertSql(
       nowMs,
       inc,
     ],
+  };
+}
+
+/**
+ * Discovery-safe queue UPSERT:
+ *   - Inserts newly discovered events as state='pending', attempts=0, next_retry_at=0.
+ *   - On conflict with an existing event_id, ONLY updates schedule metadata when
+ *     values actually change (0 writes when unchanged) and NEVER resets state,
+ *     attempts, last_http_status, last_error, or next_retry_at.
+ */
+export function buildQueueDiscoverUpsertSql(
+  event: DiscoveredScheduleEvent,
+  nowMs: number
+): { sql: string; params: SqlParam[] } {
+  if (event.seasonType !== 2 && event.seasonType !== 3 && event.seasonType !== 5) {
+    throw new SafetyError(
+      `Refusing to queue unsupported seasonType (${String(event.seasonType)}) for event ${event.eventId}.`
+    );
+  }
+  return {
+    sql: `
+      INSERT INTO hist_game_queue (
+        event_id, discovered_season_year, discovered_season_type,
+        scheduled_date_utc, schedule_status, state,
+        attempts, last_http_status, last_error, next_retry_at, updated_at
+      ) VALUES (
+        ?1, ?2, ?3,
+        ?4, ?5, 'pending',
+        0, NULL, NULL, 0, ?6
+      )
+      ON CONFLICT (event_id) DO UPDATE SET
+        discovered_season_year = excluded.discovered_season_year,
+        discovered_season_type = excluded.discovered_season_type,
+        scheduled_date_utc = COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc),
+        schedule_status = COALESCE(excluded.schedule_status, hist_game_queue.schedule_status),
+        updated_at = excluded.updated_at
+      WHERE
+        hist_game_queue.discovered_season_year IS NOT excluded.discovered_season_year
+        OR hist_game_queue.discovered_season_type IS NOT excluded.discovered_season_type
+        OR hist_game_queue.scheduled_date_utc IS NOT COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc)
+        OR hist_game_queue.schedule_status IS NOT COALESCE(excluded.schedule_status, hist_game_queue.schedule_status)
+    `.trim(),
+    params: [
+      event.eventId,
+      event.seasonYear,
+      event.seasonType,
+      event.scheduledDateUtc,
+      event.scheduleStatus,
+      nowMs,
+    ],
+  };
+}
+
+/**
+ * Selects pending queue records in deterministic chronological order so
+ * interrupted or quota-paused backfill runs resume cleanly.
+ */
+export function buildPendingQueueSelectSql(input: {
+  seasonYear: number | null;
+  limit: number;
+}): { sql: string; params: SqlParam[] } {
+  const safeLimit = Math.max(1, Math.floor(input.limit));
+  return {
+    sql: `
+      SELECT event_id
+      FROM hist_game_queue
+      WHERE state = 'pending'
+        AND (?1 IS NULL OR discovered_season_year = ?1)
+        AND (discovered_season_type IS NULL OR discovered_season_type IN (2, 3, 5))
+      ORDER BY
+        COALESCE(scheduled_date_utc, '9999-12-31T23:59:59Z') ASC,
+        event_id ASC
+      LIMIT ?2
+    `.trim(),
+    params: [input.seasonYear, safeLimit],
+  };
+}
+
+/**
+ * Selects eligible failed queue records backed by idx_hist_queue_state_retry
+ * (state = 'error' AND next_retry_at <= nowMs AND attempts < maxAttempts).
+ * Excludes permanent_error, imported, skipped_nonfinal, pending, and rows
+ * whose retry window has not elapsed.
+ */
+export function buildRetryQueueSelectSql(input: {
+  nowMs: number;
+  maxAttempts: number;
+  seasonYear: number | null;
+  limit: number;
+}): { sql: string; params: SqlParam[] } {
+  const safeLimit = Math.max(1, Math.floor(input.limit));
+  const safeMaxAttempts = Math.max(1, Math.floor(input.maxAttempts));
+  return {
+    sql: `
+      SELECT event_id
+      FROM hist_game_queue
+      WHERE state = 'error'
+        AND next_retry_at <= ?1
+        AND attempts < ?2
+        AND (?3 IS NULL OR discovered_season_year = ?3)
+        AND (discovered_season_type IS NULL OR discovered_season_type IN (2, 3, 5))
+      ORDER BY next_retry_at ASC, event_id ASC
+      LIMIT ?4
+    `.trim(),
+    params: [input.nowMs, safeMaxAttempts, input.seasonYear, safeLimit],
   };
 }
 
@@ -1378,26 +1538,32 @@ export class EspnPacer {
   }
 }
 
-export async function fetchEspnSummaryWithRetry(
-  eventId: string,
-  opts: {
-    pacer: EspnPacer;
-    fetchImpl: typeof fetch;
-    sleepImpl: (ms: number) => Promise<void>;
-    nowImpl: () => number;
-    timeoutMs: number;
-    maxRetries: number;
-    baseBackoffMs: number;
-  }
-): Promise<EspnFetchResult> {
-  const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${encodeURIComponent(eventId)}`;
+export type EspnJsonFetchResult<T = unknown> =
+  | { ok: true; status: 200; data: T }
+  | { ok: false; kind: 'rate_limit'; status: 429; error: string }
+  | { ok: false; kind: 'transient'; status: number | null; error: string }
+  | { ok: false; kind: 'permanent'; status: number | null; error: string };
 
+export interface EspnRequestOptions {
+  pacer: EspnPacer;
+  fetchImpl: typeof fetch;
+  sleepImpl: (ms: number) => Promise<void>;
+  nowImpl: () => number;
+  timeoutMs: number;
+  maxRetries: number;
+  baseBackoffMs: number;
+}
+
+export async function fetchEspnJsonWithRetry<T = unknown>(
+  url: string,
+  opts: EspnRequestOptions
+): Promise<EspnJsonFetchResult<T>> {
   for (let attempt = 0; attempt <= opts.maxRetries; attempt++) {
     await opts.pacer.wait();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
 
-    let outcome: EspnFetchResult | null = null;
+    let outcome: EspnJsonFetchResult<T> | null = null;
     let sleepAfterMs = 0;
 
     try {
@@ -1416,7 +1582,7 @@ export async function fetchEspnSummaryWithRetry(
           if (!data || typeof data !== 'object' || Array.isArray(data)) {
             outcome = { ok: false, kind: 'permanent', status: 200, error: 'invalid_json_root' };
           } else {
-            outcome = { ok: true, status: 200, summary: data as RawEspnSummary };
+            outcome = { ok: true, status: 200, data: data as T };
           }
         } catch (err) {
           outcome = {
@@ -1481,6 +1647,293 @@ export async function fetchEspnSummaryWithRetry(
   return { ok: false, kind: 'transient', status: null, error: 'unexpected_retry_exit' };
 }
 
+export async function fetchEspnSummaryWithRetry(
+  eventId: string,
+  opts: EspnRequestOptions
+): Promise<EspnFetchResult> {
+  const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${encodeURIComponent(eventId)}`;
+  const res = await fetchEspnJsonWithRetry<RawEspnSummary>(url, opts);
+  if (!res.ok) return res;
+  return { ok: true, status: 200, summary: res.data };
+}
+
+// ============================================================================
+// ESPN Historical Season Schedule Discovery (2021-22..2025-26, types 2/3/5)
+// ============================================================================
+
+function toValidSeasonYear(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 2000 || n > 2100) return null;
+  return n;
+}
+
+function toValidSeasonType(raw: unknown): 2 | 3 | 5 | null {
+  const n = Number(raw);
+  if (n === 2 || n === 3 || n === 5) return n;
+  return null;
+}
+
+function toValidIsoDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return trimmed;
+}
+
+export function parseEspnTeamsList(raw: unknown): Array<{ teamId: string; abbr: string }> {
+  const root = raw as {
+    sports?: Array<{
+      leagues?: Array<{
+        teams?: Array<{
+          team?: { id?: string | number; abbreviation?: string };
+        }>;
+      }>;
+    }>;
+  };
+  const entries = root?.sports?.[0]?.leagues?.[0]?.teams;
+  if (!Array.isArray(entries)) return [];
+
+  const byId = new Map<string, string>();
+  for (const entry of entries) {
+    const teamId = entry?.team?.id != null ? String(entry.team.id).trim() : '';
+    if (!/^\d+$/.test(teamId)) continue;
+    const abbr = String(entry?.team?.abbreviation || '').trim();
+    if (!byId.has(teamId)) byId.set(teamId, abbr);
+  }
+  return Array.from(byId.entries())
+    .map(([teamId, abbr]) => ({ teamId, abbr }))
+    .sort((a, b) => Number(a.teamId) - Number(b.teamId));
+}
+
+/**
+ * Parses an ESPN `teams/{teamId}/schedule?season={year}&seasontype={type}` response.
+ *
+ * Verified live ESPN quirks handled explicitly:
+ *   - Top-level `data.season` is the CURRENT season (never used here!).
+ *   - Individual `event.season` omits `type` on schedule responses, so
+ *     `requestedSeason.type` (validated against 2|3|5) is authoritative.
+ *   - Game status lives at `event.competitions[0].status.type.name`.
+ *   - Teams that missed play-in/playoffs return `events: []` with `requestedSeason: null`.
+ *   - Preseason (type 1) or mismatched season years are strictly rejected.
+ */
+export function parseEspnTeamScheduleEvents(
+  raw: unknown,
+  requestedSeasonYear: number,
+  requestedSeasonType: 2 | 3 | 5
+): {
+  events: DiscoveredScheduleEvent[];
+  rawCount: number;
+  skippedCount: number;
+} {
+  const root = raw as {
+    requestedSeason?: { year?: number | string; type?: number | string } | null;
+    events?: Array<{
+      id?: string | number;
+      date?: string;
+      season?: { year?: number | string; type?: number | string };
+      status?: { type?: { name?: string } };
+      competitions?: Array<{
+        id?: string | number;
+        date?: string;
+        status?: { type?: { name?: string } };
+      }>;
+    }>;
+  };
+  const rawEvents = Array.isArray(root?.events) ? root.events : [];
+  if (rawEvents.length === 0) {
+    return { events: [], rawCount: 0, skippedCount: 0 };
+  }
+
+  const reqYear = toValidSeasonYear(root?.requestedSeason?.year);
+  const reqTypeRaw = root?.requestedSeason?.type;
+  const reqType = reqTypeRaw !== undefined && reqTypeRaw !== null ? Number(reqTypeRaw) : requestedSeasonType;
+
+  // Reject entire response if ESPN echoed an unsupported season type (e.g. preseason=1) or mismatched year
+  if (reqType !== 2 && reqType !== 3 && reqType !== 5) {
+    return { events: [], rawCount: rawEvents.length, skippedCount: rawEvents.length };
+  }
+  if (reqYear !== null && reqYear !== requestedSeasonYear) {
+    return { events: [], rawCount: rawEvents.length, skippedCount: rawEvents.length };
+  }
+
+  const out: DiscoveredScheduleEvent[] = [];
+  let skippedCount = 0;
+
+  for (const ev of rawEvents) {
+    const eventId = String(ev?.id ?? ev?.competitions?.[0]?.id ?? '').trim();
+    if (!/^\d+$/.test(eventId)) {
+      skippedCount++;
+      continue;
+    }
+
+    // If individual event carries season.type, enforce it strictly (blocks preseason=1)
+    if (ev?.season?.type !== undefined && ev?.season?.type !== null) {
+      const evType = toValidSeasonType(ev.season.type);
+      if (evType === null || evType !== reqType) {
+        skippedCount++;
+        continue;
+      }
+    }
+
+    const evYear =
+      ev?.season?.year !== undefined && ev?.season?.year !== null
+        ? toValidSeasonYear(ev.season.year)
+        : reqYear ?? requestedSeasonYear;
+    if (evYear === null || evYear !== requestedSeasonYear) {
+      skippedCount++;
+      continue;
+    }
+
+    const comp = ev?.competitions?.[0];
+    const scheduledDateUtc = toValidIsoDate(comp?.date) ?? toValidIsoDate(ev?.date);
+    const statusRaw = String(comp?.status?.type?.name ?? ev?.status?.type?.name ?? '').trim();
+    const scheduleStatus = statusRaw || null;
+
+    out.push({
+      eventId,
+      seasonYear: evYear,
+      seasonType: reqType,
+      scheduledDateUtc,
+      scheduleStatus,
+    });
+  }
+
+  return { events: out, rawCount: rawEvents.length, skippedCount };
+}
+
+export function sortDiscoveredEvents(events: DiscoveredScheduleEvent[]): DiscoveredScheduleEvent[] {
+  return [...events].sort((a, b) => {
+    const da = a.scheduledDateUtc ?? '9999-12-31T23:59:59Z';
+    const db = b.scheduledDateUtc ?? '9999-12-31T23:59:59Z';
+    if (da !== db) return da < db ? -1 : 1;
+    return a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0;
+  });
+}
+
+export async function discoverHistoricalScheduleEvents(
+  opts: EspnRequestOptions & {
+    seasonYears: number[];
+    seasonTypes?: readonly (2 | 3 | 5)[];
+    log?: (msg: string) => void;
+  }
+): Promise<{
+  events: DiscoveredScheduleEvent[];
+  summary: DiscoverySummary;
+  pausedRateLimit: boolean;
+  warnings: string[];
+}> {
+  const seasonTypes = (opts.seasonTypes ?? SUPPORTED_SEASON_TYPES).filter(
+    (t): t is 2 | 3 | 5 => t === 2 || t === 3 || t === 5
+  );
+  const warnings: string[] = [];
+  const log = opts.log || (() => {});
+
+  const summary: DiscoverySummary = {
+    seasonsRequested: [...opts.seasonYears],
+    seasonTypesRequested: [...seasonTypes],
+    teamsDiscovered: 0,
+    scheduleRequestsSucceeded: 0,
+    scheduleRequestsFailed: 0,
+    totalRawEventsSeen: 0,
+    preseasonOrInvalidSkipped: 0,
+    duplicatesCollapsed: 0,
+    uniqueEventsDiscovered: 0,
+    eventsSelected: 0,
+    eventsQueued: 0,
+    eventsAlreadyCurrent: 0,
+    eventsBySeason: {},
+    eventsBySeasonType: {},
+    eventsByScheduleStatus: {},
+  };
+
+  const teamsUrl = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams?limit=50';
+  const teamsRes = await fetchEspnJsonWithRetry(teamsUrl, opts);
+  if (!teamsRes.ok) {
+    warnings.push(`teams_list_failed: ${teamsRes.error}`);
+    return {
+      events: [],
+      summary,
+      pausedRateLimit: teamsRes.kind === 'rate_limit',
+      warnings,
+    };
+  }
+
+  const teams = parseEspnTeamsList(teamsRes.data);
+  summary.teamsDiscovered = teams.length;
+  if (teams.length === 0) {
+    warnings.push('teams_list_empty');
+    return { events: [], summary, pausedRateLimit: false, warnings };
+  }
+
+  const byEventId = new Map<string, DiscoveredScheduleEvent>();
+  let pausedRateLimit = false;
+
+  outer: for (const seasonYear of opts.seasonYears) {
+    for (const seasonType of seasonTypes) {
+      for (const team of teams) {
+        const url =
+          `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/` +
+          `${encodeURIComponent(team.teamId)}/schedule?season=${encodeURIComponent(String(seasonYear))}` +
+          `&seasontype=${encodeURIComponent(String(seasonType))}`;
+
+        const res = await fetchEspnJsonWithRetry(url, opts);
+        if (!res.ok) {
+          summary.scheduleRequestsFailed++;
+          warnings.push(
+            `schedule_failed_${seasonYear}_t${seasonType}_team${team.teamId}: ${res.error}`
+          );
+          if (res.kind === 'rate_limit') {
+            pausedRateLimit = true;
+            log(`STOP: ESPN 429 rate limit during discovery at ${seasonYear} t${seasonType} team ${team.teamId}.`);
+            break outer;
+          }
+          continue;
+        }
+
+        summary.scheduleRequestsSucceeded++;
+        const parsed = parseEspnTeamScheduleEvents(res.data, seasonYear, seasonType);
+        summary.totalRawEventsSeen += parsed.rawCount;
+        summary.preseasonOrInvalidSkipped += parsed.skippedCount;
+
+        for (const ev of parsed.events) {
+          const existing = byEventId.get(ev.eventId);
+          if (!existing) {
+            byEventId.set(ev.eventId, ev);
+          } else {
+            summary.duplicatesCollapsed++;
+            // Merge non-null metadata without overwriting valid fields with null
+            byEventId.set(ev.eventId, {
+              eventId: existing.eventId,
+              seasonYear: existing.seasonYear,
+              seasonType: existing.seasonType,
+              scheduledDateUtc: existing.scheduledDateUtc ?? ev.scheduledDateUtc,
+              scheduleStatus:
+                ev.scheduleStatus === 'STATUS_FINAL'
+                  ? 'STATUS_FINAL'
+                  : existing.scheduleStatus ?? ev.scheduleStatus,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const events = sortDiscoveredEvents(Array.from(byEventId.values()));
+  summary.uniqueEventsDiscovered = events.length;
+  for (const ev of events) {
+    const sy = String(ev.seasonYear);
+    const st = String(ev.seasonType);
+    const ss = ev.scheduleStatus || 'unknown';
+    summary.eventsBySeason[sy] = (summary.eventsBySeason[sy] || 0) + 1;
+    summary.eventsBySeasonType[st] = (summary.eventsBySeasonType[st] || 0) + 1;
+    summary.eventsByScheduleStatus[ss] = (summary.eventsByScheduleStatus[ss] || 0) + 1;
+  }
+
+  return { events, summary, pausedRateLimit, warnings };
+}
+
 // ============================================================================
 // Collector Entry Point
 // ============================================================================
@@ -1501,11 +1954,10 @@ export async function runHistoryImport(
   const runStartedAt = nowImpl();
   const runId = `${config.mode}_${runStartedAt}_${Math.random().toString(36).slice(2, 8)}`;
 
-  if (config.mode !== 'test_sample' && eventIds.length === 0) {
-    throw new SafetyError(
-      `Mode "${config.mode}" requires explicit --event-ids in Phase 3B (season discovery is not enabled yet).`
-    );
+  if (config.mode === 'recheck' && eventIds.length === 0) {
+    throw new SafetyError('Mode "recheck" requires explicit --event-ids.');
   }
+  const maxQueueAttempts = config.maxQueueAttempts ?? DEFAULT_MAX_QUEUE_ATTEMPTS;
 
   const d1: D1Client | null = config.dryRun
     ? null
@@ -1576,8 +2028,204 @@ export async function runHistoryImport(
     runRowInserted = true;
   }
 
+  let gamesRequested = eventIds.length;
+  let discoverySummary: DiscoverySummary | undefined;
+  let queueEventIds = [...eventIds];
+
+  // --------------------------------------------------------------------------
+  // Mode: discover (ESPN teams -> team schedules -> hist_game_queue)
+  // --------------------------------------------------------------------------
+  if (config.mode === 'discover') {
+    const seasonYears =
+      config.seasonYear !== undefined && config.seasonYear !== null
+        ? [config.seasonYear]
+        : [...HISTORICAL_SEASON_YEARS];
+
+    const disc = await discoverHistoricalScheduleEvents({
+      pacer,
+      fetchImpl,
+      sleepImpl,
+      nowImpl,
+      timeoutMs,
+      maxRetries,
+      baseBackoffMs,
+      seasonYears,
+      seasonTypes: SUPPORTED_SEASON_TYPES,
+      log,
+    });
+    discoverySummary = disc.summary;
+    runWarnings.push(...disc.warnings);
+    const selectedEvents = disc.events.slice(0, config.maxGames);
+    discoverySummary.eventsSelected = selectedEvents.length;
+    gamesRequested = selectedEvents.length;
+
+    if (disc.pausedRateLimit) {
+      finalStatus = 'paused_rate_limit';
+    } else if (disc.summary.teamsDiscovered === 0 && disc.warnings.length > 0) {
+      finalStatus = 'failed';
+    }
+
+    if (runRowInserted && budget && d1 && selectedEvents.length > 0) {
+      try {
+        for (let i = 0; i < selectedEvents.length; i += DISCOVER_BATCH_SIZE) {
+          const batch = selectedEvents.slice(i, i + DISCOVER_BATCH_SIZE);
+          const batchUpperBound = Math.max(
+            USAGE_WRITE_UPPER_BOUND,
+            batch.length * DISCOVER_WRITES_PER_ROW_BOUND
+          );
+          const batchRes = await budget.executeBudgetedUnit({
+            upperBound: batchUpperBound,
+            reserveExtra: reserveForRunFinish,
+            gamesImportedDelta: 0,
+            label: `discover_queue_batch_${i}`,
+            runUnit: async () => {
+              const ts = nowImpl();
+              let batchWrites = 0;
+              let queued = 0;
+              let unchanged = 0;
+              for (const ev of batch) {
+                const stmt = buildQueueDiscoverUpsertSql(ev, ts);
+                const r = await d1.query(stmt.sql, stmt.params, `discover_q_${ev.eventId}`);
+                batchWrites += r.rowsWritten;
+                if (r.changes > 0) queued++;
+                else unchanged++;
+              }
+              return { actualBatchWrites: batchWrites, value: { queued, unchanged } };
+            },
+          });
+          if (!batchRes.ok) {
+            finalStatus = 'paused_quota';
+            runWarnings.push(`paused_quota_discover_at_${i}`);
+            log(`STOP: daily write cap (${config.dailyWriteCap}) reached during discover batch ${i}.`);
+            break;
+          }
+          discoverySummary.eventsQueued += batchRes.value.queued;
+          discoverySummary.eventsAlreadyCurrent += batchRes.value.unchanged;
+        }
+      } catch (err) {
+        finalStatus = 'failed';
+        const msg = err instanceof Error ? err.message : String(err);
+        runWarnings.push(`fatal: ${msg}`);
+        log(`FATAL: ${msg}`);
+        if (runRowInserted && budget && d1 && !(err instanceof MeteringError)) {
+          try {
+            const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
+            await budget.executeBudgetedUnit({
+              upperBound: USAGE_WRITE_UPPER_BOUND,
+              label: 'collection_run_finish_failed',
+              runUnit: async () => {
+                const stmt = buildCollectionRunFinishSql({
+                  runId,
+                  finishedAt: nowImpl(),
+                  gamesDiscovered: gamesRequested,
+                  gamesImported: 0,
+                  gamesSkipped: 0,
+                  gamesErrored: discoverySummary?.scheduleRequestsFailed ?? 0,
+                  rowsWrittenActual: rowsWrittenBeforeFinish,
+                  status: 'failed',
+                });
+                const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish_failed');
+                return { actualBatchWrites: r.rowsWritten, value: r };
+              },
+            });
+          } catch {
+            // leave status='running' rather than masking original error
+          }
+        }
+        throw err;
+      }
+    }
+
+    if (runRowInserted && budget && d1) {
+      const discSummary = discoverySummary;
+      const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
+      const finishRes = await budget.executeBudgetedUnit({
+        upperBound: USAGE_WRITE_UPPER_BOUND,
+        label: 'collection_run_finish',
+        runUnit: async () => {
+          const stmt = buildCollectionRunFinishSql({
+            runId,
+            finishedAt: nowImpl(),
+            gamesDiscovered: gamesRequested,
+            gamesImported: 0,
+            gamesSkipped: 0,
+            gamesErrored: discSummary.scheduleRequestsFailed,
+            rowsWrittenActual: rowsWrittenBeforeFinish,
+            status: finalStatus,
+          });
+          const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish');
+          return { actualBatchWrites: r.rowsWritten, value: r };
+        },
+      });
+      if (finishRes.ok) {
+        collectionRunStoredRowsWritten = rowsWrittenBeforeFinish;
+        collectionRunFinishRowsWritten = budget.totalActualRowsWritten - rowsWrittenBeforeFinish;
+      } else {
+        runWarnings.push('collection_run_finish_skipped_quota');
+      }
+    }
+
+    const totalRowsWrittenActual = budget ? budget.totalActualRowsWritten : 0;
+    return {
+      runId,
+      cliMode: config.mode,
+      dbMode,
+      dryRun: config.dryRun,
+      status: finalStatus,
+      gamesRequested,
+      gamesImported: 0,
+      gamesSkipped: 0,
+      gamesErrored: discoverySummary.scheduleRequestsFailed,
+      totalRowsWrittenActual,
+      persistedDayUsage: budget ? Object.fromEntries(budget.dayTotals) : {},
+      writeAccounting: {
+        collectionRunStoredRowsWritten,
+        collectionRunFinishRowsWritten,
+        totalRowsWrittenActual,
+        finalUsageCarryBuffer: budget ? budget.usageCarryBuffer : 0,
+      },
+      parsedData,
+      discovery: discoverySummary,
+      outcomes: [],
+      warnings: runWarnings,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // Queue-driven event selection for backfill / retry (when no explicit IDs)
+  // --------------------------------------------------------------------------
+  if ((config.mode === 'backfill' || config.mode === 'retry') && queueEventIds.length === 0) {
+    if (config.dryRun || !d1) {
+      runWarnings.push('dry_run_queue_read_skipped_no_event_ids');
+      queueEventIds = [];
+      gamesRequested = 0;
+    } else {
+      const sel =
+        config.mode === 'backfill'
+          ? buildPendingQueueSelectSql({
+              seasonYear: config.seasonYear ?? null,
+              limit: config.maxGames,
+            })
+          : buildRetryQueueSelectSql({
+              nowMs: nowImpl(),
+              maxAttempts: maxQueueAttempts,
+              seasonYear: config.seasonYear ?? null,
+              limit: config.maxGames,
+            });
+      const res = await d1.query(
+        sel.sql,
+        sel.params,
+        config.mode === 'backfill' ? 'queue_select_pending' : 'queue_select_retry'
+      );
+      queueEventIds = res.results
+        .map((r) => String(r.event_id ?? '').trim())
+        .filter((id) => /^\d+$/.test(id));
+      gamesRequested = queueEventIds.length;
+    }
+  }
+
   try {
-    for (const eventId of eventIds) {
+    for (const eventId of queueEventIds) {
       // Pre-check headroom BEFORE even hitting ESPN
       if (budget) {
         const needed = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND * 2 + reserveForRunFinish;
@@ -1892,7 +2540,7 @@ export async function runHistoryImport(
             const stmt = buildCollectionRunFinishSql({
               runId,
               finishedAt: nowImpl(),
-              gamesDiscovered: eventIds.length,
+              gamesDiscovered: gamesRequested,
               gamesImported,
               gamesSkipped,
               gamesErrored,
@@ -1922,7 +2570,7 @@ export async function runHistoryImport(
         const stmt = buildCollectionRunFinishSql({
           runId,
           finishedAt: nowImpl(),
-          gamesDiscovered: eventIds.length,
+          gamesDiscovered: gamesRequested,
           gamesImported,
           gamesSkipped,
           gamesErrored,
@@ -1949,7 +2597,7 @@ export async function runHistoryImport(
     dbMode,
     dryRun: config.dryRun,
     status: finalStatus,
-    gamesRequested: eventIds.length,
+    gamesRequested,
     gamesImported,
     gamesSkipped,
     gamesErrored,
@@ -1962,6 +2610,7 @@ export async function runHistoryImport(
       finalUsageCarryBuffer: budget ? budget.usageCarryBuffer : 0,
     },
     parsedData,
+    ...(discoverySummary ? { discovery: discoverySummary } : {}),
     outcomes,
     warnings: runWarnings,
   };
@@ -1994,13 +2643,22 @@ const isDirectMain =
 if (isDirectMain) {
   const args = parseCliArgs(process.argv.slice(2));
   const mode = (args.mode || 'test_sample') as CollectorMode;
-  const maxGames = Number(args['max-games'] || (mode === 'test_sample' ? '15' : '15'));
+  const defaultMaxGames =
+    mode === 'test_sample'
+      ? String(TEST_SAMPLE_MAX_GAMES)
+      : mode === 'discover'
+        ? String(DEFAULT_DISCOVER_MAX_GAMES)
+        : String(DEFAULT_QUEUE_BATCH_GAMES);
+  const maxGames = Number(args['max-games'] || defaultMaxGames);
   const dailyWriteCap = Number(
     args['daily-write-cap'] || (mode === 'test_sample' ? String(TEST_SAMPLE_MAX_WRITE_CAP) : '45000')
   );
   const pacingMs = Number(args['pacing-ms'] || String(MIN_PACING_MS));
   const dryRun = String(args['dry-run'] ?? 'true').toLowerCase() !== 'false';
   const seasonYear = args['season-year'] ? Number(args['season-year']) : null;
+  const maxQueueAttempts = args['max-queue-attempts']
+    ? Number(args['max-queue-attempts'])
+    : undefined;
   const eventIds = args['event-ids']
     ? args['event-ids']
         .split(',')
@@ -2019,6 +2677,7 @@ if (isDirectMain) {
     pacingMs,
     dryRun,
     eventIds,
+    maxQueueAttempts,
   })
     .then((summary) => {
       console.log(JSON.stringify(summary, null, 2));
