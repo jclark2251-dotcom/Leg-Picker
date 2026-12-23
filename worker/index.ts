@@ -23,6 +23,7 @@ import {
   queryUserSubscriptionsWithIdToken,
   verifyFirebaseIdToken,
 } from './firestore';
+import { handleHistoryApiRequest } from './history';
 import {
   clearUserOddsKeyWorker,
   fetchLiveOddsWorker,
@@ -1031,6 +1032,11 @@ export default {
       } catch {
         return jsonResponse({ error: 'Failed to load API metrics' }, 500);
       }
+    }
+
+    if (url.pathname === '/api/history' || url.pathname.startsWith('/api/history/')) {
+      const historyResponse = await handleHistoryApiRequest(request, env);
+      if (historyResponse) return historyResponse;
     }
 
     if (url.pathname.startsWith('/api/')) {

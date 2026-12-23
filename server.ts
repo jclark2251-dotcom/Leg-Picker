@@ -3836,6 +3836,25 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.get('/api/history/overview', requireAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(503).json({
+      error: 'Historical database (HISTORY_DB) is unavailable in the local preview server.',
+      code: 'history_db_unavailable',
+    });
+  });
+
+  app.all('/api/history*', requireAuth, (req: AuthedRequest, res: Response) => {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      res.status(405).json({
+        error: 'Method not allowed. Historical endpoints are read-only.',
+        code: 'method_not_allowed',
+      });
+      return;
+    }
+    res.status(404).json({ error: 'Historical API route not found', code: 'not_found' });
+  });
+
   app.get('/api/cache/games', requireAuth, async (req: AuthedRequest, res: Response) => {
     const day = req.query.day;
     const forceRefresh = req.query.refresh === '1';

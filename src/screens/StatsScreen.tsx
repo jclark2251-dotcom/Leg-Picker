@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download, RefreshCw } from 'lucide-react';
+import { ChevronRight, Database, Download, RefreshCw } from 'lucide-react';
 import { ApiMetricsSnapshot, SavedBet, SavedLeg, ShadowLegLog } from '../types';
 import {
   computeInsights,
@@ -37,6 +37,7 @@ interface StatsScreenProps {
   syncingDayData?: boolean;
   settling?: boolean;
   onRecheckSyncDay?: () => void;
+  onOpenStatsLab?: () => void;
 }
 
 interface AggStat {
@@ -78,6 +79,7 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
   syncingDayData = false,
   settling = false,
   onRecheckSyncDay,
+  onOpenStatsLab,
 }) => {
   const [viewMode, setViewMode] = useState<'placed' | 'shadow' | 'sync'>('placed');
   const [range, setRange] = useState<AnalyticsDateFilter>('all');
@@ -291,6 +293,28 @@ export const StatsScreen: React.FC<StatsScreenProps> = ({
           </div>
           <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
             Inspect →
+          </span>
+        </button>
+      )}
+
+      {onOpenStatsLab && (
+        <button
+          type="button"
+          onClick={onOpenStatsLab}
+          className="w-full min-h-[48px] rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:border-[#ff5a1f] active:scale-[0.99] transition-all"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Database className="w-4 h-4 text-[#ff5a1f] shrink-0" />
+            <div className="min-w-0">
+              <span className="text-xs font-bold text-slate-900 dark:text-white">Stats Lab</span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 ml-1.5">
+                Historical NBA overview
+              </span>
+            </div>
+          </div>
+          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1 shrink-0">
+            <span>Open</span>
+            <ChevronRight className="w-4 h-4 text-slate-400" />
           </span>
         </button>
       )}

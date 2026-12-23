@@ -51,6 +51,7 @@ export interface WorkerD1Database {
 export interface WorkerEnv {
   ASSETS: WorkerAssetsBinding;
   DB?: WorkerD1Database;
+  HISTORY_DB?: WorkerD1Database;
   PUSH_TEST_SCHEDULER?: WorkerDurableObjectNamespace;
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_DATABASE_ID?: string;

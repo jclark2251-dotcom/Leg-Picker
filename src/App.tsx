@@ -175,6 +175,7 @@ import { StatsScreen } from './screens/StatsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { HelpScreen } from './screens/HelpScreen';
 import { ResearchScreen } from './screens/ResearchScreen';
+import { StatsLabScreen } from './screens/StatsLabScreen';
 
 const STAGE_TITLES: Record<Stage, string> = {
   0: 'Home',
@@ -185,12 +186,14 @@ const STAGE_TITLES: Record<Stage, string> = {
   5: 'Settings',
   6: 'Help',
   7: 'Research',
+  8: 'Stats Lab',
 };
 
 export default function App() {
   const [stage, setStage] = useState<Stage>(0);
   const [pickStage, setPickStage] = useState<Stage>(1);
   const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
+  const [statsLabReturnStage, setStatsLabReturnStage] = useState<0 | 4>(0);
 
   // Theme
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
@@ -1058,6 +1061,14 @@ export default function App() {
     if (next >= 1 && next <= 3) setPickStage(next);
     window.scrollTo({ top: 0 });
   }, []);
+
+  const openStatsLab = useCallback(
+    (fromStage: 0 | 4) => {
+      setStatsLabReturnStage(fromStage);
+      navigate(8);
+    },
+    [navigate]
+  );
 
   useEffect(() => {
     if (authReady && stage === 7 && !isAdmin) {
@@ -2772,7 +2783,19 @@ export default function App() {
   );
 
   const activeNavTab: NavTab =
-    stage === 0 ? 'home' : stage < 4 ? 'picks' : stage === 4 ? (betsView === 'stats' ? 'stats' : 'bets') : 'set';
+    stage === 0
+      ? 'home'
+      : stage < 4
+        ? 'picks'
+        : stage === 4
+          ? betsView === 'stats'
+            ? 'stats'
+            : 'bets'
+          : stage === 8
+            ? statsLabReturnStage === 4
+              ? 'stats'
+              : 'home'
+            : 'set';
 
   const handleTabClick = (t: NavTab) => {
     setSyncMsg('');
@@ -2848,7 +2871,7 @@ export default function App() {
   };
 
   const headerTitle = stage === 4 ? (betsView === 'stats' ? 'Stats' : 'Bets') : STAGE_TITLES[stage];
-  const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7;
+  const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7 || stage === 8;
 
   if (!authReady) {
     return (
@@ -2895,7 +2918,15 @@ export default function App() {
           <div className="flex items-center gap-2 min-w-0">
             {showBack && (
               <button
-                onClick={() => navigate(stage === 6 || stage === 7 ? 5 : ((stage - 1) as Stage))}
+                onClick={() =>
+                  navigate(
+                    stage === 8
+                      ? statsLabReturnStage
+                      : stage === 6 || stage === 7
+                        ? 5
+                        : ((stage - 1) as Stage)
+                  )
+                }
                 className="min-w-[40px] min-h-[40px] -ml-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
                 aria-label="Back"
               >
@@ -3012,6 +3043,7 @@ export default function App() {
               void syncNow(true);
               void refreshLive();
             }}
+            onOpenStatsLab={() => openStatsLab(0)}
             onOpenBankrollSetup={() => setModal({ type: 'bankroll', initial: bankrollState })}
             onMondayReviewReady={(wsKey, body) =>
               triggerAlert(
@@ -3358,6 +3390,7 @@ export default function App() {
             syncingDayData={syncDayLoading}
             settling={settling}
             onRecheckSyncDay={() => void runGameDaySyncCheck(syncCheckDay, { forceRefresh: true })}
+            onOpenStatsLab={() => openStatsLab(4)}
           />
         )}
 
@@ -3630,6 +3663,14 @@ export default function App() {
         {stage === 6 && <HelpScreen isAdmin={isAdmin} logs={logs} onClearLogs={() => setLogs([])} />}
 
         {stage === 7 && isAdmin && <ResearchScreen onToast={showToast} />}
+
+        {stage === 8 && (
+          <StatsLabScreen
+            user={authUser}
+            onOpenAuth={() => setAuthOpen(true)}
+            onToast={showToast}
+          />
+        )}
       </main>
 
       {/* Sticky Cross-Game Basket Bar (Stages 1 & 2) */}

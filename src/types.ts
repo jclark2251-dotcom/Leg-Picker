@@ -202,7 +202,7 @@ export interface Bookmaker {
 export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type NavTab = 'home' | 'picks' | 'bets' | 'stats' | 'set';
-export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type Stage = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 export type ShadowOddsStatus =
   | 'not_checked'
@@ -555,3 +555,68 @@ export interface ResearchAggregateDoc {
   };
   prices: ResearchPricesSummary;
 }
+
+export interface HistoryCollectionRunSummary {
+  runId: string;
+  mode: 'discover' | 'backfill' | 'daily' | 'retry' | 'recheck';
+  startedAt: number;
+  finishedAt: number | null;
+  gamesDiscovered: number;
+  gamesImported: number;
+  gamesSkipped: number;
+  gamesErrored: number;
+  rowsWrittenActual: number;
+  status: 'running' | 'completed' | 'paused_quota' | 'paused_rate_limit' | 'failed';
+}
+
+export interface HistorySeasonTypeProgress {
+  imported: number;
+  eligibleFinal: number;
+}
+
+export interface HistorySeasonProgress {
+  seasonYear: number;
+  seasonLabel: string;
+  imported: number;
+  eligibleFinal: number;
+  progressPct: number | null;
+  nonFinalOrPostponed: number;
+  regular: HistorySeasonTypeProgress;
+  playoffs: HistorySeasonTypeProgress;
+  playIn: HistorySeasonTypeProgress;
+}
+
+export interface HistoryQueueStats {
+  pending: number;
+  imported: number;
+  retryableErrors: number;
+  permanentErrors: number;
+  skippedNonFinal: number;
+  totalQueued: number;
+}
+
+export interface HistoryPlayerRecordQuality {
+  total: number;
+  played: number;
+  completePlayed: number;
+  incompletePlayed: number;
+  dnp: number;
+  unknown: number;
+}
+
+export interface HistoryOverviewResponse {
+  generatedAt: number;
+  totals: {
+    gamesCollected: number;
+    playerGameRows: number;
+    seasonsAvailable: number;
+    earliestGameDay: string | null;
+    latestGameDay: string | null;
+  };
+  queue: HistoryQueueStats;
+  playerRecords: HistoryPlayerRecordQuality;
+  seasons: HistorySeasonProgress[];
+  lastSuccessfulImport: HistoryCollectionRunSummary | null;
+  latestRun: HistoryCollectionRunSummary | null;
+}
+

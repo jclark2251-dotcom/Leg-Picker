@@ -30,6 +30,11 @@
       "binding": "DB",
       "database_name": "leg-picker-push",
       "database_id": "99dc6e92-c0f8-457c-8422-e392b93c21d4"
+    },
+    {
+      "binding": "HISTORY_DB",
+      "database_name": "leg-picker-history",
+      "database_id": "ce896b72-bf03-451b-ac13-0ed3149fc4be"
     }
   ],
   "vars": {

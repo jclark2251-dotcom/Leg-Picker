@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Flame, Loader2 } from 'lucide-react';
+import { ChevronRight, Database, Flame, Loader2 } from 'lucide-react';
 import {
   GameEvent,
   HotPlayer,
@@ -37,6 +37,7 @@ interface HomeScreenProps {
   onScanHot: () => void;
   onPickGame: (teams: TeamInfo[], shortName: string, eid: string, date: string) => void;
   onGoToBets: () => void;
+  onOpenStatsLab?: () => void;
   onOpenBankrollSetup: () => void;
   onMondayReviewReady: (weekStartStr: string, body: string) => void;
 }
@@ -55,6 +56,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onScanHot,
   onPickGame,
   onGoToBets,
+  onOpenStatsLab,
   onOpenBankrollSetup,
   onMondayReviewReady,
 }) => {
@@ -360,6 +362,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           )}
         </div>
       </div>
+
+      {onOpenStatsLab && (
+        <section>
+          <button
+            type="button"
+            onClick={onOpenStatsLab}
+            className="w-full min-h-[56px] rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:border-[#ff5a1f] active:scale-[0.99] transition-all"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-full bg-[#ff5a1f]/12 text-[#ff5a1f] flex items-center justify-center shrink-0">
+                <Database className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-sm text-slate-900 dark:text-white truncate">
+                  Stats Lab
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  Historical NBA archive &amp; collection overview
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+          </button>
+        </section>
+      )}
 
       {/* Today's Games */}
       <section>
