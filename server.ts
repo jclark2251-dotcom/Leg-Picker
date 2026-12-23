@@ -3836,11 +3836,81 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/history/overview', requireAuth, (_req: AuthedRequest, res: Response) => {
+  const sendHistoryUnavailable = (res: Response) => {
     res.status(503).json({
       error: 'Historical database (HISTORY_DB) is unavailable in the local preview server.',
       code: 'history_db_unavailable',
     });
+  };
+
+  app.get('/api/history/overview', requireAuth, (_req: AuthedRequest, res: Response) => {
+    sendHistoryUnavailable(res);
+  });
+
+  app.get('/api/history/players', requireAuth, (req: AuthedRequest, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sort = typeof req.query.sort === 'string' && req.query.sort ? req.query.sort : 'recent';
+    const pageRaw = typeof req.query.page === 'string' && req.query.page ? req.query.page : '1';
+    const sizeRaw =
+      typeof req.query.pageSize === 'string' && req.query.pageSize ? req.query.pageSize : '24';
+    const page = /^\d+$/.test(pageRaw) ? Number(pageRaw) : NaN;
+    const pageSize = /^\d+$/.test(sizeRaw) ? Number(sizeRaw) : NaN;
+    if (
+      q.length > 64 ||
+      /[\u0000-\u001f\u007f]/.test(q) ||
+      (sort !== 'recent' && sort !== 'games' && sort !== 'name') ||
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      page > 10000 ||
+      !Number.isSafeInteger(pageSize) ||
+      pageSize < 1 ||
+      pageSize > 50
+    ) {
+      res.status(400).json({ error: 'Invalid player listing query parameters.', code: 'invalid_query' });
+      return;
+    }
+    sendHistoryUnavailable(res);
+  });
+
+  app.get('/api/history/players/:playerId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const playerId = String(req.params.playerId || '').trim();
+    if (!/^\d{1,20}$/.test(playerId)) {
+      res.status(400).json({ error: 'Invalid player ID.', code: 'invalid_player_id' });
+      return;
+    }
+    const syRaw = typeof req.query.seasonYear === 'string' ? req.query.seasonYear : '';
+    if (syRaw && syRaw !== 'all' && (!/^\d{4}$/.test(syRaw) || Number(syRaw) < 2000 || Number(syRaw) > 2100)) {
+      res.status(400).json({ error: 'Invalid seasonYear query parameter.', code: 'invalid_query' });
+      return;
+    }
+    sendHistoryUnavailable(res);
+  });
+
+  app.get('/api/history/players/:playerId/games', requireAuth, (req: AuthedRequest, res: Response) => {
+    const playerId = String(req.params.playerId || '').trim();
+    if (!/^\d{1,20}$/.test(playerId)) {
+      res.status(400).json({ error: 'Invalid player ID.', code: 'invalid_player_id' });
+      return;
+    }
+    const syRaw = typeof req.query.seasonYear === 'string' ? req.query.seasonYear : '';
+    const pageRaw = typeof req.query.page === 'string' && req.query.page ? req.query.page : '1';
+    const sizeRaw =
+      typeof req.query.pageSize === 'string' && req.query.pageSize ? req.query.pageSize : '20';
+    const page = /^\d+$/.test(pageRaw) ? Number(pageRaw) : NaN;
+    const pageSize = /^\d+$/.test(sizeRaw) ? Number(sizeRaw) : NaN;
+    if (
+      (syRaw && syRaw !== 'all' && (!/^\d{4}$/.test(syRaw) || Number(syRaw) < 2000 || Number(syRaw) > 2100)) ||
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      page > 10000 ||
+      !Number.isSafeInteger(pageSize) ||
+      pageSize < 1 ||
+      pageSize > 50
+    ) {
+      res.status(400).json({ error: 'Invalid game log query parameters.', code: 'invalid_query' });
+      return;
+    }
+    sendHistoryUnavailable(res);
   });
 
   app.all('/api/history*', requireAuth, (req: AuthedRequest, res: Response) => {

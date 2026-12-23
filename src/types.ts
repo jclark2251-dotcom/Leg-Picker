@@ -620,3 +620,125 @@ export interface HistoryOverviewResponse {
   latestRun: HistoryCollectionRunSummary | null;
 }
 
+export type HistoryPlayerSort = 'recent' | 'games' | 'name';
+
+export interface HistoryPlayerListItem {
+  playerId: string;
+  fullName: string;
+  position: string | null;
+  teamId: string | null;
+  teamAbbr: string | null;
+  teamName: string | null;
+  recordedGames: number;
+  playedGames: number;
+  mostRecentGameDate: string | null;
+  mostRecentGameUtc: string | null;
+}
+
+export interface HistoryPlayerListResponse {
+  items: HistoryPlayerListItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  hasMore: boolean;
+  sort: HistoryPlayerSort;
+  query: string;
+}
+
+export interface HistoryPlayerSeasonOption {
+  seasonYear: number;
+  seasonLabel: string;
+  recordedGames: number;
+  playedGames: number;
+}
+
+export interface HistoryPlayerStatSummary {
+  recordedGames: number;
+  playedGames: number;
+  dnpGames: number;
+  unknownGames: number;
+  gamesStarted: number | null;
+  minPerGame: number | null;
+  ptsPerGame: number | null;
+  rebPerGame: number | null;
+  astPerGame: number | null;
+  stlPerGame: number | null;
+  blkPerGame: number | null;
+  fgPct: number | null;
+  tpPct: number | null;
+  ftPct: number | null;
+  totals: {
+    fgm: number | null;
+    fga: number | null;
+    tpm: number | null;
+    tpa: number | null;
+    ftm: number | null;
+    fta: number | null;
+  };
+}
+
+export interface HistoryPlayerProfileResponse {
+  player: {
+    playerId: string;
+    fullName: string;
+    position: string | null;
+    teamId: string | null;
+    teamAbbr: string | null;
+    teamName: string | null;
+    lastGameDate: string | null;
+  };
+  selectedSeasonYear: number | null;
+  availableSeasons: HistoryPlayerSeasonOption[];
+  summary: HistoryPlayerStatSummary;
+}
+
+export interface HistoryPlayerGameLogItem {
+  eventId: string;
+  gameDateUtc: string;
+  gameDate: string;
+  seasonYear: number;
+  seasonLabel: string;
+  seasonType: 2 | 3 | 5;
+  teamId: string;
+  teamAbbr: string | null;
+  teamName: string | null;
+  oppTeamId: string;
+  oppTeamAbbr: string | null;
+  oppTeamName: string | null;
+  isHome: boolean;
+  homeScore: number | null;
+  awayScore: number | null;
+  winnerTeamId: string | null;
+  playerStatus: 'played' | 'dnp' | 'unknown';
+  didNotPlay: boolean | null;
+  starter: boolean | null;
+  ejected: boolean | null;
+  rawReason: string | null;
+  minRaw: string | null;
+  statsComplete: boolean;
+  valuesComplete: boolean;
+  min: number | null;
+  pts: number | null;
+  reb: number | null;
+  ast: number | null;
+  stl: number | null;
+  blk: number | null;
+  fgm: number | null;
+  fga: number | null;
+  tpm: number | null;
+  tpa: number | null;
+  ftm: number | null;
+  fta: number | null;
+}
+
+export interface HistoryPlayerGamesResponse {
+  playerId: string;
+  seasonYear: number | null;
+  items: HistoryPlayerGameLogItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  hasMore: boolean;
+}
+
+

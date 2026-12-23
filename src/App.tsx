@@ -194,6 +194,7 @@ export default function App() {
   const [pickStage, setPickStage] = useState<Stage>(1);
   const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
   const [statsLabReturnStage, setStatsLabReturnStage] = useState<0 | 4>(0);
+  const [statsLabPlayerId, setStatsLabPlayerId] = useState<string | null>(null);
 
   // Theme
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
@@ -1065,6 +1066,7 @@ export default function App() {
   const openStatsLab = useCallback(
     (fromStage: 0 | 4) => {
       setStatsLabReturnStage(fromStage);
+      setStatsLabPlayerId(null);
       navigate(8);
     },
     [navigate]
@@ -2870,7 +2872,14 @@ export default function App() {
     }
   };
 
-  const headerTitle = stage === 4 ? (betsView === 'stats' ? 'Stats' : 'Bets') : STAGE_TITLES[stage];
+  const headerTitle =
+    stage === 4
+      ? betsView === 'stats'
+        ? 'Stats'
+        : 'Bets'
+      : stage === 8 && statsLabPlayerId !== null
+        ? 'Player Profile'
+        : STAGE_TITLES[stage];
   const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7 || stage === 8;
 
   if (!authReady) {
@@ -2918,15 +2927,19 @@ export default function App() {
           <div className="flex items-center gap-2 min-w-0">
             {showBack && (
               <button
-                onClick={() =>
+                onClick={() => {
+                  if (stage === 8 && statsLabPlayerId !== null) {
+                    setStatsLabPlayerId(null);
+                    return;
+                  }
                   navigate(
                     stage === 8
                       ? statsLabReturnStage
                       : stage === 6 || stage === 7
                         ? 5
                         : ((stage - 1) as Stage)
-                  )
-                }
+                  );
+                }}
                 className="min-w-[40px] min-h-[40px] -ml-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-95 transition-transform"
                 aria-label="Back"
               >
@@ -3667,6 +3680,10 @@ export default function App() {
         {stage === 8 && (
           <StatsLabScreen
             user={authUser}
+            isDark={isDark}
+            photosOn={photosOnState}
+            selectedPlayerId={statsLabPlayerId}
+            onSelectPlayer={setStatsLabPlayerId}
             onOpenAuth={() => setAuthOpen(true)}
             onToast={showToast}
           />

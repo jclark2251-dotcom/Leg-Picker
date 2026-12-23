@@ -569,7 +569,10 @@ async function runTests(): Promise<void> {
       'worker/history.ts must never reference live DB UUID'
     );
     assert.ok(
-      !/\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b/i.test(workerHistorySrc),
+      !/\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE)\b/.test(workerHistorySrc) &&
+        !/\b(INSERT\s+INTO|UPDATE\s+[a-z_]+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE|REPLACE\s+INTO)\b/i.test(
+          workerHistorySrc
+        ),
       'worker/history.ts must remain strictly read-only SELECT'
     );
 

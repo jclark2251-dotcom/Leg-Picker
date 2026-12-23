@@ -1,4 +1,10 @@
-import type { HistoryOverviewResponse } from '../types';
+import type {
+  HistoryOverviewResponse,
+  HistoryPlayerGamesResponse,
+  HistoryPlayerListResponse,
+  HistoryPlayerProfileResponse,
+  HistoryPlayerSort,
+} from '../types';
 import { getFirebaseIdToken } from './firebase';
 
 export type HistoryApiErrorKind = 'auth' | 'unavailable' | 'network' | 'error';
@@ -32,25 +38,55 @@ export function isHistoryOverviewEmpty(data: HistoryOverviewResponse): boolean {
   );
 }
 
+function isObjectRecord(raw: unknown): raw is Record<string, unknown> {
+  return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw);
+}
+
 function isValidOverviewResponse(raw: unknown): raw is HistoryOverviewResponse {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const obj = raw as Record<string, unknown>;
-  if (!obj.totals || typeof obj.totals !== 'object') return false;
-  if (!obj.queue || typeof obj.queue !== 'object') return false;
-  if (!obj.playerRecords || typeof obj.playerRecords !== 'object') return false;
-  if (!Array.isArray(obj.seasons)) return false;
+  if (!isObjectRecord(raw)) return false;
+  if (!isObjectRecord(raw.totals)) return false;
+  if (!isObjectRecord(raw.queue)) return false;
+  if (!isObjectRecord(raw.playerRecords)) return false;
+  if (!Array.isArray(raw.seasons)) return false;
   return true;
 }
 
-export interface FetchHistoryOverviewOptions {
+function isValidPlayerListResponse(raw: unknown): raw is HistoryPlayerListResponse {
+  if (!isObjectRecord(raw)) return false;
+  if (!Array.isArray(raw.items)) return false;
+  if (typeof raw.total !== 'number' || typeof raw.page !== 'number') return false;
+  return true;
+}
+
+function isValidPlayerProfileResponse(raw: unknown): raw is HistoryPlayerProfileResponse {
+  if (!isObjectRecord(raw)) return false;
+  if (!isObjectRecord(raw.player) || typeof raw.player.playerId !== 'string') return false;
+  if (!Array.isArray(raw.availableSeasons)) return false;
+  if (!isObjectRecord(raw.summary)) return false;
+  return true;
+}
+
+function isValidPlayerGamesResponse(raw: unknown): raw is HistoryPlayerGamesResponse {
+  if (!isObjectRecord(raw)) return false;
+  if (typeof raw.playerId !== 'string') return false;
+  if (!Array.isArray(raw.items)) return false;
+  if (typeof raw.total !== 'number' || typeof raw.page !== 'number') return false;
+  return true;
+}
+
+export interface HistoryRequestOptions {
   signal?: AbortSignal;
   getToken?: () => Promise<string | null>;
   fetchImpl?: typeof fetch;
 }
 
-export async function fetchHistoryOverview(
-  opts?: FetchHistoryOverviewOptions
-): Promise<HistoryOverviewResponse> {
+export type FetchHistoryOverviewOptions = HistoryRequestOptions;
+
+async function fetchHistoryJson<T>(
+  path: string,
+  validate: (raw: unknown) => raw is T,
+  opts?: HistoryRequestOptions
+): Promise<T> {
   const resolveToken = opts?.getToken ?? getFirebaseIdToken;
   const token = await resolveToken();
   if (!token) {
@@ -65,7 +101,7 @@ export async function fetchHistoryOverview(
   const doFetch = opts?.fetchImpl ?? fetch;
   let res: Response;
   try {
-    res = await doFetch('/api/history/overview', {
+    res = await doFetch(path, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -90,8 +126,8 @@ export async function fetchHistoryOverview(
   if (rawText) {
     try {
       const parsed = JSON.parse(rawText) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        payload = parsed as Record<string, unknown>;
+      if (isObjectRecord(parsed)) {
+        payload = parsed;
       }
     } catch {
       payload = null;
@@ -117,7 +153,7 @@ export async function fetchHistoryOverview(
     throw new HistoryApiError(serverMsg, 'error', res.status, serverCode);
   }
 
-  if (!isValidOverviewResponse(payload)) {
+  if (!validate(payload)) {
     throw new HistoryApiError(
       'Historical database response was invalid or unavailable in this environment.',
       'unavailable',
@@ -128,3 +164,96 @@ export async function fetchHistoryOverview(
 
   return payload;
 }
+
+export async function fetchHistoryOverview(
+  opts?: HistoryRequestOptions
+): Promise<HistoryOverviewResponse> {
+  return fetchHistoryJson('/api/history/overview', isValidOverviewResponse, opts);
+}
+
+export async function fetchHistoryPlayers(
+  params?: {
+    query?: string;
+    sort?: HistoryPlayerSort;
+    page?: number;
+    pageSize?: number;
+  },
+  opts?: HistoryRequestOptions
+): Promise<HistoryPlayerListResponse> {
+  const sp = new URLSearchParams();
+  if (params?.query && params.query.trim()) {
+    sp.set('q', params.query.trim());
+  }
+  if (params?.sort) {
+    sp.set('sort', params.sort);
+  }
+  if (params?.page !== undefined) {
+    sp.set('page', String(params.page));
+  }
+  if (params?.pageSize !== undefined) {
+    sp.set('pageSize', String(params.pageSize));
+  }
+  const qs = sp.toString();
+  return fetchHistoryJson(
+    qs ? `/api/history/players?${qs}` : '/api/history/players',
+    isValidPlayerListResponse,
+    opts
+  );
+}
+
+export async function fetchHistoryPlayerProfile(
+  playerId: string,
+  params?: {
+    seasonYear?: number | null;
+  },
+  opts?: HistoryRequestOptions
+): Promise<HistoryPlayerProfileResponse> {
+  const trimmedId = String(playerId || '').trim();
+  if (!/^\d{1,20}$/.test(trimmedId)) {
+    throw new HistoryApiError('Invalid player ID.', 'error', 400, 'invalid_player_id');
+  }
+  const sp = new URLSearchParams();
+  if (params?.seasonYear !== undefined && params.seasonYear !== null) {
+    sp.set('seasonYear', String(params.seasonYear));
+  }
+  const qs = sp.toString();
+  const base = `/api/history/players/${encodeURIComponent(trimmedId)}`;
+  return fetchHistoryJson(
+    qs ? `${base}?${qs}` : base,
+    isValidPlayerProfileResponse,
+    opts
+  );
+}
+
+export async function fetchHistoryPlayerGames(
+  playerId: string,
+  params?: {
+    seasonYear?: number | null;
+    page?: number;
+    pageSize?: number;
+  },
+  opts?: HistoryRequestOptions
+): Promise<HistoryPlayerGamesResponse> {
+  const trimmedId = String(playerId || '').trim();
+  if (!/^\d{1,20}$/.test(trimmedId)) {
+    throw new HistoryApiError('Invalid player ID.', 'error', 400, 'invalid_player_id');
+  }
+  const sp = new URLSearchParams();
+  if (params?.seasonYear !== undefined && params.seasonYear !== null) {
+    sp.set('seasonYear', String(params.seasonYear));
+  }
+  if (params?.page !== undefined) {
+    sp.set('page', String(params.page));
+  }
+  if (params?.pageSize !== undefined) {
+    sp.set('pageSize', String(params.pageSize));
+  }
+  const qs = sp.toString();
+  const base = `/api/history/players/${encodeURIComponent(trimmedId)}/games`;
+  return fetchHistoryJson(
+    qs ? `${base}?${qs}` : base,
+    isValidPlayerGamesResponse,
+    opts
+  );
+}
+

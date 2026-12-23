@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -7,15 +7,27 @@ import {
   LogIn,
   RefreshCw,
 } from 'lucide-react';
-import type { HistoryCollectionRunSummary, HistoryOverviewResponse } from '../types';
+import type {
+  HistoryCollectionRunSummary,
+  HistoryOverviewResponse,
+  HistoryPlayerListItem,
+  HistoryPlayerSort,
+} from '../types';
 import {
   fetchHistoryOverview,
+  fetchHistoryPlayers,
   HistoryApiError,
   isHistoryOverviewEmpty,
 } from '../lib/historyApi';
+import { StatsLabPlayerExplorer } from '../components/StatsLabPlayerExplorer';
+import { StatsLabPlayerProfile } from '../components/StatsLabPlayerProfile';
 
 interface StatsLabScreenProps {
   user: User | null;
+  isDark?: boolean;
+  photosOn?: boolean;
+  selectedPlayerId?: string | null;
+  onSelectPlayer?: (playerId: string | null) => void;
   onOpenAuth: () => void;
   onToast?: (msg: string) => void;
 }
@@ -83,8 +95,14 @@ function formatRunStatus(status: HistoryCollectionRunSummary['status']): {
   }
 }
 
+const PLAYER_LIST_PAGE_SIZE = 24;
+
 export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   user,
+  isDark = false,
+  photosOn = true,
+  selectedPlayerId: controlledPlayerId,
+  onSelectPlayer,
   onOpenAuth,
   onToast,
 }) => {
@@ -92,6 +110,110 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<HistoryApiError | null>(null);
+
+  // Player Explorer state (lifted here so navigating back from Profile preserves search/sort/page)
+  const [internalPlayerId, setInternalPlayerId] = useState<string | null>(null);
+  const activePlayerId =
+    controlledPlayerId !== undefined ? controlledPlayerId : internalPlayerId;
+  const setActivePlayerId = useCallback(
+    (nextId: string | null) => {
+      if (onSelectPlayer) onSelectPlayer(nextId);
+      else setInternalPlayerId(nextId);
+    },
+    [onSelectPlayer]
+  );
+
+  const [searchInput, setSearchInput] = useState<string>('');
+  const [appliedQuery, setAppliedQuery] = useState<string>('');
+  const [sort, setSort] = useState<HistoryPlayerSort>('recent');
+  const [players, setPlayers] = useState<HistoryPlayerListItem[]>([]);
+  const [playersTotal, setPlayersTotal] = useState<number>(0);
+  const [playersPage, setPlayersPage] = useState<number>(1);
+  const [playersHasMore, setPlayersHasMore] = useState<boolean>(false);
+  const [playersLoading, setPlayersLoading] = useState<boolean>(false);
+  const [playersLoadingMore, setPlayersLoadingMore] = useState<boolean>(false);
+  const [playersError, setPlayersError] = useState<HistoryApiError | null>(null);
+  const playersRequestSeqRef = useRef<number>(0);
+
+  // Debounce search input -> appliedQuery
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    const timer = window.setTimeout(() => {
+      setAppliedQuery(trimmed);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  const loadPlayers = useCallback(
+    async (
+      opts: {
+        query: string;
+        sort: HistoryPlayerSort;
+        page: number;
+        append: boolean;
+      },
+      signal?: AbortSignal
+    ) => {
+      if (!user || user.emailVerified === false) {
+        setPlayers([]);
+        setPlayersTotal(0);
+        setPlayersHasMore(false);
+        setPlayersError(null);
+        setPlayersLoading(false);
+        setPlayersLoadingMore(false);
+        return;
+      }
+
+      const seq = ++playersRequestSeqRef.current;
+      if (opts.append) setPlayersLoadingMore(true);
+      else setPlayersLoading(true);
+      setPlayersError(null);
+
+      try {
+        const res = await fetchHistoryPlayers(
+          {
+            query: opts.query,
+            sort: opts.sort,
+            page: opts.page,
+            pageSize: PLAYER_LIST_PAGE_SIZE,
+          },
+          { signal }
+        );
+        if (playersRequestSeqRef.current !== seq) return;
+        setPlayers((prev) => {
+          if (!opts.append) return res.items;
+          const seen = new Set(prev.map((p) => p.playerId));
+          const merged = [...prev];
+          for (const item of res.items) {
+            if (!seen.has(item.playerId)) merged.push(item);
+          }
+          return merged;
+        });
+        setPlayersTotal(res.total);
+        setPlayersPage(res.page);
+        setPlayersHasMore(res.hasMore);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (playersRequestSeqRef.current !== seq) return;
+        const apiErr =
+          err instanceof HistoryApiError
+            ? err
+            : new HistoryApiError(
+                'Could not load historical players.',
+                'error',
+                null,
+                'unknown_error'
+              );
+        setPlayersError(apiErr);
+      } finally {
+        if (playersRequestSeqRef.current === seq) {
+          setPlayersLoading(false);
+          setPlayersLoadingMore(false);
+        }
+      }
+    },
+    [user]
+  );
 
   const loadOverview = useCallback(
     async (isManualRefresh = false, signal?: AbortSignal) => {
@@ -138,6 +260,30 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     void loadOverview(false, controller.signal);
     return () => controller.abort();
   }, [loadOverview]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadPlayers(
+      { query: appliedQuery, sort, page: 1, append: false },
+      controller.signal
+    );
+    return () => controller.abort();
+  }, [appliedQuery, sort, loadPlayers]);
+
+  const handleSelectPlayer = (playerId: string) => {
+    setActivePlayerId(playerId);
+    window.scrollTo({ top: 0 });
+  };
+
+  const handleBackToPlayers = () => {
+    setActivePlayerId(null);
+    window.setTimeout(() => {
+      const el = document.getElementById('stats-lab-players');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 30);
+  };
 
   if (!user) {
     return (
@@ -263,6 +409,17 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     );
   }
 
+  if (activePlayerId !== null) {
+    return (
+      <StatsLabPlayerProfile
+        playerId={activePlayerId}
+        isDark={isDark}
+        photosOn={photosOn}
+        onBack={handleBackToPlayers}
+      />
+    );
+  }
+
   if (!data) return null;
 
   const isEmpty = isHistoryOverviewEmpty(data);
@@ -291,7 +448,10 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => void loadOverview(true)}
+          onClick={() => {
+            void loadOverview(true);
+            void loadPlayers({ query: appliedQuery, sort, page: 1, append: false });
+          }}
           disabled={refreshing}
           aria-label="Refresh Stats Lab overview"
           className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] text-xs font-bold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5 disabled:opacity-60 active:scale-[0.98] transition-transform shrink-0 whitespace-nowrap"
@@ -659,6 +819,39 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Player Explorer */}
+      <StatsLabPlayerExplorer
+        items={players}
+        total={playersTotal}
+        hasMore={playersHasMore}
+        loading={playersLoading}
+        loadingMore={playersLoadingMore}
+        error={playersError}
+        searchInput={searchInput}
+        appliedQuery={appliedQuery}
+        sort={sort}
+        isDark={isDark}
+        photosOn={photosOn}
+        onSearchInputChange={setSearchInput}
+        onClearSearch={() => {
+          setSearchInput('');
+          setAppliedQuery('');
+        }}
+        onSortChange={(nextSort) => setSort(nextSort)}
+        onLoadMore={() =>
+          void loadPlayers({
+            query: appliedQuery,
+            sort,
+            page: playersPage + 1,
+            append: true,
+          })
+        }
+        onRetry={() =>
+          void loadPlayers({ query: appliedQuery, sort, page: 1, append: false })
+        }
+        onSelectPlayer={handleSelectPlayer}
+      />
     </div>
   );
 };
