@@ -2061,7 +2061,10 @@ export async function runHistoryImport(
 
     if (disc.pausedRateLimit) {
       finalStatus = 'paused_rate_limit';
-    } else if (disc.summary.teamsDiscovered === 0 && disc.warnings.length > 0) {
+    } else if (
+      disc.summary.scheduleRequestsFailed > 0 ||
+      (disc.summary.teamsDiscovered === 0 && disc.warnings.length > 0)
+    ) {
       finalStatus = 'failed';
     }
 

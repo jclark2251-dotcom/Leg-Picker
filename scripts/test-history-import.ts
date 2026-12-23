@@ -1683,6 +1683,171 @@ async function main() {
     dbR.close();
   });
 
+  await test('Phase 4A: discover marks run failed when any schedule request fails while still queuing successful events', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 22, 18, 30, 0);
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+
+    // Pre-seed an imported game to also confirm queue idempotency is preserved during partial-failure discovery
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES ('403000000', 2024, 2, '2024-01-01T00:00Z', 'STATUS_FINAL', 'imported', 1, 200, NULL, 0, ?1)`
+    ).run(now - 10_000);
+
+    const attempts: Record<string, number> = {};
+    const fetchPartialFail = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      attempts[url] = (attempts[url] || 0) + 1;
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }, { id: '9', abbr: 'GS' }]));
+      }
+      // 1st failure: HTTP 503 exhausting all retries on GS regular-season schedule
+      if (url.includes('teams/9/schedule?season=2024&seasontype=2')) {
+        return new Response('server error', { status: 503 });
+      }
+      // 2nd failure: network error exhausting retries on BOS play-in schedule
+      if (url.includes('teams/2/schedule?season=2024&seasontype=5')) {
+        throw new Error('simulated_network_reset');
+      }
+      // Successful schedules still yield events (including existing imported game + 2 new events)
+      if (url.includes('teams/2/schedule?season=2024&seasontype=2')) {
+        return jsonResponse(
+          makeTeamScheduleResponse({
+            requestedYear: 2024,
+            requestedType: 2,
+            events: [
+              { id: '403000000', date: '2024-01-01T00:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
+              { id: '403000001', date: '2024-02-01T00:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
+            ],
+          })
+        );
+      }
+      if (url.includes('teams/9/schedule?season=2024&seasontype=3')) {
+        return jsonResponse(
+          makeTeamScheduleResponse({
+            requestedYear: 2024,
+            requestedType: 3,
+            events: [
+              { id: '403000002', date: '2024-05-01T00:00Z', seasonYear: 2024, statusName: 'STATUS_FINAL' },
+            ],
+          })
+        );
+      }
+      return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+    }) as typeof fetch;
+
+    const liveRes = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2024,
+        maxGames: 500,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 1,
+        baseBackoffMs: 100,
+      },
+      {
+        fetchImpl: fetchPartialFail,
+        d1Client: d1,
+        sleepImpl: async (ms) => {
+          now += ms;
+        },
+        nowImpl: () => now,
+        log: () => {},
+      }
+    );
+
+    assert.equal(liveRes.status, 'failed');
+    assert.notEqual(liveRes.status, 'completed');
+    assert.equal(liveRes.gamesRequested, 3);
+    assert.equal(liveRes.gamesErrored, 2);
+    assert.equal(liveRes.discovery!.scheduleRequestsSucceeded, 4);
+    assert.equal(liveRes.discovery!.scheduleRequestsFailed, 2);
+    assert.equal(liveRes.discovery!.eventsSelected, 3);
+    assert.equal(liveRes.discovery!.eventsQueued, 2);
+    assert.equal(liveRes.discovery!.eventsAlreadyCurrent, 1);
+    assert.ok(liveRes.warnings.some((w) => w.startsWith('schedule_failed_2024_t2_team9:')));
+    assert.ok(liveRes.warnings.some((w) => w.startsWith('schedule_failed_2024_t5_team2:')));
+    // Both failed requests exhausted initial attempt + 1 retry = 2 attempts each
+    assert.equal(
+      attempts['https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/9/schedule?season=2024&seasontype=2'],
+      2
+    );
+    assert.equal(
+      attempts['https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/2/schedule?season=2024&seasontype=5'],
+      2
+    );
+
+    // Queue must hold the 2 newly discovered pending rows AND preserve existing imported row
+    const qRows = new Map(
+      db.prepare('SELECT event_id, state, discovered_season_type FROM hist_game_queue ORDER BY event_id').all()
+        .map((r) => [String(r.event_id), r])
+    );
+    assert.equal(qRows.size, 3);
+    assert.equal(qRows.get('403000000')!.state, 'imported');
+    assert.equal(qRows.get('403000001')!.state, 'pending');
+    assert.equal(qRows.get('403000002')!.state, 'pending');
+    assert.equal(qRows.get('403000002')!.discovered_season_type, 3);
+
+    // hist_collection_runs & hist_daily_usage must accurately reflect failed status, errored count, and writes
+    const runRow = db
+      .prepare('SELECT mode, status, games_discovered, games_errored, rows_written_actual FROM hist_collection_runs')
+      .all()[0];
+    assert.equal(runRow.mode, 'discover');
+    assert.equal(runRow.status, 'failed');
+    assert.equal(runRow.games_discovered, 3);
+    assert.equal(runRow.games_errored, 2);
+    assert.equal(Number(runRow.rows_written_actual), liveRes.writeAccounting.collectionRunStoredRowsWritten);
+    assert.equal(
+      liveRes.writeAccounting.collectionRunStoredRowsWritten + liveRes.writeAccounting.collectionRunFinishRowsWritten,
+      liveRes.totalRowsWrittenActual
+    );
+    const usageRow = db.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0];
+    assert.equal(
+      Number(usageRow.rows_written_actual),
+      liveRes.totalRowsWrittenActual + liveRes.writeAccounting.finalUsageCarryBuffer
+    );
+    db.close();
+
+    // Dry-run with partial schedule failures also reports failed (not completed) with 0 D1 writes
+    let d1Called = false;
+    const dryRes = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        seasonYear: 2024,
+        maxGames: 500,
+        dailyWriteCap: 45_000,
+        pacingMs: 1000,
+        dryRun: true,
+        maxRetries: 0,
+      },
+      {
+        fetchImpl: fetchPartialFail,
+        d1Client: {
+          async query() {
+            d1Called = true;
+            throw new Error('D1 must not be called in dry-run');
+          },
+        },
+        sleepImpl: async () => {},
+        log: () => {},
+      }
+    );
+    assert.equal(d1Called, false);
+    assert.equal(dryRes.status, 'failed');
+    assert.equal(dryRes.gamesErrored, 2);
+    assert.equal(dryRes.discovery!.scheduleRequestsFailed, 2);
+    assert.equal(dryRes.discovery!.eventsSelected, 3);
+    assert.equal(dryRes.totalRowsWrittenActual, 0);
+  });
+
   await test('Phase 4A: queue-driven backfill is ordered, season-filtered, dry-run safe, and resumable across quota pauses', async () => {
     // Dry-run without eventIds makes ZERO D1 calls
     let d1Called = false;

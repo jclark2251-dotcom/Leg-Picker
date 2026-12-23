@@ -330,6 +330,7 @@ Phase 4A adds offline-tested schedule discovery and queue-driven resumable proce
 - **Idempotent queue writes (`buildQueueDiscoverUpsertSql`):**
   - Newly discovered events insert as `state = 'pending'`, `attempts = 0`, `next_retry_at = 0` in budgeted batches of `DISCOVER_BATCH_SIZE = 25` (`DISCOVER_WRITES_PER_ROW_BOUND = 4`).
   - Existing rows update only schedule metadata (`discovered_season_year`, `discovered_season_type`, `scheduled_date_utc`, `schedule_status`) when values actually change, coalescing non-null metadata so `null` never overwrites existing values, and **never** resetting `state`, `attempts`, `last_http_status`, `last_error`, or `next_retry_at`.
+  - Any exhausted schedule request failure (e.g., 5xx or network timeout) marks the discovery run `status = 'failed'` (with `games_errored = scheduleRequestsFailed`) instead of `'completed'`, while still writing all successfully discovered events to `hist_game_queue`. HTTP 429 continues to set `paused_rate_limit`.
   - Explicit `--event-ids` are rejected in `discover` mode.
 
 ### Queue-Driven Backfill & Retry (`mode=backfill`, `mode=retry`)
