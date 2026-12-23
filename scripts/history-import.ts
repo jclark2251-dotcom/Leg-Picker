@@ -56,12 +56,14 @@ export const PARSER_VERSION = 1;
  * and requestedSeason.year (2021-22 -> 2022 .. 2025-26 -> 2026).
  */
 export const HISTORICAL_SEASON_YEARS: readonly number[] = [2022, 2023, 2024, 2025, 2026];
+export const CURRENT_SEASON_YEAR = 2027;
 export const SUPPORTED_SEASON_TYPES: readonly (2 | 3 | 5)[] = [2, 3, 5];
 export const DISCOVER_BATCH_SIZE = 25;
 export const DISCOVER_WRITES_PER_ROW_BOUND = 4;
 export const DEFAULT_MAX_QUEUE_ATTEMPTS = 5;
 export const DEFAULT_DISCOVER_MAX_GAMES = 10_000;
 export const DEFAULT_QUEUE_BATCH_GAMES = 100;
+export const DEFAULT_DAILY_WRITE_CAP = 5_000;
 
 /**
  * Curated ESPN event IDs verified read-only via ESPN public scoreboard & summary APIs
@@ -102,7 +104,7 @@ export const CURATED_TEST_SAMPLE_EVENT_IDS: readonly string[] = [
   '401859966',
 ];
 
-export type CollectorMode = 'test_sample' | 'discover' | 'backfill' | 'retry' | 'recheck';
+export type CollectorMode = 'test_sample' | 'discover' | 'daily' | 'backfill' | 'retry' | 'recheck';
 export type DbCollectionRunMode = 'discover' | 'backfill' | 'daily' | 'retry' | 'recheck';
 export type DbCollectionRunStatus =
   | 'running'
@@ -244,6 +246,23 @@ export interface DiscoverySummary {
   eventsByScheduleStatus: Record<string, number>;
 }
 
+export interface DailyPhaseSummary {
+  requested: number;
+  imported: number;
+  skipped: number;
+  errored: number;
+  status: DbCollectionRunStatus | 'not_run';
+}
+
+export interface DailyOrchestrationSummary {
+  currentSeasonYear: number;
+  historicalSeasonYears: number[];
+  discoveryStatus: DbCollectionRunStatus;
+  currentSeason: DailyPhaseSummary;
+  retries: DailyPhaseSummary;
+  historicalBackfill: DailyPhaseSummary;
+}
+
 export interface CollectorRunSummary {
   runId: string;
   cliMode: CollectorMode;
@@ -259,6 +278,7 @@ export interface CollectorRunSummary {
   writeAccounting: WriteAccountingSummary;
   parsedData: ParsedDataSummary;
   discovery?: DiscoverySummary;
+  daily?: DailyOrchestrationSummary;
   outcomes: GameProcessOutcome[];
   warnings: string[];
 }
@@ -350,7 +370,7 @@ export function validateCollectorConfig(config: CollectorConfig): {
   eventIds: string[];
   dbMode: DbCollectionRunMode;
 } {
-  const validModes: CollectorMode[] = ['test_sample', 'discover', 'backfill', 'retry', 'recheck'];
+  const validModes: CollectorMode[] = ['test_sample', 'discover', 'daily', 'backfill', 'retry', 'recheck'];
   if (!validModes.includes(config.mode)) {
     throw new SafetyError(`Invalid mode: ${String(config.mode)}`);
   }
@@ -399,9 +419,9 @@ export function validateCollectorConfig(config: CollectorConfig): {
     }
   }
 
-  if (config.mode === 'discover' && config.eventIds && config.eventIds.length > 0) {
+  if ((config.mode === 'discover' || config.mode === 'daily') && config.eventIds && config.eventIds.length > 0) {
     throw new SafetyError(
-      'Mode "discover" discovers games from ESPN schedules and does not accept explicit --event-ids.'
+      `Mode "${config.mode}" discovers games from ESPN schedules and does not accept explicit --event-ids.`
     );
   }
 
@@ -1167,25 +1187,56 @@ export function buildQueueDiscoverUpsertSql(
 /**
  * Selects pending queue records in deterministic chronological order so
  * interrupted or quota-paused backfill runs resume cleanly.
+ *
+ * When `prioritizeSeasonYear` is provided, pending rows matching that season
+ * year sort ahead of all other seasons while retaining chronological order
+ * within each group. When omitted/null, original chronological order applies.
  */
 export function buildPendingQueueSelectSql(input: {
   seasonYear: number | null;
+  prioritizeSeasonYear?: number | null;
+  excludeSeasonYear?: number | null;
+  seasonYears?: readonly number[] | null;
   limit: number;
 }): { sql: string; params: SqlParam[] } {
   const safeLimit = Math.max(1, Math.floor(input.limit));
+  const prioritizeSeasonYear = input.prioritizeSeasonYear ?? null;
+  const excludeSeasonYear = input.excludeSeasonYear ?? null;
+
+  const params: SqlParam[] = [input.seasonYear, excludeSeasonYear, prioritizeSeasonYear];
+  let seasonYearsClause = '';
+  if (input.seasonYears && input.seasonYears.length > 0) {
+    const validYears = input.seasonYears.map((y) => {
+      if (!Number.isInteger(y) || y < 2000 || y > 2100) {
+        throw new SafetyError(`Invalid season year filter: ${String(y)}`);
+      }
+      return y;
+    });
+    const placeholders = validYears.map((y) => {
+      params.push(y);
+      return `?${params.length}`;
+    });
+    seasonYearsClause = `\n        AND discovered_season_year IN (${placeholders.join(', ')})`;
+  }
+
+  params.push(safeLimit);
+  const limitParamIndex = params.length;
+
   return {
     sql: `
       SELECT event_id
       FROM hist_game_queue
       WHERE state = 'pending'
         AND (?1 IS NULL OR discovered_season_year = ?1)
+        AND (?2 IS NULL OR discovered_season_year IS NULL OR discovered_season_year != ?2)${seasonYearsClause}
         AND (discovered_season_type IS NULL OR discovered_season_type IN (2, 3, 5))
       ORDER BY
+        CASE WHEN ?3 IS NOT NULL AND discovered_season_year = ?3 THEN 0 ELSE 1 END ASC,
         COALESCE(scheduled_date_utc, '9999-12-31T23:59:59Z') ASC,
         event_id ASC
-      LIMIT ?2
+      LIMIT ?${limitParamIndex}
     `.trim(),
-    params: [input.seasonYear, safeLimit],
+    params,
   };
 }
 
@@ -1975,6 +2026,398 @@ export async function discoverHistoricalScheduleEvents(
 // Collector Entry Point
 // ============================================================================
 
+async function writeDiscoveryQueueBatches(opts: {
+  selectedEvents: DiscoveredScheduleEvent[];
+  budget: DailyBudgetTracker;
+  d1: D1Client;
+  reserveForRunFinish: number;
+  dailyWriteCap: number;
+  nowImpl: () => number;
+  log: (msg: string) => void;
+  discoverySummary: DiscoverySummary;
+  runWarnings: string[];
+  labelPrefix?: string;
+}): Promise<{ pausedQuota: boolean }> {
+  const labelPrefix = opts.labelPrefix || 'discover';
+  for (let i = 0; i < opts.selectedEvents.length; i += DISCOVER_BATCH_SIZE) {
+    const batch = opts.selectedEvents.slice(i, i + DISCOVER_BATCH_SIZE);
+    const batchUpperBound = Math.max(
+      USAGE_WRITE_UPPER_BOUND,
+      batch.length * DISCOVER_WRITES_PER_ROW_BOUND
+    );
+    const batchRes = await opts.budget.executeBudgetedUnit({
+      upperBound: batchUpperBound,
+      reserveExtra: opts.reserveForRunFinish,
+      gamesImportedDelta: 0,
+      label: `${labelPrefix}_queue_batch_${i}`,
+      runUnit: async () => {
+        const ts = opts.nowImpl();
+        let batchWrites = 0;
+        let queued = 0;
+        let unchanged = 0;
+        for (const ev of batch) {
+          const stmt = buildQueueDiscoverUpsertSql(ev, ts);
+          const r = await opts.d1.query(stmt.sql, stmt.params, `${labelPrefix}_q_${ev.eventId}`);
+          batchWrites += r.rowsWritten;
+          if (r.changes > 0) queued++;
+          else unchanged++;
+        }
+        return { actualBatchWrites: batchWrites, value: { queued, unchanged } };
+      },
+    });
+    if (!batchRes.ok) {
+      opts.runWarnings.push(`paused_quota_${labelPrefix}_at_${i}`);
+      opts.log(`STOP: daily write cap (${opts.dailyWriteCap}) reached during ${labelPrefix} batch ${i}.`);
+      return { pausedQuota: true };
+    }
+    opts.discoverySummary.eventsQueued += batchRes.value.queued;
+    opts.discoverySummary.eventsAlreadyCurrent += batchRes.value.unchanged;
+  }
+  return { pausedQuota: false };
+}
+
+async function processQueueEventIds(opts: {
+  eventIds: string[];
+  dryRun: boolean;
+  dailyWriteCap: number;
+  timeoutMs: number;
+  maxRetries: number;
+  baseBackoffMs: number;
+  reserveForRunFinish: number;
+  d1: D1Client | null;
+  budget: DailyBudgetTracker | null;
+  pacer: EspnPacer;
+  fetchImpl: typeof fetch;
+  sleepImpl: (ms: number) => Promise<void>;
+  nowImpl: () => number;
+  log: (msg: string) => void;
+  parsedData: ParsedDataSummary;
+  outcomes: GameProcessOutcome[];
+  runWarnings: string[];
+}): Promise<{
+  requested: number;
+  imported: number;
+  skipped: number;
+  errored: number;
+  status: 'completed' | 'paused_quota' | 'paused_rate_limit';
+}> {
+  let imported = 0;
+  let skipped = 0;
+  let errored = 0;
+  let phaseStatus: 'completed' | 'paused_quota' | 'paused_rate_limit' = 'completed';
+
+  for (const eventId of opts.eventIds) {
+    // Pre-check headroom BEFORE even hitting ESPN
+    if (opts.budget) {
+      const needed = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND * 2 + opts.reserveForRunFinish;
+      const ok = await opts.budget.hasHeadroom(needed);
+      if (!ok) {
+        phaseStatus = 'paused_quota';
+        opts.runWarnings.push(`paused_quota_before_${eventId}`);
+        opts.log(`STOP: daily write cap (${opts.dailyWriteCap}) reached before event ${eventId}.`);
+        break;
+      }
+    }
+
+    const fetchRes = await fetchEspnSummaryWithRetry(eventId, {
+      pacer: opts.pacer,
+      fetchImpl: opts.fetchImpl,
+      sleepImpl: opts.sleepImpl,
+      nowImpl: opts.nowImpl,
+      timeoutMs: opts.timeoutMs,
+      maxRetries: opts.maxRetries,
+      baseBackoffMs: opts.baseBackoffMs,
+    });
+
+    if (!fetchRes.ok) {
+      if (fetchRes.kind === 'rate_limit') {
+        phaseStatus = 'paused_rate_limit';
+        errored++;
+        opts.outcomes.push({
+          eventId,
+          status: 'paused_rate_limit',
+          actualRowsWritten: 0,
+          changesCount: 0,
+          warnings: [],
+          quarantinedPlayerIds: [],
+          dedupedPlayerIds: [],
+          error: fetchRes.error,
+        });
+        if (opts.budget && opts.d1) {
+          const rlRes = await opts.budget.executeBudgetedUnit({
+            upperBound: USAGE_WRITE_UPPER_BOUND * 2,
+            reserveExtra: opts.reserveForRunFinish,
+            label: `queue_rate_limit_${eventId}`,
+            runUnit: async () => {
+              const q = buildQueueUpsertSql(
+                {
+                  eventId,
+                  seasonYear: null,
+                  seasonType: null,
+                  scheduledDateUtc: null,
+                  scheduleStatus: null,
+                  state: 'error',
+                  lastHttpStatus: fetchRes.status,
+                  lastError: fetchRes.error,
+                  nextRetryAt: opts.nowImpl() + 15 * 60 * 1000,
+                  incrementAttempts: true,
+                },
+                opts.nowImpl()
+              );
+              const r = await opts.d1!.query(q.sql, q.params, `queue_rate_limit_${eventId}`);
+              return { actualBatchWrites: r.rowsWritten, value: r };
+            },
+          });
+          if (!rlRes.ok) {
+            phaseStatus = 'paused_quota';
+          }
+        }
+        break;
+      }
+
+      const qState = fetchRes.kind === 'permanent' ? 'permanent_error' : 'error';
+      errored++;
+      opts.outcomes.push({
+        eventId,
+        status: qState,
+        actualRowsWritten: 0,
+        changesCount: 0,
+        warnings: [],
+        quarantinedPlayerIds: [],
+        dedupedPlayerIds: [],
+        error: fetchRes.error,
+      });
+      if (opts.budget && opts.d1) {
+        const res = await opts.budget.executeBudgetedUnit({
+          upperBound: USAGE_WRITE_UPPER_BOUND * 2,
+          reserveExtra: opts.reserveForRunFinish,
+          label: `queue_err_${eventId}`,
+          runUnit: async () => {
+            const q = buildQueueUpsertSql(
+              {
+                eventId,
+                seasonYear: null,
+                seasonType: null,
+                scheduledDateUtc: null,
+                scheduleStatus: null,
+                state: qState,
+                lastHttpStatus: fetchRes.status,
+                lastError: fetchRes.error,
+                nextRetryAt: qState === 'permanent_error' ? 0 : opts.nowImpl() + 60 * 60 * 1000,
+                incrementAttempts: true,
+              },
+              opts.nowImpl()
+            );
+            const r = await opts.d1!.query(q.sql, q.params, `queue_err_${eventId}`);
+            return { actualBatchWrites: r.rowsWritten, value: r };
+          },
+        });
+        if (!res.ok) {
+          phaseStatus = 'paused_quota';
+          break;
+        }
+      }
+      continue;
+    }
+
+    const parsed = parseEspnSummaryDetailed(fetchRes.summary, eventId);
+    const rawSeasonType = Number(fetchRes.summary.header?.season?.type);
+    const isPreseason = rawSeasonType === 1;
+
+    if (isPreseason || !parsed.isHistoricalFinal || !parsed.gameDateUtc || !parsed.gameDayUs) {
+      skipped++;
+      const reason = isPreseason
+        ? 'preseason_excluded'
+        : `nonfinal_or_incomplete_metadata(${parsed.statusName || 'unknown'},completed=${parsed.completed})`;
+      if (opts.dryRun || !opts.budget || !opts.d1) {
+        opts.outcomes.push({
+          eventId,
+          status: 'skipped_nonfinal',
+          actualRowsWritten: 0,
+          changesCount: 0,
+          warnings: [...parsed.warnings, reason],
+          quarantinedPlayerIds: [],
+          dedupedPlayerIds: [],
+        });
+        continue;
+      }
+      const skipRes = await opts.budget.executeBudgetedUnit({
+        upperBound: USAGE_WRITE_UPPER_BOUND * 2,
+        reserveExtra: opts.reserveForRunFinish,
+        label: `queue_skip_${eventId}`,
+        runUnit: async () => {
+          const q = buildQueueUpsertSql(
+            {
+              eventId,
+              seasonYear: parsed.seasonYear,
+              seasonType: parsed.seasonType,
+              scheduledDateUtc: parsed.gameDateUtc,
+              scheduleStatus: parsed.statusName || null,
+              state: 'skipped_nonfinal',
+              lastHttpStatus: 200,
+              lastError: reason,
+              nextRetryAt: 0,
+              incrementAttempts: false,
+            },
+            opts.nowImpl()
+          );
+          const r = await opts.d1!.query(q.sql, q.params, `queue_skip_${eventId}`);
+          return { actualBatchWrites: r.rowsWritten, value: r };
+        },
+      });
+      opts.outcomes.push({
+        eventId,
+        status: 'skipped_nonfinal',
+        actualRowsWritten: skipRes.ok ? skipRes.actualBatchWrites : 0,
+        changesCount: 0,
+        warnings: [...parsed.warnings, reason],
+        quarantinedPlayerIds: [],
+        dedupedPlayerIds: [],
+      });
+      if (!skipRes.ok) {
+        phaseStatus = 'paused_quota';
+        break;
+      }
+      continue;
+    }
+
+    // Deduplicate / quarantine duplicate player IDs before any SQL writes
+    const dedup = deduplicatePlayerRows(parsed.players);
+    const gameWarnings = [...parsed.warnings, ...dedup.warnings];
+
+    if (opts.dryRun || !opts.budget || !opts.d1) {
+      accumulateParsedDataSummary(opts.parsedData, parsed);
+      imported++;
+      opts.outcomes.push({
+        eventId,
+        status: 'dry_run_final',
+        actualRowsWritten: 0,
+        changesCount: 0,
+        warnings: gameWarnings,
+        quarantinedPlayerIds: dedup.quarantinedPlayerIds,
+        dedupedPlayerIds: dedup.dedupedPlayerIds,
+      });
+      continue;
+    }
+
+    const writeRes = await opts.budget.executeBudgetedUnit({
+      upperBound: PER_GAME_UPPER_BOUND,
+      reserveExtra: opts.reserveForRunFinish,
+      gamesImportedDelta: 1,
+      label: `game_${eventId}`,
+      runUnit: async () => {
+        const ts = opts.nowImpl();
+        let batchWrites = 0;
+        let totalChanges = 0;
+        let gameRowChanged = false;
+        let childRowChanged = false;
+
+        // 1. Teams
+        for (const tm of parsed.teams) {
+          const stmt = buildTeamUpsertSql(tm, ts);
+          gameWarnings.push(...stmt.warnings);
+          const r = await opts.d1!.query(stmt.sql, stmt.params, `team_${tm.teamId}_${eventId}`);
+          batchWrites += r.rowsWritten;
+          totalChanges += r.changes;
+        }
+
+        // 2. Game
+        const gameStmt = buildGameUpsertSql(parsed, ts);
+        const gameR = await opts.d1!.query(gameStmt.sql, gameStmt.params, `game_${eventId}`);
+        batchWrites += gameR.rowsWritten;
+        totalChanges += gameR.changes;
+        if (gameR.changes > 0) gameRowChanged = true;
+
+        // 3. Players (only safe deduplicated/non-quarantined rows)
+        for (const pl of dedup.safeRows) {
+          const pStmt = buildPlayerUpsertSql(pl, parsed.gameDateUtc!, ts);
+          const r = await opts.d1!.query(pStmt.sql, pStmt.params, `player_${pl.playerId}_${eventId}`);
+          batchWrites += r.rowsWritten;
+          totalChanges += r.changes;
+        }
+
+        // 4. Team game stats
+        for (const tm of parsed.teams) {
+          const tgsStmt = buildTeamGameStatsUpsertSql(parsed, tm, ts);
+          const r = await opts.d1!.query(tgsStmt.sql, tgsStmt.params, `tgs_${tm.teamId}_${eventId}`);
+          batchWrites += r.rowsWritten;
+          totalChanges += r.changes;
+          if (r.changes > 0) childRowChanged = true;
+        }
+
+        // 5. Player game stats (safe rows only)
+        for (const pl of dedup.safeRows) {
+          const pgsStmt = buildPlayerGameStatsUpsertSql(parsed, pl, ts);
+          const r = await opts.d1!.query(pgsStmt.sql, pgsStmt.params, `pgs_${pl.playerId}_${eventId}`);
+          batchWrites += r.rowsWritten;
+          totalChanges += r.changes;
+          if (r.changes > 0) childRowChanged = true;
+        }
+
+        // If a post-final correction changed team/player stats without changing hist_games row,
+        // bump hist_games.revision once.
+        if (childRowChanged && !gameRowChanged) {
+          const revStmt = buildGameRevisionBumpSql(eventId, ts);
+          const r = await opts.d1!.query(revStmt.sql, revStmt.params, `game_rev_${eventId}`);
+          batchWrites += r.rowsWritten;
+          totalChanges += r.changes;
+        }
+
+        // 6. Queue status (no-op on unchanged re-import)
+        const qStmt = buildQueueUpsertSql(
+          {
+            eventId,
+            seasonYear: parsed.seasonYear,
+            seasonType: parsed.seasonType,
+            scheduledDateUtc: parsed.gameDateUtc,
+            scheduleStatus: parsed.statusName,
+            state: 'imported',
+            lastHttpStatus: 200,
+            lastError: null,
+            nextRetryAt: 0,
+            incrementAttempts: false,
+          },
+          ts
+        );
+        const qR = await opts.d1!.query(qStmt.sql, qStmt.params, `queue_imported_${eventId}`);
+        batchWrites += qR.rowsWritten;
+        totalChanges += qR.changes;
+
+        return {
+          actualBatchWrites: batchWrites,
+          value: { batchWrites, totalChanges },
+        };
+      },
+    });
+
+    if (!writeRes.ok) {
+      phaseStatus = 'paused_quota';
+      opts.runWarnings.push(`paused_quota_writing_${eventId}`);
+      break;
+    }
+
+    accumulateParsedDataSummary(opts.parsedData, parsed);
+    imported++;
+    opts.outcomes.push({
+      eventId,
+      status: 'imported',
+      actualRowsWritten: writeRes.actualBatchWrites,
+      changesCount: writeRes.value.totalChanges,
+      warnings: gameWarnings,
+      quarantinedPlayerIds: dedup.quarantinedPlayerIds,
+      dedupedPlayerIds: dedup.dedupedPlayerIds,
+    });
+  }
+
+  return {
+    requested: opts.eventIds.length,
+    imported,
+    skipped,
+    errored,
+    status: phaseStatus,
+  };
+}
+
 export async function runHistoryImport(
   config: CollectorConfig,
   deps: CollectorDependencies = {}
@@ -2067,6 +2510,7 @@ export async function runHistoryImport(
 
   let gamesRequested = eventIds.length;
   let discoverySummary: DiscoverySummary | undefined;
+  let dailySummary: DailyOrchestrationSummary | undefined;
   let queueEventIds = [...eventIds];
 
   // --------------------------------------------------------------------------
@@ -2107,40 +2551,20 @@ export async function runHistoryImport(
 
     if (runRowInserted && budget && d1 && selectedEvents.length > 0) {
       try {
-        for (let i = 0; i < selectedEvents.length; i += DISCOVER_BATCH_SIZE) {
-          const batch = selectedEvents.slice(i, i + DISCOVER_BATCH_SIZE);
-          const batchUpperBound = Math.max(
-            USAGE_WRITE_UPPER_BOUND,
-            batch.length * DISCOVER_WRITES_PER_ROW_BOUND
-          );
-          const batchRes = await budget.executeBudgetedUnit({
-            upperBound: batchUpperBound,
-            reserveExtra: reserveForRunFinish,
-            gamesImportedDelta: 0,
-            label: `discover_queue_batch_${i}`,
-            runUnit: async () => {
-              const ts = nowImpl();
-              let batchWrites = 0;
-              let queued = 0;
-              let unchanged = 0;
-              for (const ev of batch) {
-                const stmt = buildQueueDiscoverUpsertSql(ev, ts);
-                const r = await d1.query(stmt.sql, stmt.params, `discover_q_${ev.eventId}`);
-                batchWrites += r.rowsWritten;
-                if (r.changes > 0) queued++;
-                else unchanged++;
-              }
-              return { actualBatchWrites: batchWrites, value: { queued, unchanged } };
-            },
-          });
-          if (!batchRes.ok) {
-            finalStatus = 'paused_quota';
-            runWarnings.push(`paused_quota_discover_at_${i}`);
-            log(`STOP: daily write cap (${config.dailyWriteCap}) reached during discover batch ${i}.`);
-            break;
-          }
-          discoverySummary.eventsQueued += batchRes.value.queued;
-          discoverySummary.eventsAlreadyCurrent += batchRes.value.unchanged;
+        const batchOutcome = await writeDiscoveryQueueBatches({
+          selectedEvents,
+          budget,
+          d1,
+          reserveForRunFinish,
+          dailyWriteCap: config.dailyWriteCap,
+          nowImpl,
+          log,
+          discoverySummary,
+          runWarnings,
+          labelPrefix: 'discover',
+        });
+        if (batchOutcome.pausedQuota) {
+          finalStatus = 'paused_quota';
         }
       } catch (err) {
         finalStatus = 'failed';
@@ -2232,6 +2656,343 @@ export async function runHistoryImport(
   }
 
   // --------------------------------------------------------------------------
+  // Mode: daily (Phase 1 Discover current season -> Phase 2 Import current
+  //              season -> Phase 3 Retries -> Phase 4 Historical backfill)
+  // --------------------------------------------------------------------------
+  if (config.mode === 'daily') {
+    const currentSeasonYear = config.seasonYear ?? CURRENT_SEASON_YEAR;
+    const historicalSeasonYears = HISTORICAL_SEASON_YEARS.filter((y) => y !== currentSeasonYear);
+
+    const makeNotRunPhase = (): DailyPhaseSummary => ({
+      requested: 0,
+      imported: 0,
+      skipped: 0,
+      errored: 0,
+      status: 'not_run',
+    });
+
+    dailySummary = {
+      currentSeasonYear,
+      historicalSeasonYears: [...historicalSeasonYears],
+      discoveryStatus: 'completed',
+      currentSeason: makeNotRunPhase(),
+      retries: makeNotRunPhase(),
+      historicalBackfill: makeNotRunPhase(),
+    };
+
+    try {
+      // Phase 1: Discover current-season games (types 2, 3, 5)
+      const disc = await discoverHistoricalScheduleEvents({
+        pacer,
+        fetchImpl,
+        sleepImpl,
+        nowImpl,
+        timeoutMs,
+        maxRetries,
+        baseBackoffMs,
+        seasonYears: [currentSeasonYear],
+        seasonTypes: SUPPORTED_SEASON_TYPES,
+        log,
+      });
+      discoverySummary = disc.summary;
+      runWarnings.push(...disc.warnings);
+      const discoveredEvents = disc.events.slice(0, DEFAULT_DISCOVER_MAX_GAMES);
+      discoverySummary.eventsSelected = discoveredEvents.length;
+
+      const discoveryFailed =
+        !disc.pausedRateLimit &&
+        (disc.summary.scheduleRequestsFailed > 0 ||
+          (disc.summary.teamsDiscovered === 0 && disc.warnings.length > 0));
+
+      if (disc.pausedRateLimit) {
+        finalStatus = 'paused_rate_limit';
+        dailySummary.discoveryStatus = 'paused_rate_limit';
+      } else if (discoveryFailed) {
+        finalStatus = 'failed';
+        dailySummary.discoveryStatus = 'failed';
+        gamesErrored +=
+          disc.summary.scheduleRequestsFailed > 0 ? disc.summary.scheduleRequestsFailed : 1;
+      }
+
+      if (runRowInserted && budget && d1 && discoveredEvents.length > 0) {
+        const batchOutcome = await writeDiscoveryQueueBatches({
+          selectedEvents: discoveredEvents,
+          budget,
+          d1,
+          reserveForRunFinish,
+          dailyWriteCap: config.dailyWriteCap,
+          nowImpl,
+          log,
+          discoverySummary,
+          runWarnings,
+          labelPrefix: 'daily_discover',
+        });
+        if (batchOutcome.pausedQuota) {
+          finalStatus = 'paused_quota';
+          dailySummary.discoveryStatus = 'paused_quota';
+        }
+      }
+
+      const canContinueAfterDiscovery =
+        finalStatus === 'completed' && !disc.pausedRateLimit && !discoveryFailed;
+
+      if (canContinueAfterDiscovery && (config.dryRun || !d1)) {
+        runWarnings.push('dry_run_queue_reads_skipped');
+      } else if (canContinueAfterDiscovery && d1) {
+        let remainingGames = config.maxGames;
+
+        // Phase 2: Import pending current-season games first
+        if (remainingGames > 0) {
+          const curSel = buildPendingQueueSelectSql({
+            seasonYear: currentSeasonYear,
+            limit: remainingGames,
+          });
+          const curRes = await d1.query(curSel.sql, curSel.params, 'daily_select_current_pending');
+          const curIds = curRes.results
+            .map((r) => String(r.event_id ?? '').trim())
+            .filter((id) => /^\d+$/.test(id));
+          gamesRequested += curIds.length;
+
+          const p2 = await processQueueEventIds({
+            eventIds: curIds,
+            dryRun: config.dryRun,
+            dailyWriteCap: config.dailyWriteCap,
+            timeoutMs,
+            maxRetries,
+            baseBackoffMs,
+            reserveForRunFinish,
+            d1,
+            budget,
+            pacer,
+            fetchImpl,
+            sleepImpl,
+            nowImpl,
+            log,
+            parsedData,
+            outcomes,
+            runWarnings,
+          });
+          dailySummary.currentSeason = p2;
+          gamesImported += p2.imported;
+          gamesSkipped += p2.skipped;
+          gamesErrored += p2.errored;
+          remainingGames = Math.max(0, remainingGames - (p2.imported + p2.skipped + p2.errored));
+          if (p2.errored > 0) {
+            runWarnings.push(`daily_phase_current_season_errored_${p2.errored}`);
+          }
+          if (p2.status !== 'completed') {
+            finalStatus = p2.status;
+          }
+        }
+
+        // Phase 3: Process eligible retryable failures (prioritizing current season)
+        if (finalStatus === 'completed' && remainingGames > 0) {
+          const nowMs = nowImpl();
+          const retryCurSel = buildRetryQueueSelectSql({
+            nowMs,
+            maxAttempts: maxQueueAttempts,
+            seasonYear: currentSeasonYear,
+            limit: remainingGames,
+          });
+          const retryCurRes = await d1.query(
+            retryCurSel.sql,
+            retryCurSel.params,
+            'daily_select_current_retry'
+          );
+          const retryCurIds = retryCurRes.results
+            .map((r) => String(r.event_id ?? '').trim())
+            .filter((id) => /^\d+$/.test(id));
+
+          let retryIds = [...retryCurIds];
+          if (retryIds.length < remainingGames) {
+            const retryAllSel = buildRetryQueueSelectSql({
+              nowMs,
+              maxAttempts: maxQueueAttempts,
+              seasonYear: null,
+              limit: remainingGames,
+            });
+            const retryAllRes = await d1.query(
+              retryAllSel.sql,
+              retryAllSel.params,
+              'daily_select_all_retry'
+            );
+            const seenRetry = new Set(retryIds);
+            for (const row of retryAllRes.results) {
+              const id = String(row.event_id ?? '').trim();
+              if (/^\d+$/.test(id) && !seenRetry.has(id)) {
+                seenRetry.add(id);
+                retryIds.push(id);
+              }
+            }
+            retryIds = retryIds.slice(0, remainingGames);
+          }
+
+          gamesRequested += retryIds.length;
+          const p3 = await processQueueEventIds({
+            eventIds: retryIds,
+            dryRun: config.dryRun,
+            dailyWriteCap: config.dailyWriteCap,
+            timeoutMs,
+            maxRetries,
+            baseBackoffMs,
+            reserveForRunFinish,
+            d1,
+            budget,
+            pacer,
+            fetchImpl,
+            sleepImpl,
+            nowImpl,
+            log,
+            parsedData,
+            outcomes,
+            runWarnings,
+          });
+          dailySummary.retries = p3;
+          gamesImported += p3.imported;
+          gamesSkipped += p3.skipped;
+          gamesErrored += p3.errored;
+          remainingGames = Math.max(0, remainingGames - (p3.imported + p3.skipped + p3.errored));
+          if (p3.errored > 0) {
+            runWarnings.push(`daily_phase_retries_errored_${p3.errored}`);
+          }
+          if (p3.status !== 'completed') {
+            finalStatus = p3.status;
+          }
+        }
+
+        // Phase 4: Continue historical backfill across 2022-2026
+        if (finalStatus === 'completed' && remainingGames > 0 && historicalSeasonYears.length > 0) {
+          const histSel = buildPendingQueueSelectSql({
+            seasonYear: null,
+            seasonYears: historicalSeasonYears,
+            limit: remainingGames,
+          });
+          const histRes = await d1.query(histSel.sql, histSel.params, 'daily_select_historical_pending');
+          const histIds = histRes.results
+            .map((r) => String(r.event_id ?? '').trim())
+            .filter((id) => /^\d+$/.test(id));
+          gamesRequested += histIds.length;
+
+          const p4 = await processQueueEventIds({
+            eventIds: histIds,
+            dryRun: config.dryRun,
+            dailyWriteCap: config.dailyWriteCap,
+            timeoutMs,
+            maxRetries,
+            baseBackoffMs,
+            reserveForRunFinish,
+            d1,
+            budget,
+            pacer,
+            fetchImpl,
+            sleepImpl,
+            nowImpl,
+            log,
+            parsedData,
+            outcomes,
+            runWarnings,
+          });
+          dailySummary.historicalBackfill = p4;
+          gamesImported += p4.imported;
+          gamesSkipped += p4.skipped;
+          gamesErrored += p4.errored;
+          if (p4.errored > 0) {
+            runWarnings.push(`daily_phase_historical_errored_${p4.errored}`);
+          }
+          if (p4.status !== 'completed') {
+            finalStatus = p4.status;
+          }
+        }
+      }
+    } catch (err) {
+      finalStatus = 'failed';
+      const msg = err instanceof Error ? err.message : String(err);
+      runWarnings.push(`fatal: ${msg}`);
+      log(`FATAL: ${msg}`);
+      if (runRowInserted && budget && d1 && !(err instanceof MeteringError)) {
+        try {
+          const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
+          await budget.executeBudgetedUnit({
+            upperBound: USAGE_WRITE_UPPER_BOUND,
+            label: 'collection_run_finish_failed',
+            runUnit: async () => {
+              const stmt = buildCollectionRunFinishSql({
+                runId,
+                finishedAt: nowImpl(),
+                gamesDiscovered: gamesRequested,
+                gamesImported,
+                gamesSkipped,
+                gamesErrored,
+                rowsWrittenActual: rowsWrittenBeforeFinish,
+                status: 'failed',
+              });
+              const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish_failed');
+              return { actualBatchWrites: r.rowsWritten, value: r };
+            },
+          });
+        } catch {
+          // leave status='running' rather than masking original error
+        }
+      }
+      throw err;
+    }
+
+    if (runRowInserted && budget && d1) {
+      const rowsWrittenBeforeFinish = budget.totalActualRowsWritten;
+      const finishRes = await budget.executeBudgetedUnit({
+        upperBound: USAGE_WRITE_UPPER_BOUND,
+        label: 'collection_run_finish',
+        runUnit: async () => {
+          const stmt = buildCollectionRunFinishSql({
+            runId,
+            finishedAt: nowImpl(),
+            gamesDiscovered: gamesRequested,
+            gamesImported,
+            gamesSkipped,
+            gamesErrored,
+            rowsWrittenActual: rowsWrittenBeforeFinish,
+            status: finalStatus,
+          });
+          const r = await d1.query(stmt.sql, stmt.params, 'collection_run_finish');
+          return { actualBatchWrites: r.rowsWritten, value: r };
+        },
+      });
+      if (finishRes.ok) {
+        collectionRunStoredRowsWritten = rowsWrittenBeforeFinish;
+        collectionRunFinishRowsWritten = budget.totalActualRowsWritten - rowsWrittenBeforeFinish;
+      } else {
+        runWarnings.push('collection_run_finish_skipped_quota');
+      }
+    }
+
+    const totalRowsWrittenActual = budget ? budget.totalActualRowsWritten : 0;
+    return {
+      runId,
+      cliMode: config.mode,
+      dbMode,
+      dryRun: config.dryRun,
+      status: finalStatus,
+      gamesRequested,
+      gamesImported,
+      gamesSkipped,
+      gamesErrored,
+      totalRowsWrittenActual,
+      persistedDayUsage: budget ? Object.fromEntries(budget.dayTotals) : {},
+      writeAccounting: {
+        collectionRunStoredRowsWritten,
+        collectionRunFinishRowsWritten,
+        totalRowsWrittenActual,
+        finalUsageCarryBuffer: budget ? budget.usageCarryBuffer : 0,
+      },
+      parsedData,
+      ...(discoverySummary ? { discovery: discoverySummary } : {}),
+      daily: dailySummary,
+      outcomes,
+      warnings: runWarnings,
+    };
+  }
+
+  // --------------------------------------------------------------------------
   // Queue-driven event selection for backfill / retry (when no explicit IDs)
   // --------------------------------------------------------------------------
   if ((config.mode === 'backfill' || config.mode === 'retry') && queueEventIds.length === 0) {
@@ -2265,305 +3026,29 @@ export async function runHistoryImport(
   }
 
   try {
-    for (const eventId of queueEventIds) {
-      // Pre-check headroom BEFORE even hitting ESPN
-      if (budget) {
-        const needed = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND * 2 + reserveForRunFinish;
-        const ok = await budget.hasHeadroom(needed);
-        if (!ok) {
-          finalStatus = 'paused_quota';
-          runWarnings.push(`paused_quota_before_${eventId}`);
-          log(`STOP: daily write cap (${config.dailyWriteCap}) reached before event ${eventId}.`);
-          break;
-        }
-      }
-
-      const fetchRes = await fetchEspnSummaryWithRetry(eventId, {
-        pacer,
-        fetchImpl,
-        sleepImpl,
-        nowImpl,
-        timeoutMs,
-        maxRetries,
-        baseBackoffMs,
-      });
-
-      if (!fetchRes.ok) {
-        if (fetchRes.kind === 'rate_limit') {
-          finalStatus = 'paused_rate_limit';
-          gamesErrored++;
-          outcomes.push({
-            eventId,
-            status: 'paused_rate_limit',
-            actualRowsWritten: 0,
-            changesCount: 0,
-            warnings: [],
-            quarantinedPlayerIds: [],
-            dedupedPlayerIds: [],
-            error: fetchRes.error,
-          });
-          if (budget && d1) {
-            await budget.executeBudgetedUnit({
-              upperBound: USAGE_WRITE_UPPER_BOUND * 2,
-              reserveExtra: reserveForRunFinish,
-              label: `queue_rate_limit_${eventId}`,
-              runUnit: async () => {
-                const q = buildQueueUpsertSql(
-                  {
-                    eventId,
-                    seasonYear: null,
-                    seasonType: null,
-                    scheduledDateUtc: null,
-                    scheduleStatus: null,
-                    state: 'error',
-                    lastHttpStatus: fetchRes.status,
-                    lastError: fetchRes.error,
-                    nextRetryAt: nowImpl() + 15 * 60 * 1000,
-                    incrementAttempts: true,
-                  },
-                  nowImpl()
-                );
-                const r = await d1.query(q.sql, q.params, `queue_rate_limit_${eventId}`);
-                return { actualBatchWrites: r.rowsWritten, value: r };
-              },
-            });
-          }
-          break;
-        }
-
-        const qState = fetchRes.kind === 'permanent' ? 'permanent_error' : 'error';
-        gamesErrored++;
-        outcomes.push({
-          eventId,
-          status: qState,
-          actualRowsWritten: 0,
-          changesCount: 0,
-          warnings: [],
-          quarantinedPlayerIds: [],
-          dedupedPlayerIds: [],
-          error: fetchRes.error,
-        });
-        if (budget && d1) {
-          const res = await budget.executeBudgetedUnit({
-            upperBound: USAGE_WRITE_UPPER_BOUND * 2,
-            reserveExtra: reserveForRunFinish,
-            label: `queue_err_${eventId}`,
-            runUnit: async () => {
-              const q = buildQueueUpsertSql(
-                {
-                  eventId,
-                  seasonYear: null,
-                  seasonType: null,
-                  scheduledDateUtc: null,
-                  scheduleStatus: null,
-                  state: qState,
-                  lastHttpStatus: fetchRes.status,
-                  lastError: fetchRes.error,
-                  nextRetryAt: qState === 'permanent_error' ? 0 : nowImpl() + 60 * 60 * 1000,
-                  incrementAttempts: true,
-                },
-                nowImpl()
-              );
-              const r = await d1.query(q.sql, q.params, `queue_err_${eventId}`);
-              return { actualBatchWrites: r.rowsWritten, value: r };
-            },
-          });
-          if (!res.ok) {
-            finalStatus = 'paused_quota';
-            break;
-          }
-        }
-        continue;
-      }
-
-      const parsed = parseEspnSummaryDetailed(fetchRes.summary, eventId);
-      const rawSeasonType = Number(fetchRes.summary.header?.season?.type);
-      const isPreseason = rawSeasonType === 1;
-
-      if (isPreseason || !parsed.isHistoricalFinal || !parsed.gameDateUtc || !parsed.gameDayUs) {
-        gamesSkipped++;
-        const reason = isPreseason
-          ? 'preseason_excluded'
-          : `nonfinal_or_incomplete_metadata(${parsed.statusName || 'unknown'},completed=${parsed.completed})`;
-        if (config.dryRun || !budget || !d1) {
-          outcomes.push({
-            eventId,
-            status: 'skipped_nonfinal',
-            actualRowsWritten: 0,
-            changesCount: 0,
-            warnings: [...parsed.warnings, reason],
-            quarantinedPlayerIds: [],
-            dedupedPlayerIds: [],
-          });
-          continue;
-        }
-        const skipRes = await budget.executeBudgetedUnit({
-          upperBound: USAGE_WRITE_UPPER_BOUND * 2,
-          reserveExtra: reserveForRunFinish,
-          label: `queue_skip_${eventId}`,
-          runUnit: async () => {
-            const q = buildQueueUpsertSql(
-              {
-                eventId,
-                seasonYear: parsed.seasonYear,
-                seasonType: parsed.seasonType,
-                scheduledDateUtc: parsed.gameDateUtc,
-                scheduleStatus: parsed.statusName || null,
-                state: 'skipped_nonfinal',
-                lastHttpStatus: 200,
-                lastError: reason,
-                nextRetryAt: 0,
-                incrementAttempts: false,
-              },
-              nowImpl()
-            );
-            const r = await d1.query(q.sql, q.params, `queue_skip_${eventId}`);
-            return { actualBatchWrites: r.rowsWritten, value: r };
-          },
-        });
-        outcomes.push({
-          eventId,
-          status: 'skipped_nonfinal',
-          actualRowsWritten: skipRes.ok ? skipRes.actualBatchWrites : 0,
-          changesCount: 0,
-          warnings: [...parsed.warnings, reason],
-          quarantinedPlayerIds: [],
-          dedupedPlayerIds: [],
-        });
-        if (!skipRes.ok) {
-          finalStatus = 'paused_quota';
-          break;
-        }
-        continue;
-      }
-
-      // Deduplicate / quarantine duplicate player IDs before any SQL writes
-      const dedup = deduplicatePlayerRows(parsed.players);
-      const gameWarnings = [...parsed.warnings, ...dedup.warnings];
-
-      if (config.dryRun || !budget || !d1) {
-        accumulateParsedDataSummary(parsedData, parsed);
-        gamesImported++;
-        outcomes.push({
-          eventId,
-          status: 'dry_run_final',
-          actualRowsWritten: 0,
-          changesCount: 0,
-          warnings: gameWarnings,
-          quarantinedPlayerIds: dedup.quarantinedPlayerIds,
-          dedupedPlayerIds: dedup.dedupedPlayerIds,
-        });
-        continue;
-      }
-
-      const writeRes = await budget.executeBudgetedUnit({
-        upperBound: PER_GAME_UPPER_BOUND,
-        reserveExtra: reserveForRunFinish,
-        gamesImportedDelta: 1,
-        label: `game_${eventId}`,
-        runUnit: async () => {
-          const ts = nowImpl();
-          let batchWrites = 0;
-          let totalChanges = 0;
-          let gameRowChanged = false;
-          let childRowChanged = false;
-
-          // 1. Teams
-          for (const tm of parsed.teams) {
-            const stmt = buildTeamUpsertSql(tm, ts);
-            gameWarnings.push(...stmt.warnings);
-            const r = await d1.query(stmt.sql, stmt.params, `team_${tm.teamId}_${eventId}`);
-            batchWrites += r.rowsWritten;
-            totalChanges += r.changes;
-          }
-
-          // 2. Game
-          const gameStmt = buildGameUpsertSql(parsed, ts);
-          const gameR = await d1.query(gameStmt.sql, gameStmt.params, `game_${eventId}`);
-          batchWrites += gameR.rowsWritten;
-          totalChanges += gameR.changes;
-          if (gameR.changes > 0) gameRowChanged = true;
-
-          // 3. Players (only safe deduplicated/non-quarantined rows)
-          for (const pl of dedup.safeRows) {
-            const pStmt = buildPlayerUpsertSql(pl, parsed.gameDateUtc!, ts);
-            const r = await d1.query(pStmt.sql, pStmt.params, `player_${pl.playerId}_${eventId}`);
-            batchWrites += r.rowsWritten;
-            totalChanges += r.changes;
-          }
-
-          // 4. Team game stats
-          for (const tm of parsed.teams) {
-            const tgsStmt = buildTeamGameStatsUpsertSql(parsed, tm, ts);
-            const r = await d1.query(tgsStmt.sql, tgsStmt.params, `tgs_${tm.teamId}_${eventId}`);
-            batchWrites += r.rowsWritten;
-            totalChanges += r.changes;
-            if (r.changes > 0) childRowChanged = true;
-          }
-
-          // 5. Player game stats (safe rows only)
-          for (const pl of dedup.safeRows) {
-            const pgsStmt = buildPlayerGameStatsUpsertSql(parsed, pl, ts);
-            const r = await d1.query(pgsStmt.sql, pgsStmt.params, `pgs_${pl.playerId}_${eventId}`);
-            batchWrites += r.rowsWritten;
-            totalChanges += r.changes;
-            if (r.changes > 0) childRowChanged = true;
-          }
-
-          // If a post-final correction changed team/player stats without changing hist_games row,
-          // bump hist_games.revision once.
-          if (childRowChanged && !gameRowChanged) {
-            const revStmt = buildGameRevisionBumpSql(eventId, ts);
-            const r = await d1.query(revStmt.sql, revStmt.params, `game_rev_${eventId}`);
-            batchWrites += r.rowsWritten;
-            totalChanges += r.changes;
-          }
-
-          // 6. Queue status (no-op on unchanged re-import)
-          const qStmt = buildQueueUpsertSql(
-            {
-              eventId,
-              seasonYear: parsed.seasonYear,
-              seasonType: parsed.seasonType,
-              scheduledDateUtc: parsed.gameDateUtc,
-              scheduleStatus: parsed.statusName,
-              state: 'imported',
-              lastHttpStatus: 200,
-              lastError: null,
-              nextRetryAt: 0,
-              incrementAttempts: false,
-            },
-            ts
-          );
-          const qR = await d1.query(qStmt.sql, qStmt.params, `queue_imported_${eventId}`);
-          batchWrites += qR.rowsWritten;
-          totalChanges += qR.changes;
-
-          return {
-            actualBatchWrites: batchWrites,
-            value: { batchWrites, totalChanges },
-          };
-        },
-      });
-
-      if (!writeRes.ok) {
-        finalStatus = 'paused_quota';
-        runWarnings.push(`paused_quota_writing_${eventId}`);
-        break;
-      }
-
-      accumulateParsedDataSummary(parsedData, parsed);
-      gamesImported++;
-      outcomes.push({
-        eventId,
-        status: 'imported',
-        actualRowsWritten: writeRes.actualBatchWrites,
-        changesCount: writeRes.value.totalChanges,
-        warnings: gameWarnings,
-        quarantinedPlayerIds: dedup.quarantinedPlayerIds,
-        dedupedPlayerIds: dedup.dedupedPlayerIds,
-      });
-    }
+    const procRes = await processQueueEventIds({
+      eventIds: queueEventIds,
+      dryRun: config.dryRun,
+      dailyWriteCap: config.dailyWriteCap,
+      timeoutMs,
+      maxRetries,
+      baseBackoffMs,
+      reserveForRunFinish,
+      d1,
+      budget,
+      pacer,
+      fetchImpl,
+      sleepImpl,
+      nowImpl,
+      log,
+      parsedData,
+      outcomes,
+      runWarnings,
+    });
+    gamesImported = procRes.imported;
+    gamesSkipped = procRes.skipped;
+    gamesErrored = procRes.errored;
+    finalStatus = procRes.status;
   } catch (err) {
     finalStatus = 'failed';
     const msg = err instanceof Error ? err.message : String(err);
@@ -2691,7 +3176,12 @@ if (isDirectMain) {
         : String(DEFAULT_QUEUE_BATCH_GAMES);
   const maxGames = Number(args['max-games'] || defaultMaxGames);
   const dailyWriteCap = Number(
-    args['daily-write-cap'] || (mode === 'test_sample' ? String(TEST_SAMPLE_MAX_WRITE_CAP) : '45000')
+    args['daily-write-cap'] ||
+      (mode === 'test_sample'
+        ? String(TEST_SAMPLE_MAX_WRITE_CAP)
+        : mode === 'daily'
+          ? String(DEFAULT_DAILY_WRITE_CAP)
+          : String(HARD_MAX_DAILY_WRITE_CAP))
   );
   const pacingMs = Number(args['pacing-ms'] || String(MIN_PACING_MS));
   const dryRun = String(args['dry-run'] ?? 'true').toLowerCase() !== 'false';

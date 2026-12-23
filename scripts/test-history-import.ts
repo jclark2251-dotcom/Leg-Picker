@@ -5,6 +5,8 @@ import {
   ALLOWED_HISTORY_DB_ID,
   BLOCKED_LIVE_DB_ID,
   CURATED_TEST_SAMPLE_EVENT_IDS,
+  CURRENT_SEASON_YEAR,
+  DEFAULT_DAILY_WRITE_CAP,
   DISCOVER_BATCH_SIZE,
   HISTORICAL_SEASON_YEARS,
   PER_GAME_UPPER_BOUND,
@@ -2301,6 +2303,498 @@ async function main() {
     assert.equal(byId.get('6003')!.discovered_season_type, 2);
     assert.equal(byId.get('6003')!.scheduled_date_utc, '2024-04-01T00:00Z');
     db.close();
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. Daily orchestration mode (2026-27 season year 2027 + historical 2022-26)
+  // -------------------------------------------------------------------------
+  await test('Daily mode: config validation, current-season priority SQL, and unchanged chronological default', async () => {
+    assert.equal(CURRENT_SEASON_YEAR, 2027);
+    assert.equal(DEFAULT_DAILY_WRITE_CAP, 5000);
+    assert.equal(toDbCollectionRunMode('daily'), 'daily');
+
+    // daily mode forbids explicit eventIds
+    assert.throws(
+      () =>
+        validateCollectorConfig({
+          mode: 'daily',
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          maxGames: 100,
+          dailyWriteCap: 5000,
+          pacingMs: 1000,
+          dryRun: false,
+          eventIds: ['401442535'],
+        }),
+      SafetyError
+    );
+
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 23, 8, 0, 0);
+    const seed: Array<[string, number, string]> = [
+      ['8001', 2025, '2025-01-10T00:00Z'],
+      ['8002', 2026, '2026-01-10T00:00Z'],
+      ['8003', 2027, '2026-11-01T00:00Z'],
+      ['8004', 2027, '2026-11-05T00:00Z'],
+    ];
+    for (const [eid, sy, dt] of seed) {
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES (?1, ?2, 2, ?3, 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?4)`
+      ).run(eid, sy, dt, now);
+    }
+
+    // Without prioritizeSeasonYear: pure chronological ordering across all seasons
+    const chronSql = buildPendingQueueSelectSql({ seasonYear: null, limit: 10 });
+    const chronRows = db.prepare(chronSql.sql).all(...chronSql.params).map((r) => String(r.event_id));
+    assert.deepEqual(chronRows, ['8001', '8002', '8003', '8004']);
+
+    // With prioritizeSeasonYear=2027: 2027 comes first chronologically, then 2025 -> 2026
+    const prioSql = buildPendingQueueSelectSql({
+      seasonYear: null,
+      prioritizeSeasonYear: CURRENT_SEASON_YEAR,
+      limit: 10,
+    });
+    const prioRows = db.prepare(prioSql.sql).all(...prioSql.params).map((r) => String(r.event_id));
+    assert.deepEqual(prioRows, ['8003', '8004', '8001', '8002']);
+
+    // Historical-only filter (seasonYears = [2022..2026]) excludes 2027 cleanly
+    const histSql = buildPendingQueueSelectSql({
+      seasonYear: null,
+      seasonYears: HISTORICAL_SEASON_YEARS,
+      limit: 10,
+    });
+    const histRows = db.prepare(histSql.sql).all(...histSql.params).map((r) => String(r.event_id));
+    assert.deepEqual(histRows, ['8001', '8002']);
+    db.close();
+  });
+
+  await test('Daily mode: discovers 2027 only, processes 2027 -> retries -> historical backfill under shared 5000 cap, and stays idempotent', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 23, 12, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+
+    // Seed pre-existing queue rows:
+    // - 9001: 2027 previously skipped_nonfinal -> rediscovered STATUS_FINAL -> promoted & imported in Phase 2
+    // - 9101: 2027 eligible error retry -> Phase 3 (before historical retry 9102)
+    // - 9102: 2025 eligible error retry -> Phase 3
+    // - 9201, 9202: 2025 pending historical backfill -> Phase 4 (after 2027 + retries)
+    // - 9299: 2024 already imported -> never fetched again
+    const seeded: Array<[string, number, string, string, number, number]> = [
+      ['9001', 2027, '2026-11-15T00:00Z', 'skipped_nonfinal', 0, 0],
+      ['9101', 2027, '2026-11-10T00:00Z', 'error', 1, now - 10_000],
+      ['9102', 2025, '2025-01-12T00:00Z', 'error', 1, now - 20_000],
+      ['9201', 2025, '2025-01-20T00:00Z', 'pending', 0, 0],
+      ['9202', 2025, '2025-01-21T00:00Z', 'pending', 0, 0],
+      ['9299', 2024, '2024-01-21T00:00Z', 'imported', 1, 0],
+    ];
+    for (const [eid, sy, dt, state, attempts, nextRetry] of seeded) {
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES (?1, ?2, 2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9)`
+      ).run(
+        eid,
+        sy,
+        dt,
+        state === 'skipped_nonfinal' ? 'STATUS_POSTPONED' : 'STATUS_FINAL',
+        state,
+        attempts,
+        state === 'skipped_nonfinal' ? 'nonfinal_or_incomplete_metadata' : null,
+        nextRetry,
+        now - 60_000
+      );
+    }
+
+    const fetchOrder: string[] = [];
+    const seenUrls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('/schedule?')) {
+        assert.ok(url.includes('season=2027'), `Daily mode must only discover season 2027, got ${url}`);
+        assert.ok(!url.includes('seasontype=1'), `Never request preseason: ${url}`);
+        if (url.includes('seasontype=2')) {
+          return jsonResponse(
+            makeTeamScheduleResponse({
+              requestedYear: 2027,
+              requestedType: 2,
+              events: [
+                { id: '9001', date: '2026-11-15T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+                { id: '9002', date: '2026-12-22T01:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+              ],
+            })
+          );
+        }
+        return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      const m = url.match(/event=(\d+)/);
+      const eid = m ? m[1] : '';
+      fetchOrder.push(eid);
+      const sy = eid.startsWith('90') || eid === '9101' ? 2027 : 2025;
+      const dt =
+        eid === '9001'
+          ? '2026-11-15T00:00Z'
+          : sy === 2027
+            ? '2026-12-22T01:00Z'
+            : '2025-01-20T00:00Z';
+      return jsonResponse(makeSummaryFixture({ eventId: eid, seasonYear: sy, seasonType: 2, date: dt }));
+    }) as typeof fetch;
+
+    const r1 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 10,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+
+    assert.equal(r1.status, 'completed');
+    assert.equal(r1.dbMode, 'daily');
+    assert.equal(r1.cliMode, 'daily');
+    assert.ok(seenUrls.every((u) => !u.includes('season=2025') && !u.includes('season=2024')));
+    assert.deepEqual(r1.discovery!.seasonsRequested, [2027]);
+    assert.equal(r1.discovery!.eventsQueued, 2); // 9001 promoted + 9002 inserted
+    assert.equal(r1.daily!.currentSeasonYear, 2027);
+    assert.deepEqual(r1.daily!.historicalSeasonYears, [2022, 2023, 2024, 2025, 2026]);
+    // Strict phase ordering: 2027 pending (9001, 9002) -> retries (9101 2027, 9102 2025) -> historical (9201, 9202)
+    assert.deepEqual(fetchOrder, ['9001', '9002', '9101', '9102', '9201', '9202']);
+    assert.ok(!fetchOrder.includes('9299'));
+    assert.equal(r1.gamesRequested, 6);
+    assert.equal(r1.gamesImported, 6);
+    assert.equal(r1.gamesErrored, 0);
+    assert.equal(r1.daily!.currentSeason.imported, 2);
+    assert.equal(r1.daily!.retries.imported, 2);
+    assert.equal(r1.daily!.historicalBackfill.imported, 2);
+
+    // Shared write-budget accounting matches D1 exactly and stays within 5,000 cap
+    assert.equal(r1.totalRowsWrittenActual, d1.trueRowsWritten);
+    assert.ok(r1.totalRowsWrittenActual <= DEFAULT_DAILY_WRITE_CAP);
+    assert.equal(
+      r1.writeAccounting.collectionRunStoredRowsWritten + r1.writeAccounting.collectionRunFinishRowsWritten,
+      r1.totalRowsWrittenActual
+    );
+    const runRow1 = db.prepare('SELECT mode, status, games_discovered, games_imported, rows_written_actual FROM hist_collection_runs').all()[0];
+    assert.equal(runRow1.mode, 'daily');
+    assert.equal(runRow1.status, 'completed');
+    assert.equal(runRow1.games_discovered, 6);
+    assert.equal(runRow1.games_imported, 6);
+    assert.equal(Number(runRow1.rows_written_actual), r1.writeAccounting.collectionRunStoredRowsWritten);
+    const usageRow1 = db.prepare('SELECT rows_written_actual, games_imported FROM hist_daily_usage').all()[0];
+    assert.equal(
+      Number(usageRow1.rows_written_actual),
+      r1.totalRowsWrittenActual + r1.writeAccounting.finalUsageCarryBuffer
+    );
+    assert.equal(Number(usageRow1.games_imported), 6);
+
+    // Pass 2: repeated daily execution is idempotent (0 game fetches, 0 queue updates, 0 duplicate rows)
+    now += 60_000;
+    fetchOrder.length = 0;
+    const gamesBefore = Number(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c);
+    const r2 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 10,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r2.status, 'completed');
+    assert.equal(r2.discovery!.eventsQueued, 0);
+    assert.equal(r2.discovery!.eventsAlreadyCurrent, 2);
+    assert.equal(r2.gamesRequested, 0);
+    assert.equal(r2.gamesImported, 0);
+    assert.deepEqual(fetchOrder, []);
+    assert.equal(Number(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c), gamesBefore);
+    db.close();
+  });
+
+  await test('Daily mode: pauses cleanly on shared quota cap and resumes historical backfill on next run', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 23, 13, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now, () => 1);
+
+    // Seed 3 historical pending games in 2025
+    for (const [eid, dt] of [
+      ['9301', '2025-02-01T00:00Z'],
+      ['9302', '2025-02-02T00:00Z'],
+      ['9303', '2025-02-03T00:00Z'],
+    ]) {
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES (?1, 2025, 2, ?2, 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3)`
+      ).run(eid, dt, now - 5000);
+    }
+
+    const fetchOrder: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('/schedule?')) {
+        if (url.includes('seasontype=2')) {
+          return jsonResponse(
+            makeTeamScheduleResponse({
+              requestedYear: 2027,
+              requestedType: 2,
+              events: [{ id: '9300', date: '2026-12-22T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' }],
+            })
+          );
+        }
+        return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+      fetchOrder.push(eid);
+      return jsonResponse(
+        makeSummaryFixture({
+          eventId: eid,
+          seasonYear: eid === '9300' ? 2027 : 2025,
+          seasonType: 2,
+          date: eid === '9300' ? '2026-12-22T00:00Z' : '2025-02-01T00:00Z',
+        })
+      );
+    }) as typeof fetch;
+
+    // Tight cap: allows run_start + 2027 discovery batch + 1 current game (9300) + 1 historical game (9301), then pauses before 9302
+    const tightCap = 192;
+    const r1 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 20,
+        dailyWriteCap: tightCap,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r1.status, 'paused_quota');
+    assert.equal(r1.daily!.currentSeason.imported, 1);
+    assert.equal(r1.daily!.historicalBackfill.status, 'paused_quota');
+    assert.equal(r1.daily!.historicalBackfill.imported, 1);
+    assert.deepEqual(fetchOrder, ['9300', '9301']);
+    const usageRow = db.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0];
+    assert.ok(Number(usageRow.rows_written_actual) <= tightCap, 'Shared cap must never be exceeded');
+
+    // Next UTC day with normal 5,000 cap: resumes remaining 2025 backfill (9302, 9303)
+    now += 24 * 60 * 60 * 1000;
+    fetchOrder.length = 0;
+    const r2 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 2, // Also verifies remaining maxGames bounds Phase 4
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r2.status, 'completed');
+    assert.deepEqual(fetchOrder, ['9302', '9303']);
+    assert.equal(r2.daily!.historicalBackfill.imported, 2);
+    db.close();
+  });
+
+  await test('Daily mode: discovery failures and retry failures are reported accurately', async () => {
+    // Part A: Discovery failure (HTTP 503 on one team schedule) marks daily run failed while still queuing discovered 2027 events
+    const dbDisc = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 23, 14, 0, 0);
+    const d1Disc = new SqliteMockD1(dbDisc, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    dbDisc.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES ('9400', 2025, 2, '2025-01-01T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1)`
+    ).run(now - 5000);
+
+    const fetchDiscFail = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }, { id: '9', abbr: 'GS' }]));
+      }
+      if (url.includes('teams/9/schedule?season=2027&seasontype=2')) {
+        return new Response('unavailable', { status: 503 });
+      }
+      if (url.includes('teams/2/schedule?season=2027&seasontype=2')) {
+        return jsonResponse(
+          makeTeamScheduleResponse({
+            requestedYear: 2027,
+            requestedType: 2,
+            events: [{ id: '9401', date: '2026-12-22T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' }],
+          })
+        );
+      }
+      return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+    }) as typeof fetch;
+
+    const discFailSummary = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 20,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 0,
+      },
+      { fetchImpl: fetchDiscFail, d1Client: d1Disc, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(discFailSummary.status, 'failed');
+    assert.equal(discFailSummary.daily!.discoveryStatus, 'failed');
+    assert.equal(discFailSummary.discovery!.scheduleRequestsFailed, 1);
+    assert.equal(discFailSummary.discovery!.eventsQueued, 1); // 9401 still queued!
+    assert.equal(discFailSummary.gamesErrored, 1);
+    assert.equal(discFailSummary.daily!.currentSeason.status, 'not_run');
+    const failRunRow = dbDisc.prepare('SELECT status, games_errored FROM hist_collection_runs').all()[0];
+    assert.equal(failRunRow.status, 'failed');
+    assert.equal(failRunRow.games_errored, 1);
+    dbDisc.close();
+
+    // Part B: Retry failures in Phase 3 (503 -> error+backoff, 404 -> permanent_error) reported accurately without halting Phase 4 historical backfill
+    const dbRetry = await openInMemoryDb();
+    const d1Retry = new SqliteMockD1(dbRetry, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    dbRetry.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('9501', 2027, 2, '2026-12-20T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev_503', ?1, ?2),
+         ('9502', 2025, 2, '2025-01-10T00:00Z', 'STATUS_FINAL', 'error', 2, 503, 'prev_503', ?1, ?2),
+         ('9503', 2025, 2, '2025-01-11T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?2)`
+    ).run(now - 5000, now - 60_000);
+
+    const fetchRetryFail = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+      if (eid === '9501') return new Response('transient', { status: 503 });
+      if (eid === '9502') return new Response('missing', { status: 404 });
+      return jsonResponse(makeSummaryFixture({ eventId: eid, seasonYear: 2025, seasonType: 2, date: '2025-01-11T00:00Z' }));
+    }) as typeof fetch;
+
+    const retrySummary = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 20,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 0,
+      },
+      { fetchImpl: fetchRetryFail, d1Client: d1Retry, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(retrySummary.status, 'completed');
+    assert.equal(retrySummary.daily!.retries.requested, 2);
+    assert.equal(retrySummary.daily!.retries.errored, 2);
+    assert.equal(retrySummary.daily!.retries.imported, 0);
+    assert.equal(retrySummary.daily!.historicalBackfill.imported, 1); // 9503 still imported!
+    assert.equal(retrySummary.gamesErrored, 2);
+    assert.ok(retrySummary.warnings.includes('daily_phase_retries_errored_2'));
+
+    const q9501 = dbRetry.prepare('SELECT state, attempts, next_retry_at FROM hist_game_queue WHERE event_id = ?').all('9501')[0];
+    const q9502 = dbRetry.prepare('SELECT state, attempts, next_retry_at FROM hist_game_queue WHERE event_id = ?').all('9502')[0];
+    assert.equal(q9501.state, 'error');
+    assert.equal(q9501.attempts, 2);
+    assert.equal(Number(q9501.next_retry_at), now + 60 * 60 * 1000);
+    assert.equal(q9502.state, 'permanent_error');
+    assert.equal(q9502.attempts, 3);
+    assert.equal(Number(q9502.next_retry_at), 0);
+    const runRetryRow = dbRetry.prepare('SELECT status, games_imported, games_errored FROM hist_collection_runs').all()[0];
+    assert.equal(runRetryRow.status, 'completed');
+    assert.equal(runRetryRow.games_imported, 1);
+    assert.equal(runRetryRow.games_errored, 2);
+    dbRetry.close();
+  });
+
+  await test('Daily mode: dry-run performs zero D1 reads/writes while running 2027 discovery, and workflow remains disabled', async () => {
+    let d1Called = false;
+    const noD1: D1Client = {
+      async query() {
+        d1Called = true;
+        throw new Error('D1 must not be queried or written during daily dry-run');
+      },
+    };
+    const fetchDry = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResponse([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('seasontype=2')) {
+        return jsonResponse(
+          makeTeamScheduleResponse({
+            requestedYear: 2027,
+            requestedType: 2,
+            events: [{ id: '9601', date: '2026-12-22T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' }],
+          })
+        );
+      }
+      return jsonResponse(makeTeamScheduleResponse({ requestedYear: null, requestedType: null, events: [] }));
+    }) as typeof fetch;
+
+    const dryRes = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: '',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: '',
+        maxGames: 50,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: true,
+      },
+      { fetchImpl: fetchDry, d1Client: noD1, sleepImpl: async () => {}, log: () => {} }
+    );
+    assert.equal(d1Called, false);
+    assert.equal(dryRes.status, 'completed');
+    assert.equal(dryRes.dbMode, 'daily');
+    assert.equal(dryRes.discovery!.seasonsRequested.length, 1);
+    assert.equal(dryRes.discovery!.seasonsRequested[0], 2027);
+    assert.equal(dryRes.discovery!.uniqueEventsDiscovered, 1);
+    assert.equal(dryRes.discovery!.eventsQueued, 0);
+    assert.equal(dryRes.totalRowsWrittenActual, 0);
+    assert.ok(dryRes.warnings.includes('dry_run_queue_reads_skipped'));
+
+    // Verify disabled workflow template stays unscheduled and .github/workflows/history-import.yml was not activated
+    const disabledWorkflow = fs.readFileSync(
+      path.resolve('history/github-actions/history-import.workflow.yml.disabled'),
+      'utf-8'
+    );
+    assert.ok(disabledWorkflow.includes('- daily'));
+    assert.ok(disabledWorkflow.includes('default: "5000"'));
+    assert.ok(disabledWorkflow.includes('# schedule:'));
+    assert.ok(!/^\s*schedule:/m.test(disabledWorkflow), 'Disabled workflow schedule must remain commented out');
+    const activeWorkflowPath = path.resolve('.github/workflows/history-import.yml');
+    if (fs.existsSync(activeWorkflowPath)) {
+      const existingWorkflow = fs.readFileSync(activeWorkflowPath, 'utf-8');
+      assert.ok(!/^\s*schedule:/m.test(existingWorkflow), 'Existing workflow must not have an active schedule trigger');
+      assert.ok(!existingWorkflow.includes('- daily'), 'Existing workflow should remain untouched until user activates daily');
+    }
   });
 
   console.log(`\nALL ${passed} HISTORY IMPORT OFFLINE TESTS PASSED`);

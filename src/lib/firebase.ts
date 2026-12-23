@@ -51,7 +51,7 @@ export const db = (() => {
   try {
     return initializeFirestore(
       app,
-      { experimentalForceLongPolling: true },
+      { experimentalAutoDetectLongPolling: true },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
@@ -165,7 +165,13 @@ async function testConnection() {
     }
   }
 }
-void testConnection();
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 500);
+} else {
+  void testConnection();
+}
 
 export interface UserProfileSettings {
   displayName?: string;
@@ -372,6 +378,12 @@ export async function ensureUserProfile(
       });
     }
   } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (code === 'unavailable' || msg.includes('the client is offline')) {
+      console.warn('Firestore profile check deferred while client is offline.');
+      return;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

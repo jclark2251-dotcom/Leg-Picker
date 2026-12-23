@@ -17,21 +17,26 @@
 name: Historical NBA Import (leg-picker-history)
 
 on:
+  # Future daily automation (COMMENTED OUT — keep disabled until explicitly approved
+  # and copied to .github/workflows/history-import.yml):
+  # schedule:
+  #   - cron: "15 11 * * *" # Daily at 11:15 UTC (post-US games); invoke --mode=daily --max-games=100 --daily-write-cap=5000 --pacing-ms=1000 --dry-run=false
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode (test_sample maps to DB mode 'recheck')"
+        description: "Run mode ('daily' discovers 2027, imports 2027 first, retries, then backfills 2022-2026; 'test_sample' maps to DB mode 'recheck')"
         required: true
         type: choice
         default: test_sample
         options:
           - test_sample
+          - daily
           - discover
           - backfill
           - retry
           - recheck
       season_year:
-        description: "Optional single season end year (2022=2021-22 .. 2026=2025-26, ignored in test_sample)"
+        description: "Optional season end year (2022..2026 historical, 2027 current; defaults to 2027 in daily, ignored in test_sample)"
         required: false
         type: string
         default: ""
@@ -41,12 +46,12 @@ on:
         type: string
         default: ""
       max_games:
-        description: "Max games to process (hard cap 15 in test_sample)"
+        description: "Max games to process (hard cap 15 in test_sample; in daily covers 2027 + retries + historical backfill)"
         required: true
         type: string
         default: "15"
       daily_write_cap:
-        description: "Hard cap on actual D1 meta.rows_written per UTC day (max 5000 in test_sample, 45000 otherwise)"
+        description: "Hard cap on actual D1 meta.rows_written per UTC day (5000 default for daily/test_sample, max 45000)"
         required: true
         type: string
         default: "5000"
