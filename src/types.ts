@@ -741,4 +741,123 @@ export interface HistoryPlayerGamesResponse {
   hasMore: boolean;
 }
 
+export interface HistoryTeamOption {
+  teamId: string;
+  abbr: string;
+  displayName: string;
+}
+
+export interface HistoryGameListItem {
+  eventId: string;
+  gameDateUtc: string;
+  gameDate: string;
+  seasonYear: number;
+  seasonLabel: string;
+  seasonType: 2 | 3 | 5;
+  isCupFinal: boolean;
+  homeTeamId: string;
+  homeTeamAbbr: string | null;
+  homeTeamName: string | null;
+  awayTeamId: string;
+  awayTeamAbbr: string | null;
+  awayTeamName: string | null;
+  homeScore: number | null;
+  awayScore: number | null;
+  winnerTeamId: string | null;
+  statusName: string;
+  statusState: string;
+  completed: boolean;
+  gameNote: string | null;
+  seriesDesc: string | null;
+}
+
+export interface HistoryGamesListResponse {
+  items: HistoryGameListItem[];
+  page: number;
+  pageSize: number;
+  total: number;
+  hasMore: boolean;
+  filters: {
+    seasons: Array<{ seasonYear: number; seasonLabel: string }>;
+    teams: HistoryTeamOption[];
+  };
+}
+
+export interface HistoryGameTeamStats {
+  teamId: string;
+  teamAbbr: string | null;
+  teamName: string | null;
+  isHome: boolean;
+  pointsFor: number | null;
+  pointsAgainst: number | null;
+  fgm: number | null;
+  fga: number | null;
+  fgPct: number | null;
+  tpm: number | null;
+  tpa: number | null;
+  tpPct: number | null;
+  ftm: number | null;
+  fta: number | null;
+  ftPct: number | null;
+  reb: number | null;
+  oreb: number | null;
+  dreb: number | null;
+  ast: number | null;
+  stl: number | null;
+  blk: number | null;
+  playerTurnovers: number | null;
+  teamTurnovers: number | null;
+  totalTurnovers: number | null;
+  fouls: number | null;
+  technicalFouls: number | null;
+  totalTechnicalFouls: number | null;
+  flagrantFouls: number | null;
+  turnoverPoints: number | null;
+  fastBreakPoints: number | null;
+  pointsInPaint: number | null;
+  largestLead: number | null;
+}
+
+export interface HistoryGamePlayerBoxRow {
+  playerId: string;
+  fullName: string;
+  position: string | null;
+  teamId: string;
+  isHome: boolean;
+  playerStatus: 'played' | 'dnp' | 'unknown';
+  didNotPlay: boolean | null;
+  starter: boolean | null;
+  ejected: boolean | null;
+  rawReason: string | null;
+  minRaw: string | null;
+  statsComplete: boolean;
+  valuesComplete: boolean;
+  min: number | null;
+  pts: number | null;
+  reb: number | null;
+  ast: number | null;
+  stl: number | null;
+  blk: number | null;
+  fgm: number | null;
+  fga: number | null;
+  tpm: number | null;
+  tpa: number | null;
+  ftm: number | null;
+  fta: number | null;
+  plusMinus: number | null;
+}
+
+export interface HistoryGameDetailResponse {
+  game: HistoryGameListItem;
+  teamStats: {
+    away: HistoryGameTeamStats | null;
+    home: HistoryGameTeamStats | null;
+  };
+  players: {
+    away: HistoryGamePlayerBoxRow[];
+    home: HistoryGamePlayerBoxRow[];
+  };
+}
+
+
 

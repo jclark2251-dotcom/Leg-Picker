@@ -1,5 +1,10 @@
 import type {
   HistoryCollectionRunSummary,
+  HistoryGameDetailResponse,
+  HistoryGameListItem,
+  HistoryGamePlayerBoxRow,
+  HistoryGameTeamStats,
+  HistoryGamesListResponse,
   HistoryOverviewResponse,
   HistoryPlayerGameLogItem,
   HistoryPlayerGamesResponse,
@@ -9,15 +14,20 @@ import type {
   HistoryPlayerSeasonOption,
   HistoryPlayerSort,
   HistorySeasonProgress,
+  HistoryTeamOption,
 } from '../src/types';
 import { getExpectedFirebaseProjectId, verifyFirebaseIdToken } from './firestore';
 import type { WorkerD1Database, WorkerEnv } from './types';
 
 export const PLAYER_ID_RE = /^\d{1,20}$/;
+export const EVENT_ID_RE = /^\d{1,20}$/;
+export const TEAM_ID_RE = /^\d{1,20}$/;
 export const MAX_PLAYER_LIST_PAGE_SIZE = 50;
 export const DEFAULT_PLAYER_LIST_PAGE_SIZE = 24;
 export const MAX_PLAYER_GAMELOG_PAGE_SIZE = 50;
 export const DEFAULT_PLAYER_GAMELOG_PAGE_SIZE = 20;
+export const MAX_GAMES_LIST_PAGE_SIZE = 50;
+export const DEFAULT_GAMES_LIST_PAGE_SIZE = 20;
 export const MAX_PAGE_NUMBER = 10000;
 const MAX_SEARCH_QUERY_LENGTH = 64;
 
@@ -113,6 +123,35 @@ export function parseSeasonYearParam(raw: string | null): number | null | undefi
   const yr = Number(raw);
   if (!Number.isSafeInteger(yr) || yr < 2000 || yr > 2100) return undefined;
   return yr;
+}
+
+export function parseSeasonTypeParam(raw: string | null): 2 | 3 | 5 | null | undefined {
+  if (raw === null || raw === '' || raw === 'all') return null;
+  if (raw === '2') return 2;
+  if (raw === '3') return 3;
+  if (raw === '5') return 5;
+  return undefined;
+}
+
+export function parseTeamIdParam(raw: string | null): string | null | undefined {
+  if (raw === null || raw === '' || raw === 'all') return null;
+  const trimmed = raw.trim();
+  return TEAM_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function parseDateParam(raw: string | null): string | null | undefined {
+  if (raw === null || raw === '') return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return undefined;
+  const [y, m, d] = raw.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== m ||
+    dt.getUTCDate() !== d
+  ) {
+    return undefined;
+  }
+  return raw;
 }
 
 function escapeSqlLikePattern(value: string): string {
@@ -886,13 +925,409 @@ export async function getHistoryPlayerGames(
   };
 }
 
-function decodePlayerIdSegment(rawSegment: string): string | null {
+function mapGameListRow(row: Record<string, unknown>): HistoryGameListItem {
+  const sy = toInt(row.season_year);
+  const rawType = toInt(row.season_type);
+  const seasonType: 2 | 3 | 5 = rawType === 3 ? 3 : rawType === 5 ? 5 : 2;
+  const gameDateUtc = String(row.game_date_utc || '');
+  const gameDate = toNullableString(row.game_day_us) || gameDateUtc.slice(0, 10);
+
+  return {
+    eventId: String(row.event_id || ''),
+    gameDateUtc,
+    gameDate,
+    seasonYear: sy,
+    seasonLabel: formatSeasonLabel(sy),
+    seasonType,
+    isCupFinal: Number(row.is_cup_final) === 1,
+    homeTeamId: String(row.home_team_id || ''),
+    homeTeamAbbr: toNullableString(row.home_team_abbr),
+    homeTeamName: toNullableString(row.home_team_name),
+    awayTeamId: String(row.away_team_id || ''),
+    awayTeamAbbr: toNullableString(row.away_team_abbr),
+    awayTeamName: toNullableString(row.away_team_name),
+    homeScore: toNullableInt(row.home_score),
+    awayScore: toNullableInt(row.away_score),
+    winnerTeamId: toNullableString(row.winner_team_id),
+    statusName: String(row.status_name || ''),
+    statusState: String(row.status_state || ''),
+    completed: Number(row.completed) === 1,
+    gameNote: toNullableString(row.game_note),
+    seriesDesc: toNullableString(row.series_desc),
+  };
+}
+
+function mapTeamStatsRow(row: Record<string, unknown> | undefined): HistoryGameTeamStats | null {
+  if (!row || typeof row.team_id !== 'string') return null;
+  return {
+    teamId: row.team_id,
+    teamAbbr: toNullableString(row.team_abbr),
+    teamName: toNullableString(row.team_name),
+    isHome: Number(row.is_home) === 1,
+    pointsFor: toNullableInt(row.points_for),
+    pointsAgainst: toNullableInt(row.points_against),
+    fgm: toNullableInt(row.fgm),
+    fga: toNullableInt(row.fga),
+    fgPct: toNullableFloat1(row.fg_pct),
+    tpm: toNullableInt(row.tpm),
+    tpa: toNullableInt(row.tpa),
+    tpPct: toNullableFloat1(row.tp_pct),
+    ftm: toNullableInt(row.ftm),
+    fta: toNullableInt(row.fta),
+    ftPct: toNullableFloat1(row.ft_pct),
+    reb: toNullableInt(row.reb),
+    oreb: toNullableInt(row.oreb),
+    dreb: toNullableInt(row.dreb),
+    ast: toNullableInt(row.ast),
+    stl: toNullableInt(row.stl),
+    blk: toNullableInt(row.blk),
+    playerTurnovers: toNullableInt(row.player_turnovers),
+    teamTurnovers: toNullableInt(row.team_turnovers),
+    totalTurnovers: toNullableInt(row.total_turnovers),
+    fouls: toNullableInt(row.fouls),
+    technicalFouls: toNullableInt(row.technical_fouls),
+    totalTechnicalFouls: toNullableInt(row.total_technical_fouls),
+    flagrantFouls: toNullableInt(row.flagrant_fouls),
+    turnoverPoints: toNullableInt(row.turnover_points),
+    fastBreakPoints: toNullableInt(row.fast_break_points),
+    pointsInPaint: toNullableInt(row.points_in_paint),
+    largestLead: toNullableInt(row.largest_lead),
+  };
+}
+
+export async function getHistoryGames(
+  historyDb: WorkerD1Database,
+  options: {
+    seasonYear: number | null;
+    seasonType: 2 | 3 | 5 | null;
+    teamId: string | null;
+    dateFrom: string | null;
+    dateTo: string | null;
+    page: number;
+    pageSize: number;
+  }
+): Promise<HistoryGamesListResponse> {
+  const { seasonYear, seasonType, teamId, dateFrom, dateTo, page, pageSize } = options;
+  const offset = (page - 1) * pageSize;
+
+  const countStmt = historyDb
+    .prepare(
+      `SELECT COUNT(*) AS total_games
+      FROM hist_games g
+      WHERE (?1 IS NULL OR g.season_year = ?1)
+        AND (?2 IS NULL OR g.season_type = ?2)
+        AND (?3 IS NULL OR g.home_team_id = ?3 OR g.away_team_id = ?3)
+        AND (?4 IS NULL OR g.game_day_us >= ?4)
+        AND (?5 IS NULL OR g.game_day_us <= ?5)`
+    )
+    .bind(seasonYear, seasonType, teamId, dateFrom, dateTo);
+
+  const listStmt = historyDb
+    .prepare(
+      `SELECT
+        g.event_id,
+        g.game_date_utc,
+        g.game_day_us,
+        g.season_year,
+        g.season_type,
+        g.is_cup_final,
+        g.home_team_id,
+        ht.abbr AS home_team_abbr,
+        ht.display_name AS home_team_name,
+        g.away_team_id,
+        at.abbr AS away_team_abbr,
+        at.display_name AS away_team_name,
+        g.home_score,
+        g.away_score,
+        g.winner_team_id,
+        g.status_name,
+        g.status_state,
+        g.completed,
+        g.game_note,
+        g.series_desc
+      FROM hist_games g
+      LEFT JOIN hist_teams ht ON ht.team_id = g.home_team_id
+      LEFT JOIN hist_teams at ON at.team_id = g.away_team_id
+      WHERE (?1 IS NULL OR g.season_year = ?1)
+        AND (?2 IS NULL OR g.season_type = ?2)
+        AND (?3 IS NULL OR g.home_team_id = ?3 OR g.away_team_id = ?3)
+        AND (?4 IS NULL OR g.game_day_us >= ?4)
+        AND (?5 IS NULL OR g.game_day_us <= ?5)
+      ORDER BY g.game_date_utc DESC, g.event_id DESC
+      LIMIT ?6 OFFSET ?7`
+    )
+    .bind(seasonYear, seasonType, teamId, dateFrom, dateTo, pageSize, offset);
+
+  const seasonsStmt = historyDb.prepare(
+    `SELECT DISTINCT season_year
+    FROM hist_games
+    ORDER BY season_year DESC`
+  );
+
+  const teamsStmt = historyDb.prepare(
+    `SELECT
+      t.team_id,
+      t.abbr,
+      t.display_name
+    FROM hist_teams t
+    WHERE EXISTS (
+      SELECT 1
+      FROM hist_games g
+      WHERE g.home_team_id = t.team_id OR g.away_team_id = t.team_id
+    )
+    ORDER BY t.abbr COLLATE NOCASE ASC, t.team_id ASC`
+  );
+
+  const [countRes, listRes, seasonsRes, teamsRes] = await historyDb.batch([
+    countStmt,
+    listStmt,
+    seasonsStmt,
+    teamsStmt,
+  ]);
+
+  const total = toInt(countRes?.results?.[0]?.total_games);
+  const items = (listRes?.results || []).map(mapGameListRow);
+
+  const seasons = (seasonsRes?.results || [])
+    .map((row) => toNullableInt(row.season_year))
+    .filter((yr): yr is number => yr !== null)
+    .map((yr) => ({ seasonYear: yr, seasonLabel: formatSeasonLabel(yr) }));
+
+  const teams: HistoryTeamOption[] = (teamsRes?.results || [])
+    .filter((row) => typeof row.team_id === 'string')
+    .map((row) => ({
+      teamId: String(row.team_id),
+      abbr: String(row.abbr || row.team_id),
+      displayName: String(row.display_name || row.abbr || row.team_id),
+    }));
+
+  return {
+    items,
+    page,
+    pageSize,
+    total,
+    hasMore: offset + items.length < total,
+    filters: {
+      seasons,
+      teams,
+    },
+  };
+}
+
+export async function getHistoryGameDetail(
+  historyDb: WorkerD1Database,
+  eventId: string
+): Promise<HistoryGameDetailResponse | null> {
+  const gameStmt = historyDb
+    .prepare(
+      `SELECT
+        g.event_id,
+        g.game_date_utc,
+        g.game_day_us,
+        g.season_year,
+        g.season_type,
+        g.is_cup_final,
+        g.home_team_id,
+        ht.abbr AS home_team_abbr,
+        ht.display_name AS home_team_name,
+        g.away_team_id,
+        at.abbr AS away_team_abbr,
+        at.display_name AS away_team_name,
+        g.home_score,
+        g.away_score,
+        g.winner_team_id,
+        g.status_name,
+        g.status_state,
+        g.completed,
+        g.game_note,
+        g.series_desc
+      FROM hist_games g
+      LEFT JOIN hist_teams ht ON ht.team_id = g.home_team_id
+      LEFT JOIN hist_teams at ON at.team_id = g.away_team_id
+      WHERE g.event_id = ?1
+      LIMIT 1`
+    )
+    .bind(eventId);
+
+  const teamStatsStmt = historyDb
+    .prepare(
+      `SELECT
+        tgs.team_id,
+        t.abbr AS team_abbr,
+        t.display_name AS team_name,
+        tgs.is_home,
+        tgs.points_for,
+        tgs.points_against,
+        tgs.fgm,
+        tgs.fga,
+        tgs.fg_pct,
+        tgs.tpm,
+        tgs.tpa,
+        tgs.tp_pct,
+        tgs.ftm,
+        tgs.fta,
+        tgs.ft_pct,
+        tgs.reb,
+        tgs.oreb,
+        tgs.dreb,
+        tgs.ast,
+        tgs.stl,
+        tgs.blk,
+        tgs.player_turnovers,
+        tgs.team_turnovers,
+        tgs.total_turnovers,
+        tgs.fouls,
+        tgs.technical_fouls,
+        tgs.total_technical_fouls,
+        tgs.flagrant_fouls,
+        tgs.turnover_points,
+        tgs.fast_break_points,
+        tgs.points_in_paint,
+        tgs.largest_lead
+      FROM hist_team_game_stats tgs
+      LEFT JOIN hist_teams t ON t.team_id = tgs.team_id
+      WHERE tgs.event_id = ?1
+      ORDER BY tgs.is_home ASC`
+    )
+    .bind(eventId);
+
+  const playerBoxStmt = historyDb
+    .prepare(
+      `SELECT
+        pgs.player_id,
+        COALESCE(p.full_name, pgs.player_id) AS full_name,
+        p.position,
+        pgs.team_id,
+        pgs.is_home,
+        pgs.player_status,
+        pgs.did_not_play,
+        pgs.starter,
+        pgs.ejected,
+        pgs.raw_reason,
+        pgs.min_raw,
+        pgs.stats_complete,
+        pgs.values_complete,
+        pgs.min,
+        pgs.pts,
+        pgs.reb,
+        pgs.ast,
+        pgs.stl,
+        pgs.blk,
+        pgs.fgm,
+        pgs.fga,
+        pgs.tpm,
+        pgs.tpa,
+        pgs.ftm,
+        pgs.fta,
+        pgs.plus_minus
+      FROM hist_player_game_stats pgs
+      LEFT JOIN hist_players p ON p.player_id = pgs.player_id
+      WHERE pgs.event_id = ?1
+      ORDER BY
+        pgs.is_home ASC,
+        CASE
+          WHEN pgs.player_status = 'played' THEN 0
+          WHEN pgs.player_status = 'unknown' THEN 1
+          ELSE 2
+        END ASC,
+        COALESCE(pgs.starter, 0) DESC,
+        COALESCE(pgs.min, -1) DESC,
+        COALESCE(pgs.pts, -1) DESC,
+        COALESCE(p.full_name, pgs.player_id) COLLATE NOCASE ASC,
+        pgs.player_id ASC`
+    )
+    .bind(eventId);
+
+  const [gameRes, teamStatsRes, playerBoxRes] = await historyDb.batch([
+    gameStmt,
+    teamStatsStmt,
+    playerBoxStmt,
+  ]);
+
+  const gameRow = gameRes?.results?.[0];
+  if (!gameRow || typeof gameRow.event_id !== 'string') {
+    return null;
+  }
+
+  const game = mapGameListRow(gameRow);
+
+  const teamRows = (teamStatsRes?.results || [])
+    .map(mapTeamStatsRow)
+    .filter((t): t is HistoryGameTeamStats => t !== null);
+
+  const awayTeamStats =
+    teamRows.find((t) => !t.isHome || t.teamId === game.awayTeamId) ?? null;
+  const homeTeamStats =
+    teamRows.find((t) => t.isHome || t.teamId === game.homeTeamId) ?? null;
+
+  const awayPlayers: HistoryGamePlayerBoxRow[] = [];
+  const homePlayers: HistoryGamePlayerBoxRow[] = [];
+
+  for (const row of playerBoxRes?.results || []) {
+    const rawStatus = String(row.player_status || '');
+    const playerStatus: 'played' | 'dnp' | 'unknown' =
+      rawStatus === 'played' ? 'played' : rawStatus === 'dnp' ? 'dnp' : 'unknown';
+    const isHome = Number(row.is_home) === 1;
+    const item: HistoryGamePlayerBoxRow = {
+      playerId: String(row.player_id || ''),
+      fullName: String(row.full_name || row.player_id || ''),
+      position: toNullableString(row.position),
+      teamId: String(row.team_id || ''),
+      isHome,
+      playerStatus,
+      didNotPlay: toNullableBool(row.did_not_play),
+      starter: toNullableBool(row.starter),
+      ejected: toNullableBool(row.ejected),
+      rawReason: toNullableString(row.raw_reason),
+      minRaw: toNullableString(row.min_raw),
+      statsComplete: Number(row.stats_complete) === 1,
+      valuesComplete: Number(row.values_complete) === 1,
+      min: toNullableFloat1(row.min),
+      pts: toNullableInt(row.pts),
+      reb: toNullableInt(row.reb),
+      ast: toNullableInt(row.ast),
+      stl: toNullableInt(row.stl),
+      blk: toNullableInt(row.blk),
+      fgm: toNullableInt(row.fgm),
+      fga: toNullableInt(row.fga),
+      tpm: toNullableInt(row.tpm),
+      tpa: toNullableInt(row.tpa),
+      ftm: toNullableInt(row.ftm),
+      fta: toNullableInt(row.fta),
+      plusMinus: toNullableInt(row.plus_minus),
+    };
+    if (isHome) homePlayers.push(item);
+    else awayPlayers.push(item);
+  }
+
+  return {
+    game,
+    teamStats: {
+      away: awayTeamStats,
+      home: homeTeamStats,
+    },
+    players: {
+      away: awayPlayers,
+      home: homePlayers,
+    },
+  };
+}
+
+function decodeNumericIdSegment(rawSegment: string, pattern: RegExp): string | null {
   try {
     const decoded = decodeURIComponent(rawSegment).trim();
-    return PLAYER_ID_RE.test(decoded) ? decoded : null;
+    return pattern.test(decoded) ? decoded : null;
   } catch {
     return null;
   }
+}
+
+function decodePlayerIdSegment(rawSegment: string): string | null {
+  return decodeNumericIdSegment(rawSegment, PLAYER_ID_RE);
+}
+
+function decodeEventIdSegment(rawSegment: string): string | null {
+  return decodeNumericIdSegment(rawSegment, EVENT_ID_RE);
 }
 
 export interface HistoryHandlerDeps {
@@ -1117,9 +1552,106 @@ export async function handleHistoryApiRequest(
     }
   }
 
+  if (url.pathname === '/api/history/games') {
+    const seasonYear = parseSeasonYearParam(url.searchParams.get('seasonYear'));
+    const seasonType = parseSeasonTypeParam(url.searchParams.get('seasonType'));
+    const teamId = parseTeamIdParam(url.searchParams.get('teamId'));
+    const dateFrom = parseDateParam(url.searchParams.get('dateFrom'));
+    const dateTo = parseDateParam(url.searchParams.get('dateTo'));
+    const page = parsePositiveIntParam(url.searchParams.get('page'), 1, MAX_PAGE_NUMBER);
+    const pageSize = parsePositiveIntParam(
+      url.searchParams.get('pageSize'),
+      DEFAULT_GAMES_LIST_PAGE_SIZE,
+      MAX_GAMES_LIST_PAGE_SIZE
+    );
+    if (
+      seasonYear === undefined ||
+      seasonType === undefined ||
+      teamId === undefined ||
+      dateFrom === undefined ||
+      dateTo === undefined ||
+      (dateFrom && dateTo && dateFrom > dateTo) ||
+      page === null ||
+      pageSize === null
+    ) {
+      return historyJsonResponse(
+        {
+          error: 'Invalid game listing query parameters.',
+          code: 'invalid_query',
+        },
+        400
+      );
+    }
+
+    if (!env.HISTORY_DB) return historyDbUnavailableResponse();
+    try {
+      const games = await getHistoryGames(env.HISTORY_DB, {
+        seasonYear,
+        seasonType,
+        teamId,
+        dateFrom,
+        dateTo,
+        page,
+        pageSize,
+      });
+      return historyJsonResponse(games, 200);
+    } catch (err) {
+      console.error(
+        'Failed to query historical games:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return historyJsonResponse(
+        {
+          error: 'Failed to load historical games from HISTORY_DB.',
+          code: 'history_query_failed',
+        },
+        500
+      );
+    }
+  }
+
+  if (url.pathname.startsWith('/api/history/games/')) {
+    const rest = url.pathname.slice('/api/history/games/'.length);
+    const segments = rest.split('/');
+    if (segments.length === 1 && segments[0]) {
+      const eventId = decodeEventIdSegment(segments[0]);
+      if (!eventId) {
+        return historyJsonResponse(
+          { error: 'Invalid game event ID.', code: 'invalid_event_id' },
+          400
+        );
+      }
+
+      if (!env.HISTORY_DB) return historyDbUnavailableResponse();
+      try {
+        const detail = await getHistoryGameDetail(env.HISTORY_DB, eventId);
+        if (!detail) {
+          return historyJsonResponse(
+            { error: 'Game not found in historical archive.', code: 'game_not_found' },
+            404
+          );
+        }
+        return historyJsonResponse(detail, 200);
+      } catch (err) {
+        console.error(
+          'Failed to query historical game details:',
+          err instanceof Error ? err.message : String(err)
+        );
+        return historyJsonResponse(
+          {
+            error: 'Failed to load game details from HISTORY_DB.',
+            code: 'history_query_failed',
+          },
+          500
+        );
+      }
+    }
+  }
+
   return historyJsonResponse(
     { error: 'Historical API route not found', code: 'not_found' },
     404
   );
 }
+
 

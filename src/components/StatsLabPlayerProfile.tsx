@@ -21,6 +21,7 @@ interface StatsLabPlayerProfileProps {
   playerId: string;
   isDark: boolean;
   photosOn: boolean;
+  backLabel?: string;
   onBack: () => void;
 }
 
@@ -73,6 +74,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
   playerId,
   isDark,
   photosOn,
+  backLabel = 'Back to Players',
   onBack,
 }) => {
   const [selectedSeasonYear, setSelectedSeasonYear] = useState<number | null>(null);
@@ -191,7 +193,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
           className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] text-sm font-bold text-slate-800 dark:text-slate-100 inline-flex items-center gap-2 active:scale-[0.98] transition-transform whitespace-nowrap"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Back to Players</span>
+          <span>{backLabel}</span>
         </button>
       </div>
 

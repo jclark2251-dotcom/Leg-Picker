@@ -9,11 +9,14 @@ import {
 } from 'lucide-react';
 import type {
   HistoryCollectionRunSummary,
+  HistoryGameListItem,
   HistoryOverviewResponse,
   HistoryPlayerListItem,
   HistoryPlayerSort,
+  HistoryTeamOption,
 } from '../types';
 import {
+  fetchHistoryGames,
   fetchHistoryOverview,
   fetchHistoryPlayers,
   HistoryApiError,
@@ -21,6 +24,8 @@ import {
 } from '../lib/historyApi';
 import { StatsLabPlayerExplorer } from '../components/StatsLabPlayerExplorer';
 import { StatsLabPlayerProfile } from '../components/StatsLabPlayerProfile';
+import { StatsLabGameExplorer } from '../components/StatsLabGameExplorer';
+import { StatsLabGameDetail } from '../components/StatsLabGameDetail';
 
 interface StatsLabScreenProps {
   user: User | null;
@@ -28,6 +33,8 @@ interface StatsLabScreenProps {
   photosOn?: boolean;
   selectedPlayerId?: string | null;
   onSelectPlayer?: (playerId: string | null) => void;
+  selectedGameId?: string | null;
+  onSelectGame?: (eventId: string | null) => void;
   onOpenAuth: () => void;
   onToast?: (msg: string) => void;
 }
@@ -96,6 +103,7 @@ function formatRunStatus(status: HistoryCollectionRunSummary['status']): {
 }
 
 const PLAYER_LIST_PAGE_SIZE = 24;
+const GAME_LIST_PAGE_SIZE = 20;
 
 export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   user,
@@ -103,6 +111,8 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   photosOn = true,
   selectedPlayerId: controlledPlayerId,
   onSelectPlayer,
+  selectedGameId: controlledGameId,
+  onSelectGame,
   onOpenAuth,
   onToast,
 }) => {
@@ -110,6 +120,7 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<HistoryApiError | null>(null);
+  const [explorerSection, setExplorerSection] = useState<'players' | 'games'>('players');
 
   // Player Explorer state (lifted here so navigating back from Profile preserves search/sort/page)
   const [internalPlayerId, setInternalPlayerId] = useState<string | null>(null);
@@ -123,6 +134,18 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     [onSelectPlayer]
   );
 
+  // Game Explorer state (lifted here so navigating back from Detail preserves filters/page)
+  const [internalGameId, setInternalGameId] = useState<string | null>(null);
+  const activeGameId =
+    controlledGameId !== undefined ? controlledGameId : internalGameId;
+  const setActiveGameId = useCallback(
+    (nextId: string | null) => {
+      if (onSelectGame) onSelectGame(nextId);
+      else setInternalGameId(nextId);
+    },
+    [onSelectGame]
+  );
+
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedQuery, setAppliedQuery] = useState<string>('');
   const [sort, setSort] = useState<HistoryPlayerSort>('recent');
@@ -134,6 +157,26 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   const [playersLoadingMore, setPlayersLoadingMore] = useState<boolean>(false);
   const [playersError, setPlayersError] = useState<HistoryApiError | null>(null);
   const playersRequestSeqRef = useRef<number>(0);
+
+  const [gameSeasonYear, setGameSeasonYear] = useState<number | null>(null);
+  const [gameSeasonType, setGameSeasonType] = useState<2 | 3 | 5 | null>(null);
+  const [gameTeamId, setGameTeamId] = useState<string | null>(null);
+  const [gameDateFrom, setGameDateFrom] = useState<string>('');
+  const [gameDateTo, setGameDateTo] = useState<string>('');
+  const [availableGameSeasons, setAvailableGameSeasons] = useState<
+    Array<{ seasonYear: number; seasonLabel: string }>
+  >([]);
+  const [availableGameTeams, setAvailableGameTeams] = useState<HistoryTeamOption[]>([]);
+  const [games, setGames] = useState<HistoryGameListItem[]>([]);
+  const [gamesTotal, setGamesTotal] = useState<number>(0);
+  const [gamesPage, setGamesPage] = useState<number>(1);
+  const [gamesHasMore, setGamesHasMore] = useState<boolean>(false);
+  const [gamesLoading, setGamesLoading] = useState<boolean>(false);
+  const [gamesLoadingMore, setGamesLoadingMore] = useState<boolean>(false);
+  const [gamesError, setGamesError] = useState<HistoryApiError | null>(null);
+  const gamesRequestSeqRef = useRef<number>(0);
+
+  const dateRangeInvalid = Boolean(gameDateFrom && gameDateTo && gameDateFrom > gameDateTo);
 
   // Debounce search input -> appliedQuery
   useEffect(() => {
@@ -255,6 +298,91 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     [user, onToast]
   );
 
+  const loadGamesList = useCallback(
+    async (
+      opts: {
+        seasonYear: number | null;
+        seasonType: 2 | 3 | 5 | null;
+        teamId: string | null;
+        dateFrom: string;
+        dateTo: string;
+        page: number;
+        append: boolean;
+      },
+      signal?: AbortSignal
+    ) => {
+      if (!user || user.emailVerified === false) {
+        setGames([]);
+        setGamesTotal(0);
+        setGamesHasMore(false);
+        setGamesError(null);
+        setGamesLoading(false);
+        setGamesLoadingMore(false);
+        return;
+      }
+      if (opts.dateFrom && opts.dateTo && opts.dateFrom > opts.dateTo) {
+        setGamesLoading(false);
+        setGamesLoadingMore(false);
+        setGamesError(null);
+        return;
+      }
+
+      const seq = ++gamesRequestSeqRef.current;
+      if (opts.append) setGamesLoadingMore(true);
+      else setGamesLoading(true);
+      setGamesError(null);
+
+      try {
+        const res = await fetchHistoryGames(
+          {
+            seasonYear: opts.seasonYear,
+            seasonType: opts.seasonType,
+            teamId: opts.teamId,
+            dateFrom: opts.dateFrom || null,
+            dateTo: opts.dateTo || null,
+            page: opts.page,
+            pageSize: GAME_LIST_PAGE_SIZE,
+          },
+          { signal }
+        );
+        if (gamesRequestSeqRef.current !== seq) return;
+        setGames((prev) => {
+          if (!opts.append) return res.items;
+          const seen = new Set(prev.map((g) => g.eventId));
+          const merged = [...prev];
+          for (const item of res.items) {
+            if (!seen.has(item.eventId)) merged.push(item);
+          }
+          return merged;
+        });
+        setGamesTotal(res.total);
+        setGamesPage(res.page);
+        setGamesHasMore(res.hasMore);
+        setAvailableGameSeasons(res.filters.seasons);
+        setAvailableGameTeams(res.filters.teams);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (gamesRequestSeqRef.current !== seq) return;
+        const apiErr =
+          err instanceof HistoryApiError
+            ? err
+            : new HistoryApiError(
+                'Could not load historical games.',
+                'error',
+                null,
+                'unknown_error'
+              );
+        setGamesError(apiErr);
+      } finally {
+        if (gamesRequestSeqRef.current === seq) {
+          setGamesLoading(false);
+          setGamesLoadingMore(false);
+        }
+      }
+    },
+    [user]
+  );
+
   useEffect(() => {
     const controller = new AbortController();
     void loadOverview(false, controller.signal);
@@ -270,15 +398,54 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     return () => controller.abort();
   }, [appliedQuery, sort, loadPlayers]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadGamesList(
+      {
+        seasonYear: gameSeasonYear,
+        seasonType: gameSeasonType,
+        teamId: gameTeamId,
+        dateFrom: gameDateFrom,
+        dateTo: gameDateTo,
+        page: 1,
+        append: false,
+      },
+      controller.signal
+    );
+    return () => controller.abort();
+  }, [gameSeasonYear, gameSeasonType, gameTeamId, gameDateFrom, gameDateTo, loadGamesList]);
+
   const handleSelectPlayer = (playerId: string) => {
     setActivePlayerId(playerId);
     window.scrollTo({ top: 0 });
   };
 
-  const handleBackToPlayers = () => {
+  const handleSelectGame = (eventId: string) => {
     setActivePlayerId(null);
+    setActiveGameId(eventId);
+    window.scrollTo({ top: 0 });
+  };
+
+  const handleBackFromProfile = () => {
+    const returningToGame = activeGameId !== null;
+    setActivePlayerId(null);
+    if (returningToGame) {
+      window.scrollTo({ top: 0 });
+      return;
+    }
     window.setTimeout(() => {
       const el = document.getElementById('stats-lab-players');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 30);
+  };
+
+  const handleBackFromGameDetail = () => {
+    setActiveGameId(null);
+    setExplorerSection('games');
+    window.setTimeout(() => {
+      const el = document.getElementById('stats-lab-games');
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -415,7 +582,20 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
         playerId={activePlayerId}
         isDark={isDark}
         photosOn={photosOn}
-        onBack={handleBackToPlayers}
+        backLabel={activeGameId !== null ? 'Back to Game' : 'Back to Players'}
+        onBack={handleBackFromProfile}
+      />
+    );
+  }
+
+  if (activeGameId !== null) {
+    return (
+      <StatsLabGameDetail
+        eventId={activeGameId}
+        isDark={isDark}
+        photosOn={photosOn}
+        onBack={handleBackFromGameDetail}
+        onSelectPlayer={handleSelectPlayer}
       />
     );
   }
@@ -451,6 +631,15 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
           onClick={() => {
             void loadOverview(true);
             void loadPlayers({ query: appliedQuery, sort, page: 1, append: false });
+            void loadGamesList({
+              seasonYear: gameSeasonYear,
+              seasonType: gameSeasonType,
+              teamId: gameTeamId,
+              dateFrom: gameDateFrom,
+              dateTo: gameDateTo,
+              page: 1,
+              append: false,
+            });
           }}
           disabled={refreshing}
           aria-label="Refresh Stats Lab overview"
@@ -820,38 +1009,127 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
         </div>
       </section>
 
-      {/* Player Explorer */}
-      <StatsLabPlayerExplorer
-        items={players}
-        total={playersTotal}
-        hasMore={playersHasMore}
-        loading={playersLoading}
-        loadingMore={playersLoadingMore}
-        error={playersError}
-        searchInput={searchInput}
-        appliedQuery={appliedQuery}
-        sort={sort}
-        isDark={isDark}
-        photosOn={photosOn}
-        onSearchInputChange={setSearchInput}
-        onClearSearch={() => {
-          setSearchInput('');
-          setAppliedQuery('');
-        }}
-        onSortChange={(nextSort) => setSort(nextSort)}
-        onLoadMore={() =>
-          void loadPlayers({
-            query: appliedQuery,
-            sort,
-            page: playersPage + 1,
-            append: true,
-          })
-        }
-        onRetry={() =>
-          void loadPlayers({ query: appliedQuery, sort, page: 1, append: false })
-        }
-        onSelectPlayer={handleSelectPlayer}
-      />
+      {/* Explorer Switcher: Players | Games */}
+      <div
+        className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800"
+        role="tablist"
+        aria-label="Stats Lab explorer sections"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={explorerSection === 'players'}
+          onClick={() => setExplorerSection('players')}
+          className={`min-h-[44px] px-3 rounded-xl text-sm font-bold transition-colors ${
+            explorerSection === 'players'
+              ? 'bg-[#ff5a1f] text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Players
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={explorerSection === 'games'}
+          onClick={() => setExplorerSection('games')}
+          className={`min-h-[44px] px-3 rounded-xl text-sm font-bold transition-colors ${
+            explorerSection === 'games'
+              ? 'bg-[#ff5a1f] text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Games
+        </button>
+      </div>
+
+      {/* Player Explorer or Game Explorer */}
+      {explorerSection === 'players' ? (
+        <StatsLabPlayerExplorer
+          items={players}
+          total={playersTotal}
+          hasMore={playersHasMore}
+          loading={playersLoading}
+          loadingMore={playersLoadingMore}
+          error={playersError}
+          searchInput={searchInput}
+          appliedQuery={appliedQuery}
+          sort={sort}
+          isDark={isDark}
+          photosOn={photosOn}
+          onSearchInputChange={setSearchInput}
+          onClearSearch={() => {
+            setSearchInput('');
+            setAppliedQuery('');
+          }}
+          onSortChange={(nextSort) => setSort(nextSort)}
+          onLoadMore={() =>
+            void loadPlayers({
+              query: appliedQuery,
+              sort,
+              page: playersPage + 1,
+              append: true,
+            })
+          }
+          onRetry={() =>
+            void loadPlayers({ query: appliedQuery, sort, page: 1, append: false })
+          }
+          onSelectPlayer={handleSelectPlayer}
+        />
+      ) : (
+        <StatsLabGameExplorer
+          items={games}
+          total={gamesTotal}
+          hasMore={gamesHasMore}
+          loading={gamesLoading}
+          loadingMore={gamesLoadingMore}
+          error={gamesError}
+          availableSeasons={availableGameSeasons}
+          availableTeams={availableGameTeams}
+          seasonYear={gameSeasonYear}
+          seasonType={gameSeasonType}
+          teamId={gameTeamId}
+          dateFrom={gameDateFrom}
+          dateTo={gameDateTo}
+          dateRangeInvalid={dateRangeInvalid}
+          isDark={isDark}
+          onSeasonYearChange={setGameSeasonYear}
+          onSeasonTypeChange={setGameSeasonType}
+          onTeamIdChange={setGameTeamId}
+          onDateFromChange={setGameDateFrom}
+          onDateToChange={setGameDateTo}
+          onClearFilters={() => {
+            setGameSeasonYear(null);
+            setGameSeasonType(null);
+            setGameTeamId(null);
+            setGameDateFrom('');
+            setGameDateTo('');
+          }}
+          onLoadMore={() =>
+            void loadGamesList({
+              seasonYear: gameSeasonYear,
+              seasonType: gameSeasonType,
+              teamId: gameTeamId,
+              dateFrom: gameDateFrom,
+              dateTo: gameDateTo,
+              page: gamesPage + 1,
+              append: true,
+            })
+          }
+          onRetry={() =>
+            void loadGamesList({
+              seasonYear: gameSeasonYear,
+              seasonType: gameSeasonType,
+              teamId: gameTeamId,
+              dateFrom: gameDateFrom,
+              dateTo: gameDateTo,
+              page: 1,
+              append: false,
+            })
+          }
+          onSelectGame={handleSelectGame}
+        />
+      )}
     </div>
   );
 };

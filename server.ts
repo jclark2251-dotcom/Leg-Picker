@@ -3913,6 +3913,53 @@ async function startServer(): Promise<void> {
     sendHistoryUnavailable(res);
   });
 
+  app.get('/api/history/games', requireAuth, (req: AuthedRequest, res: Response) => {
+    const syRaw = typeof req.query.seasonYear === 'string' ? req.query.seasonYear : '';
+    const stRaw = typeof req.query.seasonType === 'string' ? req.query.seasonType : '';
+    const teamRaw = typeof req.query.teamId === 'string' ? req.query.teamId.trim() : '';
+    const dfRaw = typeof req.query.dateFrom === 'string' ? req.query.dateFrom : '';
+    const dtRaw = typeof req.query.dateTo === 'string' ? req.query.dateTo : '';
+    const pageRaw = typeof req.query.page === 'string' && req.query.page ? req.query.page : '1';
+    const sizeRaw =
+      typeof req.query.pageSize === 'string' && req.query.pageSize ? req.query.pageSize : '20';
+    const page = /^\d+$/.test(pageRaw) ? Number(pageRaw) : NaN;
+    const pageSize = /^\d+$/.test(sizeRaw) ? Number(sizeRaw) : NaN;
+    const validSeasonYear =
+      !syRaw || syRaw === 'all' || (/^\d{4}$/.test(syRaw) && Number(syRaw) >= 2000 && Number(syRaw) <= 2100);
+    const validSeasonType =
+      !stRaw || stRaw === 'all' || stRaw === '2' || stRaw === '3' || stRaw === '5';
+    const validTeamId = !teamRaw || teamRaw === 'all' || /^\d{1,20}$/.test(teamRaw);
+    const validDf = !dfRaw || isValidDay(dfRaw);
+    const validDt = !dtRaw || isValidDay(dtRaw);
+    if (
+      !validSeasonYear ||
+      !validSeasonType ||
+      !validTeamId ||
+      !validDf ||
+      !validDt ||
+      (dfRaw && dtRaw && dfRaw > dtRaw) ||
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      page > 10000 ||
+      !Number.isSafeInteger(pageSize) ||
+      pageSize < 1 ||
+      pageSize > 50
+    ) {
+      res.status(400).json({ error: 'Invalid game listing query parameters.', code: 'invalid_query' });
+      return;
+    }
+    sendHistoryUnavailable(res);
+  });
+
+  app.get('/api/history/games/:eventId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const eventId = String(req.params.eventId || '').trim();
+    if (!/^\d{1,20}$/.test(eventId)) {
+      res.status(400).json({ error: 'Invalid game event ID.', code: 'invalid_event_id' });
+      return;
+    }
+    sendHistoryUnavailable(res);
+  });
+
   app.all('/api/history*', requireAuth, (req: AuthedRequest, res: Response) => {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');

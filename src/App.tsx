@@ -195,6 +195,7 @@ export default function App() {
   const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
   const [statsLabReturnStage, setStatsLabReturnStage] = useState<0 | 4>(0);
   const [statsLabPlayerId, setStatsLabPlayerId] = useState<string | null>(null);
+  const [statsLabGameId, setStatsLabGameId] = useState<string | null>(null);
 
   // Theme
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
@@ -1067,6 +1068,7 @@ export default function App() {
     (fromStage: 0 | 4) => {
       setStatsLabReturnStage(fromStage);
       setStatsLabPlayerId(null);
+      setStatsLabGameId(null);
       navigate(8);
     },
     [navigate]
@@ -2879,7 +2881,9 @@ export default function App() {
         : 'Bets'
       : stage === 8 && statsLabPlayerId !== null
         ? 'Player Profile'
-        : STAGE_TITLES[stage];
+        : stage === 8 && statsLabGameId !== null
+          ? 'Game Details'
+          : STAGE_TITLES[stage];
   const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7 || stage === 8;
 
   if (!authReady) {
@@ -2930,6 +2934,10 @@ export default function App() {
                 onClick={() => {
                   if (stage === 8 && statsLabPlayerId !== null) {
                     setStatsLabPlayerId(null);
+                    return;
+                  }
+                  if (stage === 8 && statsLabGameId !== null) {
+                    setStatsLabGameId(null);
                     return;
                   }
                   navigate(
@@ -3684,6 +3692,8 @@ export default function App() {
             photosOn={photosOnState}
             selectedPlayerId={statsLabPlayerId}
             onSelectPlayer={setStatsLabPlayerId}
+            selectedGameId={statsLabGameId}
+            onSelectGame={setStatsLabGameId}
             onOpenAuth={() => setAuthOpen(true)}
             onToast={showToast}
           />

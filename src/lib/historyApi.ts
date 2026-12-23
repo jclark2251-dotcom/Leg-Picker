@@ -1,4 +1,6 @@
 import type {
+  HistoryGameDetailResponse,
+  HistoryGamesListResponse,
   HistoryOverviewResponse,
   HistoryPlayerGamesResponse,
   HistoryPlayerListResponse,
@@ -71,6 +73,24 @@ function isValidPlayerGamesResponse(raw: unknown): raw is HistoryPlayerGamesResp
   if (typeof raw.playerId !== 'string') return false;
   if (!Array.isArray(raw.items)) return false;
   if (typeof raw.total !== 'number' || typeof raw.page !== 'number') return false;
+  return true;
+}
+
+function isValidGamesListResponse(raw: unknown): raw is HistoryGamesListResponse {
+  if (!isObjectRecord(raw)) return false;
+  if (!Array.isArray(raw.items)) return false;
+  if (typeof raw.total !== 'number' || typeof raw.page !== 'number') return false;
+  if (!isObjectRecord(raw.filters)) return false;
+  if (!Array.isArray(raw.filters.seasons) || !Array.isArray(raw.filters.teams)) return false;
+  return true;
+}
+
+function isValidGameDetailResponse(raw: unknown): raw is HistoryGameDetailResponse {
+  if (!isObjectRecord(raw)) return false;
+  if (!isObjectRecord(raw.game) || typeof raw.game.eventId !== 'string') return false;
+  if (!isObjectRecord(raw.teamStats)) return false;
+  if (!isObjectRecord(raw.players)) return false;
+  if (!Array.isArray(raw.players.away) || !Array.isArray(raw.players.home)) return false;
   return true;
 }
 
@@ -253,6 +273,63 @@ export async function fetchHistoryPlayerGames(
   return fetchHistoryJson(
     qs ? `${base}?${qs}` : base,
     isValidPlayerGamesResponse,
+    opts
+  );
+}
+
+export async function fetchHistoryGames(
+  params?: {
+    seasonYear?: number | null;
+    seasonType?: 2 | 3 | 5 | null;
+    teamId?: string | null;
+    dateFrom?: string | null;
+    dateTo?: string | null;
+    page?: number;
+    pageSize?: number;
+  },
+  opts?: HistoryRequestOptions
+): Promise<HistoryGamesListResponse> {
+  const sp = new URLSearchParams();
+  if (params?.seasonYear !== undefined && params?.seasonYear !== null) {
+    sp.set('seasonYear', String(params.seasonYear));
+  }
+  if (params?.seasonType !== undefined && params?.seasonType !== null) {
+    sp.set('seasonType', String(params.seasonType));
+  }
+  if (params?.teamId && params.teamId.trim()) {
+    sp.set('teamId', params.teamId.trim());
+  }
+  if (params?.dateFrom && params.dateFrom.trim()) {
+    sp.set('dateFrom', params.dateFrom.trim());
+  }
+  if (params?.dateTo && params.dateTo.trim()) {
+    sp.set('dateTo', params.dateTo.trim());
+  }
+  if (params?.page !== undefined) {
+    sp.set('page', String(params.page));
+  }
+  if (params?.pageSize !== undefined) {
+    sp.set('pageSize', String(params.pageSize));
+  }
+  const qs = sp.toString();
+  return fetchHistoryJson(
+    qs ? `/api/history/games?${qs}` : '/api/history/games',
+    isValidGamesListResponse,
+    opts
+  );
+}
+
+export async function fetchHistoryGameDetail(
+  eventId: string,
+  opts?: HistoryRequestOptions
+): Promise<HistoryGameDetailResponse> {
+  const trimmedId = String(eventId || '').trim();
+  if (!/^\d{1,20}$/.test(trimmedId)) {
+    throw new HistoryApiError('Invalid game event ID.', 'error', 400, 'invalid_event_id');
+  }
+  return fetchHistoryJson(
+    `/api/history/games/${encodeURIComponent(trimmedId)}`,
+    isValidGameDetailResponse,
     opts
   );
 }
