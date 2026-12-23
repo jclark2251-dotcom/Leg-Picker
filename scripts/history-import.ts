@@ -64,6 +64,9 @@ export const DEFAULT_MAX_QUEUE_ATTEMPTS = 5;
 export const DEFAULT_DISCOVER_MAX_GAMES = 10_000;
 export const DEFAULT_QUEUE_BATCH_GAMES = 100;
 export const DEFAULT_DAILY_WRITE_CAP = 5_000;
+export const MIN_DISCOVERY_BATCH_HEADROOM =
+  Math.max(USAGE_WRITE_UPPER_BOUND, DISCOVER_BATCH_SIZE * DISCOVER_WRITES_PER_ROW_BOUND) +
+  USAGE_WRITE_UPPER_BOUND * 2;
 
 /**
  * Curated ESPN event IDs verified read-only via ESPN public scoreboard & summary APIs
@@ -1038,6 +1041,7 @@ export function buildQueueUpsertSql(
     lastError: string | null;
     nextRetryAt: number;
     incrementAttempts: boolean;
+    promoteToPermanentAtAttempts?: number | null;
   },
   nowMs: number
 ): { sql: string; params: SqlParam[] } {
@@ -1046,6 +1050,24 @@ export function buildQueueUpsertSql(
       ? input.seasonType
       : null;
   const inc = input.incrementAttempts ? 1 : 0;
+  const promoteMaxAttempts =
+    input.state === 'error' &&
+    input.promoteToPermanentAtAttempts !== undefined &&
+    input.promoteToPermanentAtAttempts !== null
+      ? Math.max(1, Math.floor(input.promoteToPermanentAtAttempts))
+      : null;
+  const exhaustedLastError =
+    promoteMaxAttempts !== null
+      ? input.lastError
+        ? input.lastError.includes('max_attempts_reached')
+          ? input.lastError
+          : `${input.lastError}; max_attempts_reached`
+        : 'max_attempts_reached'
+      : null;
+  const initialExhausted = promoteMaxAttempts !== null && inc >= promoteMaxAttempts;
+  const initialState = initialExhausted ? 'permanent_error' : input.state;
+  const initialLastError = initialExhausted ? exhaustedLastError : input.lastError;
+  const initialNextRetryAt = initialExhausted ? 0 : input.nextRetryAt;
 
   return {
     sql: `
@@ -1063,11 +1085,23 @@ export function buildQueueUpsertSql(
         discovered_season_type = COALESCE(excluded.discovered_season_type, hist_game_queue.discovered_season_type),
         scheduled_date_utc = COALESCE(excluded.scheduled_date_utc, hist_game_queue.scheduled_date_utc),
         schedule_status = COALESCE(excluded.schedule_status, hist_game_queue.schedule_status),
-        state = excluded.state,
+        state = CASE
+          WHEN ?13 IS NOT NULL AND hist_game_queue.attempts + ?12 >= ?13
+            THEN 'permanent_error'
+          ELSE excluded.state
+        END,
         attempts = hist_game_queue.attempts + ?12,
         last_http_status = excluded.last_http_status,
-        last_error = excluded.last_error,
-        next_retry_at = excluded.next_retry_at,
+        last_error = CASE
+          WHEN ?13 IS NOT NULL AND hist_game_queue.attempts + ?12 >= ?13
+            THEN ?14
+          ELSE excluded.last_error
+        END,
+        next_retry_at = CASE
+          WHEN ?13 IS NOT NULL AND hist_game_queue.attempts + ?12 >= ?13
+            THEN 0
+          ELSE excluded.next_retry_at
+        END,
         updated_at = excluded.updated_at
       WHERE
         hist_game_queue.discovered_season_year IS NOT COALESCE(excluded.discovered_season_year, hist_game_queue.discovered_season_year)
@@ -1086,13 +1120,15 @@ export function buildQueueUpsertSql(
       safeSeasonType,
       input.scheduledDateUtc,
       input.scheduleStatus,
-      input.state,
+      initialState,
       inc,
       input.lastHttpStatus,
-      input.lastError,
-      input.nextRetryAt,
+      initialLastError,
+      initialNextRetryAt,
       nowMs,
       inc,
+      promoteMaxAttempts,
+      exhaustedLastError,
     ],
   };
 }
@@ -2082,6 +2118,7 @@ async function processQueueEventIds(opts: {
   dailyWriteCap: number;
   timeoutMs: number;
   maxRetries: number;
+  maxQueueAttempts?: number;
   baseBackoffMs: number;
   reserveForRunFinish: number;
   d1: D1Client | null;
@@ -2169,7 +2206,7 @@ async function processQueueEventIds(opts: {
             },
           });
           if (!rlRes.ok) {
-            phaseStatus = 'paused_quota';
+            opts.runWarnings.push(`paused_quota_recording_rate_limit_${eventId}`);
           }
         }
         break;
@@ -2205,6 +2242,8 @@ async function processQueueEventIds(opts: {
                 lastError: fetchRes.error,
                 nextRetryAt: qState === 'permanent_error' ? 0 : opts.nowImpl() + 60 * 60 * 1000,
                 incrementAttempts: true,
+                promoteToPermanentAtAttempts:
+                  qState === 'error' ? (opts.maxQueueAttempts ?? DEFAULT_MAX_QUEUE_ATTEMPTS) : null,
               },
               opts.nowImpl()
             );
@@ -2467,6 +2506,76 @@ export async function runHistoryImport(
   // Reserve budget so the end-of-run hist_collection_runs UPDATE + tracking always fits inside cap
   const reserveForRunFinish = USAGE_WRITE_UPPER_BOUND * 4;
 
+  // For discovery-bearing modes, conservatively verify enough daily write capacity
+  // exists for run start + at least one discovery queue batch + run-finish reserve
+  // BEFORE writing collection_run_start or issuing any ESPN schedule requests.
+  if (budget && d1 && (config.mode === 'discover' || config.mode === 'daily')) {
+    const minBatchCount =
+      config.mode === 'discover'
+        ? Math.min(DISCOVER_BATCH_SIZE, config.maxGames)
+        : DISCOVER_BATCH_SIZE;
+    const minBatchUpperBound = Math.max(
+      USAGE_WRITE_UPPER_BOUND,
+      minBatchCount * DISCOVER_WRITES_PER_ROW_BOUND
+    );
+    const neededForDiscovery =
+      USAGE_WRITE_UPPER_BOUND + // collection_run_start upper bound
+      USAGE_WRITE_UPPER_BOUND * 2 + // pre_debit + reconcile for collection_run_start
+      minBatchUpperBound + // at least one discovery batch upper bound
+      USAGE_WRITE_UPPER_BOUND * 2 + // pre_debit + reconcile for that batch
+      reserveForRunFinish;
+    const canStartDiscovery = await budget.hasHeadroom(neededForDiscovery);
+    if (!canStartDiscovery) {
+      log(
+        `STOP: insufficient daily write cap before discovery in run ${runId} (need ${neededForDiscovery} writes headroom).`
+      );
+      const currentSeasonYear = config.seasonYear ?? CURRENT_SEASON_YEAR;
+      const makePausedPhase = (): DailyPhaseSummary => ({
+        requested: 0,
+        imported: 0,
+        skipped: 0,
+        errored: 0,
+        status: 'not_run',
+      });
+      return {
+        runId,
+        cliMode: config.mode,
+        dbMode,
+        dryRun: config.dryRun,
+        status: 'paused_quota',
+        gamesRequested: eventIds.length,
+        gamesImported: 0,
+        gamesSkipped: 0,
+        gamesErrored: 0,
+        totalRowsWrittenActual: budget.totalActualRowsWritten,
+        persistedDayUsage: Object.fromEntries(budget.dayTotals),
+        writeAccounting: {
+          collectionRunStoredRowsWritten: 0,
+          collectionRunFinishRowsWritten: 0,
+          totalRowsWrittenActual: budget.totalActualRowsWritten,
+          finalUsageCarryBuffer: budget.usageCarryBuffer,
+        },
+        parsedData,
+        ...(config.mode === 'daily'
+          ? {
+              daily: {
+                currentSeasonYear,
+                historicalSeasonYears: HISTORICAL_SEASON_YEARS.filter(
+                  (y) => y !== currentSeasonYear
+                ),
+                discoveryStatus: 'paused_quota' as const,
+                currentSeason: makePausedPhase(),
+                retries: makePausedPhase(),
+                historicalBackfill: makePausedPhase(),
+              },
+            }
+          : {}),
+        outcomes: [],
+        warnings: ['insufficient_budget_for_discovery'],
+      };
+    }
+  }
+
   // Insert hist_collection_runs start row (budgeted!)
   if (budget && d1) {
     const startRes = await budget.executeBudgetedUnit({
@@ -2563,7 +2672,7 @@ export async function runHistoryImport(
           runWarnings,
           labelPrefix: 'discover',
         });
-        if (batchOutcome.pausedQuota) {
+        if (batchOutcome.pausedQuota && finalStatus === 'completed') {
           finalStatus = 'paused_quota';
         }
       } catch (err) {
@@ -2727,7 +2836,7 @@ export async function runHistoryImport(
           runWarnings,
           labelPrefix: 'daily_discover',
         });
-        if (batchOutcome.pausedQuota) {
+        if (batchOutcome.pausedQuota && finalStatus === 'completed') {
           finalStatus = 'paused_quota';
           dailySummary.discoveryStatus = 'paused_quota';
         }
@@ -2759,6 +2868,7 @@ export async function runHistoryImport(
             dailyWriteCap: config.dailyWriteCap,
             timeoutMs,
             maxRetries,
+            maxQueueAttempts,
             baseBackoffMs,
             reserveForRunFinish,
             d1,
@@ -2834,6 +2944,7 @@ export async function runHistoryImport(
             dailyWriteCap: config.dailyWriteCap,
             timeoutMs,
             maxRetries,
+            maxQueueAttempts,
             baseBackoffMs,
             reserveForRunFinish,
             d1,
@@ -2879,6 +2990,7 @@ export async function runHistoryImport(
             dailyWriteCap: config.dailyWriteCap,
             timeoutMs,
             maxRetries,
+            maxQueueAttempts,
             baseBackoffMs,
             reserveForRunFinish,
             d1,
@@ -3032,6 +3144,7 @@ export async function runHistoryImport(
       dailyWriteCap: config.dailyWriteCap,
       timeoutMs,
       maxRetries,
+      maxQueueAttempts,
       baseBackoffMs,
       reserveForRunFinish,
       d1,

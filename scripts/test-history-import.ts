@@ -9,6 +9,7 @@ import {
   DEFAULT_DAILY_WRITE_CAP,
   DISCOVER_BATCH_SIZE,
   HISTORICAL_SEASON_YEARS,
+  MIN_DISCOVERY_BATCH_HEADROOM,
   PER_GAME_UPPER_BOUND,
   SUPPORTED_SEASON_TYPES,
   TEST_SAMPLE_MAX_GAMES,
@@ -20,6 +21,7 @@ import {
   buildDailyUsageReconcileSql,
   buildPendingQueueSelectSql,
   buildQueueDiscoverUpsertSql,
+  buildQueueUpsertSql,
   buildRetryQueueSelectSql,
   createCloudflareD1HttpClient,
   deduplicatePlayerRows,
@@ -2795,6 +2797,927 @@ async function main() {
       assert.ok(!/^\s*schedule:/m.test(existingWorkflow), 'Existing workflow must not have an active schedule trigger');
       assert.ok(!existingWorkflow.includes('- daily'), 'Existing workflow should remain untouched until user activates daily');
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // Audit Fix Verification Tests
+  // -------------------------------------------------------------------------
+  function makeTeamsResp(teams: Array<{ id: string; abbr: string }>) {
+    return {
+      sports: [
+        {
+          leagues: [
+            {
+              teams: teams.map((t) => ({
+                team: { id: t.id, abbreviation: t.abbr, displayName: `Team ${t.abbr}` },
+              })),
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function makeSchedResp(opts: {
+    requestedYear: number | null;
+    requestedType: number | null;
+    events: Array<{ id: string; date: string; seasonYear: number; statusName: string }>;
+  }) {
+    return {
+      requestedSeason:
+        opts.requestedYear !== null && opts.requestedType !== null
+          ? { year: opts.requestedYear, type: opts.requestedType }
+          : undefined,
+      events: opts.events.map((ev) => ({
+        id: ev.id,
+        date: ev.date,
+        season: { year: ev.seasonYear, type: opts.requestedType ?? 2 },
+        competitions: [
+          {
+            id: ev.id,
+            date: ev.date,
+            status: { type: { name: ev.statusName } },
+          },
+        ],
+      })),
+    };
+  }
+
+  await test('Audit fix: pre-discovery budget check pauses cleanly with zero D1 writes and zero ESPN calls', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 23, 15, 0, 0);
+    const utcDay = '2026-12-23';
+    // Real baseline: 4,924 / 5,000 (76 remaining < 118 needed for daily/full discover)
+    db.prepare(
+      'INSERT INTO hist_daily_usage (day_utc, rows_written_actual, games_imported, updated_at) VALUES (?1, ?2, ?3, ?4)'
+    ).run(utcDay, 4_924, 27, now - 10_000);
+
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    let espnCalls = 0;
+    const fetchImpl = (async () => {
+      espnCalls++;
+      throw new Error('ESPN must not be called when pre-discovery budget check fails');
+    }) as typeof fetch;
+
+    // Daily mode at 4,924 / 5,000
+    const dailyRes = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 20,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(dailyRes.status, 'paused_quota');
+    assert.ok(dailyRes.warnings.includes('insufficient_budget_for_discovery'));
+    assert.equal(espnCalls, 0);
+    assert.equal(d1.trueRowsWritten, 0);
+    assert.equal(dailyRes.totalRowsWrittenActual, 0);
+    assert.equal(dailyRes.daily!.discoveryStatus, 'paused_quota');
+    assert.equal(dailyRes.daily!.currentSeason.status, 'not_run');
+    assert.equal(dailyRes.daily!.retries.status, 'not_run');
+    assert.equal(dailyRes.daily!.historicalBackfill.status, 'not_run');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_collection_runs').all()[0].c, 0);
+
+    // Standalone discover mode at 4,924 / 5,000
+    const discRes = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2027,
+        maxGames: 100,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(discRes.status, 'paused_quota');
+    assert.ok(discRes.warnings.includes('insufficient_budget_for_discovery'));
+    assert.equal(espnCalls, 0);
+    assert.equal(d1.trueRowsWritten, 0);
+    assert.equal(discRes.daily, undefined);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_collection_runs').all()[0].c, 0);
+
+    // Verify MIN_DISCOVERY_BATCH_HEADROOM matches 25-row batch math (104)
+    assert.equal(MIN_DISCOVERY_BATCH_HEADROOM, DISCOVER_BATCH_SIZE * 4 + USAGE_WRITE_UPPER_BOUND * 2);
+
+    // Standalone discover with maxGames=5 only needs 6 + 20 + 4 + 8 = 38 writes headroom
+    db.prepare('UPDATE hist_daily_usage SET rows_written_actual = 4963 WHERE day_utc = ?1').run(utcDay);
+    const tinyDiscBlocked = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2027,
+        maxGames: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(tinyDiscBlocked.status, 'paused_quota');
+    assert.equal(espnCalls, 0);
+    assert.equal(d1.trueRowsWritten, 0);
+
+    db.close();
+  });
+
+  await test('Audit fix: partial discovery HTTP 503 failure combined with quota exhaustion preserves failed status', async () => {
+    const twentySixEvents = Array.from({ length: 26 }, (_, idx) => ({
+      id: String(81000 + idx),
+      date: `2026-12-${String((idx % 20) + 1).padStart(2, '0')}T00:00Z`,
+      seasonYear: 2027,
+      statusName: 'STATUS_FINAL',
+    }));
+
+    for (const mode of ['daily', 'discover'] as const) {
+      const db = await openInMemoryDb();
+      const now = Date.UTC(2026, 11, 23, 15, 30, 0);
+      // Charge 4 writes per queue insert so batch 0 (25 rows = 100 writes) exhausts cap=118 before batch 1 (1 row)
+      const d1 = new SqliteMockD1(db, () => now, (label, _s, changes) => {
+        if (changes <= 0) return 0;
+        if (label.startsWith('daily_discover_q_') || label.startsWith('discover_q_')) return 4;
+        return 1;
+      });
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/teams?limit=50')) {
+          return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }, { id: '9', abbr: 'GS' }]));
+        }
+        if (url.includes('teams/9/schedule?season=2027&seasontype=2')) {
+          return new Response('upstream 503', { status: 503 });
+        }
+        if (url.includes('teams/2/schedule?season=2027&seasontype=2')) {
+          return jsonResponse(
+            makeSchedResp({ requestedYear: 2027, requestedType: 2, events: twentySixEvents })
+          );
+        }
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }) as typeof fetch;
+
+      const tightCap = 118;
+      const summary = await runHistoryImport(
+        {
+          mode,
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          seasonYear: mode === 'discover' ? 2027 : null,
+          maxGames: 50,
+          dailyWriteCap: tightCap,
+          pacingMs: 1000,
+          dryRun: false,
+          maxRetries: 0,
+        },
+        { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+      );
+
+      assert.equal(summary.status, 'failed', `${mode}: failed must not be overwritten by paused_quota`);
+      assert.equal(summary.discovery!.eventsQueued, 25, `${mode}: partial batch 0 must stay queued`);
+      assert.equal(summary.discovery!.scheduleRequestsFailed, 1);
+      assert.ok(summary.warnings.some((w) => w.startsWith('schedule_failed_2027_t2_team9')));
+      assert.ok(
+        summary.warnings.some((w) => w.includes('paused_quota_') && w.endsWith('_at_25')),
+        `${mode}: quota warning must be preserved alongside schedule failure`
+      );
+      if (mode === 'daily') {
+        assert.equal(summary.daily!.discoveryStatus, 'failed');
+        assert.equal(summary.daily!.currentSeason.status, 'not_run');
+        assert.equal(summary.daily!.retries.status, 'not_run');
+        assert.equal(summary.daily!.historicalBackfill.status, 'not_run');
+      }
+      const queuedCount = db.prepare('SELECT COUNT(*) AS c FROM hist_game_queue').all()[0].c;
+      assert.equal(queuedCount, 25);
+      const runRow = db.prepare('SELECT status FROM hist_collection_runs').all()[0];
+      assert.equal(runRow.status, 'failed');
+      assert.ok(d1.trueRowsWritten <= tightCap, `${mode}: trueRowsWritten (${d1.trueRowsWritten}) <= ${tightCap}`);
+      db.close();
+    }
+  });
+
+  await test('Audit fix: discovery HTTP 429 rate limit preserves paused_rate_limit even when saving partial batch hits quota', async () => {
+    const twentySixEvents = Array.from({ length: 26 }, (_, idx) => ({
+      id: String(82000 + idx),
+      date: `2026-12-${String((idx % 20) + 1).padStart(2, '0')}T00:00Z`,
+      seasonYear: 2027,
+      statusName: 'STATUS_FINAL',
+    }));
+
+    for (const mode of ['daily', 'discover'] as const) {
+      const db = await openInMemoryDb();
+      const now = Date.UTC(2026, 11, 23, 16, 0, 0);
+      const d1 = new SqliteMockD1(db, () => now, (label, _s, changes) => {
+        if (changes <= 0) return 0;
+        if (label.startsWith('daily_discover_q_') || label.startsWith('discover_q_')) return 4;
+        return 1;
+      });
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/teams?limit=50')) {
+          return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }, { id: '9', abbr: 'GS' }]));
+        }
+        if (url.includes('teams/9/schedule?season=2027&seasontype=2')) {
+          return new Response('rate limited', { status: 429, headers: { 'Retry-After': '120' } });
+        }
+        if (url.includes('teams/2/schedule?season=2027&seasontype=2')) {
+          return jsonResponse(
+            makeSchedResp({ requestedYear: 2027, requestedType: 2, events: twentySixEvents })
+          );
+        }
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }) as typeof fetch;
+
+      const tightCap = 118;
+      const summary = await runHistoryImport(
+        {
+          mode,
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          seasonYear: mode === 'discover' ? 2027 : null,
+          maxGames: 50,
+          dailyWriteCap: tightCap,
+          pacingMs: 1000,
+          dryRun: false,
+          maxRetries: 0,
+        },
+        { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+      );
+
+      assert.equal(
+        summary.status,
+        'paused_rate_limit',
+        `${mode}: paused_rate_limit must not be overwritten by paused_quota`
+      );
+      assert.equal(summary.discovery!.eventsQueued, 25);
+      assert.ok(summary.warnings.some((w) => w.includes('paused_quota_') && w.endsWith('_at_25')));
+      if (mode === 'daily') {
+        assert.equal(summary.daily!.discoveryStatus, 'paused_rate_limit');
+        assert.equal(summary.daily!.currentSeason.status, 'not_run');
+        assert.equal(summary.daily!.retries.status, 'not_run');
+        assert.equal(summary.daily!.historicalBackfill.status, 'not_run');
+      }
+      const runRow = db.prepare('SELECT status FROM hist_collection_runs').all()[0];
+      assert.equal(runRow.status, 'paused_rate_limit');
+      assert.ok(d1.trueRowsWritten <= tightCap);
+      db.close();
+    }
+  });
+
+  await test('Audit fix: Phase 2 HTTP 429 stays paused_rate_limit when recording queue_rate_limit hits quota', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 23, 23, 59, 55);
+    const cap = 500;
+    db.prepare(
+      'INSERT INTO hist_daily_usage (day_utc, rows_written_actual, games_imported, updated_at) VALUES (?1, ?2, ?3, ?4)'
+    ).run('2026-12-24', cap - 10, 10, now - 1_000);
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES ('83001', 2027, 2, '2026-12-22T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1)`
+    ).run(now - 5000);
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      // Cross UTC midnight into 2026-12-24 (already near cap) right as HTTP 429 arrives
+      now = Date.UTC(2026, 11, 24, 0, 0, 5);
+      return new Response('slow down', { status: 429, headers: { 'Retry-After': '60' } });
+    }) as typeof fetch;
+
+    const summary = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        dailyWriteCap: cap,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+
+    assert.equal(summary.status, 'paused_rate_limit');
+    assert.equal(summary.daily!.currentSeason.status, 'paused_rate_limit');
+    assert.equal(summary.daily!.retries.status, 'not_run');
+    assert.equal(summary.daily!.historicalBackfill.status, 'not_run');
+    assert.ok(summary.warnings.includes('paused_quota_recording_rate_limit_83001'));
+    db.close();
+  });
+
+  await test('Audit fix: exhausted transient retries transition atomically to permanent_error while 429 does not', async () => {
+    const db = await openInMemoryDb();
+    let now = Date.UTC(2026, 11, 23, 17, 0, 0);
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+
+    // Seed transient error row at attempts=3 (max=5) and a second row at attempts=4 for 429 check (eligible after Step 2)
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('84001', 2025, 2, '2025-02-01T00:00Z', 'STATUS_FINAL', 'error', 3, 503, 'prev_err', ?1, ?3),
+         ('84002', 2025, 2, '2025-02-02T00:00Z', 'STATUS_FINAL', 'error', 4, 503, 'prev_err', ?2, ?3)`
+    ).run(now - 5000, now + 2 * 60 * 60 * 1000, now - 60_000);
+
+    // Step 1: First retry fails 503 on 84001 (attempts 3 -> 4): stays error with backoff
+    let fetchCount84001 = 0;
+    const fetch503 = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      if (url.includes('event=84001')) {
+        fetchCount84001++;
+        return new Response('server error', { status: 503 });
+      }
+      // Defer 84002 for this step
+      return jsonResponse(makeSummaryFixture({ eventId: '84002', seasonYear: 2025, seasonType: 2, statusName: 'STATUS_SCHEDULED', statusState: 'pre', completed: false }));
+    }) as typeof fetch;
+
+    const r1 = await runHistoryImport(
+      {
+        mode: 'retry',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 1,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 0,
+      },
+      { fetchImpl: fetch503, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r1.status, 'completed');
+    const rowAfter4 = db.prepare('SELECT * FROM hist_game_queue WHERE event_id = ?').all('84001')[0];
+    assert.equal(rowAfter4.state, 'error');
+    assert.equal(rowAfter4.attempts, 4);
+    assert.equal(Number(rowAfter4.next_retry_at), now + 60 * 60 * 1000);
+    assert.ok(!String(rowAfter4.last_error).includes('max_attempts_reached'));
+
+    // Step 2: Advance past backoff, daily Phase 3 hits 503 again (attempts 4 -> 5): transitions to permanent_error
+    now += 60 * 60 * 1000 + 1000;
+    const r2 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 1,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 0,
+      },
+      { fetchImpl: fetch503, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r2.status, 'completed');
+    const rowAfter5 = db.prepare('SELECT * FROM hist_game_queue WHERE event_id = ?').all('84001')[0];
+    assert.equal(rowAfter5.state, 'permanent_error');
+    assert.equal(rowAfter5.attempts, 5);
+    assert.equal(Number(rowAfter5.next_retry_at), 0);
+    assert.ok(String(rowAfter5.last_error).includes('max_attempts_reached'));
+    assert.equal(rowAfter5.discovered_season_year, 2025);
+    assert.equal(rowAfter5.discovered_season_type, 2);
+    assert.equal(rowAfter5.scheduled_date_utc, '2025-02-01T00:00Z');
+    assert.equal(rowAfter5.schedule_status, 'STATUS_FINAL');
+
+    // Step 3: Advance past 84002 backoff; daily MUST NOT select permanent_error 84001; HTTP 429 on 84002 (attempts 4 -> 5) MUST NOT promote to permanent_error
+    now += 60 * 60 * 1000 + 1000;
+    const prev84001Fetches = fetchCount84001;
+    const fetch429 = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('teams/2/schedule?season=2025&seasontype=2')) {
+        return jsonResponse(
+          makeSchedResp({
+            requestedYear: 2025,
+            requestedType: 2,
+            events: [{ id: '84001', date: '2025-02-01T00:00Z', seasonYear: 2025, statusName: 'STATUS_FINAL' }],
+          })
+        );
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      if (url.includes('event=84001')) {
+        fetchCount84001++;
+        return new Response('should never be fetched', { status: 500 });
+      }
+      return new Response('rate limit', { status: 429, headers: { 'Retry-After': '60' } });
+    }) as typeof fetch;
+
+    const r3 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+        maxRetries: 0,
+      },
+      { fetchImpl: fetch429, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r3.status, 'paused_rate_limit');
+    assert.equal(fetchCount84001, prev84001Fetches, 'permanent_error row must not be retried');
+    const row84002 = db.prepare('SELECT state, attempts, next_retry_at FROM hist_game_queue WHERE event_id = ?').all('84002')[0];
+    assert.equal(row84002.state, 'error', 'HTTP 429 must never promote to permanent_error');
+    assert.equal(row84002.attempts, 5);
+    assert.equal(Number(row84002.next_retry_at), now + 15 * 60 * 1000);
+
+    // Step 4: Discover rediscovering 84001 as STATUS_FINAL must preserve permanent_error
+    const r4 = await runHistoryImport(
+      {
+        mode: 'discover',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        seasonYear: 2025,
+        maxGames: 10,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl: fetch429, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(r4.status, 'completed');
+    const rowAfterDisc = db.prepare('SELECT state, attempts, last_error FROM hist_game_queue WHERE event_id = ?').all('84001')[0];
+    assert.equal(rowAfterDisc.state, 'permanent_error');
+    assert.equal(rowAfterDisc.attempts, 5);
+    assert.ok(String(rowAfterDisc.last_error).includes('max_attempts_reached'));
+
+    // Also verify buildQueueUpsertSql handles first-attempt exhaustion directly on INSERT
+    const directInsert = buildQueueUpsertSql(
+      {
+        eventId: '84099',
+        seasonYear: 2025,
+        seasonType: 2,
+        scheduledDateUtc: '2025-02-05T00:00Z',
+        scheduleStatus: 'STATUS_FINAL',
+        state: 'error',
+        lastHttpStatus: 503,
+        lastError: 'HTTP 503',
+        nextRetryAt: now + 60_000,
+        incrementAttempts: true,
+        promoteToPermanentAtAttempts: 1,
+      },
+      now
+    );
+    db.prepare(directInsert.sql).run(...directInsert.params);
+    const row84099 = db.prepare('SELECT state, attempts, last_error, next_retry_at FROM hist_game_queue WHERE event_id = ?').all('84099')[0];
+    assert.equal(row84099.state, 'permanent_error');
+    assert.equal(row84099.attempts, 1);
+    assert.equal(Number(row84099.next_retry_at), 0);
+    assert.equal(row84099.last_error, 'HTTP 503; max_attempts_reached');
+
+    db.close();
+  });
+
+  await test('Daily budget: two non-empty daily runs share 5,000 cap, reload hist_daily_usage, and resume on new UTC day', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 23, 18, 0, 0);
+    let clock = now;
+    // Start 2026-12-23 at 4,550 / 5,000 so two non-empty daily runs share the remaining 450 writes
+    // inside the 5,000 daily cap (and never exceed PER_GAME_UPPER_BOUND = 150 per game).
+    db.prepare(
+      'INSERT INTO hist_daily_usage (day_utc, rows_written_actual, games_imported, updated_at) VALUES (?1, ?2, ?3, ?4)'
+    ).run('2026-12-23', 4_550, 25, clock - 60_000);
+    // 5 pending 2025 games + 2 newly discovered 2027 games = 7 total.
+    for (let i = 1; i <= 5; i++) {
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES (?1, 2025, 2, ?2, 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3)`
+      ).run(`8500${i}`, `2025-02-0${i}T00:00Z`, clock - 60_000);
+    }
+
+    const d1 = new SqliteMockD1(db, () => clock, (label, sql, changes) => {
+      if (changes <= 0) return 0;
+      if (/^game_85\d+$/.test(label) && sql.includes('INTO hist_games')) return 75;
+      return 1;
+    });
+    const fetchOrder: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) {
+        return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      }
+      if (url.includes('seasontype=2')) {
+        return jsonResponse(
+          makeSchedResp({
+            requestedYear: 2027,
+            requestedType: 2,
+            events: [
+              { id: '85101', date: '2026-12-22T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+              { id: '85102', date: '2026-12-23T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+            ],
+          })
+        );
+      }
+      if (url.includes('/schedule?')) {
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }
+      const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+      fetchOrder.push(eid);
+      return jsonResponse(
+        makeSummaryFixture({
+          eventId: eid,
+          seasonYear: eid.startsWith('851') ? 2027 : 2025,
+          seasonType: 2,
+          date: eid.startsWith('851') ? '2026-12-22T00:00Z' : '2025-02-01T00:00Z',
+        })
+      );
+    }) as typeof fetch;
+
+    // Run 1: imports 2 current-season games (~2,200 writes used on 2026-12-23)
+    const r1 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 2,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => clock, log: () => {} }
+    );
+    assert.equal(r1.status, 'completed');
+    assert.deepEqual(fetchOrder, ['85101', '85102']);
+    const day1AfterR1 = Number(
+      db.prepare('SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?').all('2026-12-23')[0]
+        .rows_written_actual
+    );
+    assert.ok(day1AfterR1 > 4_700 && day1AfterR1 < DEFAULT_DAILY_WRITE_CAP, `Expected 4700 < ${day1AfterR1} < 5000`);
+
+    // Run 2 on SAME UTC day: must reload hist_daily_usage, import remaining games that fit, then pause before exceeding 5,000
+    d1.sqlLog.length = 0;
+    const r2 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 10,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => clock, log: () => {} }
+    );
+    assert.ok(
+      d1.sqlLog.some((q) => q.sql.includes('FROM hist_daily_usage')),
+      'Run 2 must load existing hist_daily_usage'
+    );
+    assert.equal(r2.status, 'paused_quota');
+    assert.ok(r2.daily!.historicalBackfill.imported >= 1);
+    assert.equal(r2.daily!.historicalBackfill.status, 'paused_quota');
+    assert.ok((r2.persistedDayUsage['2026-12-23'] ?? 0) >= day1AfterR1 + r2.totalRowsWrittenActual);
+    assert.ok(4_550 + (d1.trueRowsWrittenByDay.get('2026-12-23') ?? 0) <= DEFAULT_DAILY_WRITE_CAP);
+    assert.ok(Number(
+      db.prepare('SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?').all('2026-12-23')[0]
+        .rows_written_actual
+    ) <= DEFAULT_DAILY_WRITE_CAP);
+
+    const remainingAfterR2 = 7 - (2 + r2.daily!.historicalBackfill.imported);
+    assert.ok(remainingAfterR2 >= 1);
+
+    // Run 3 on NEW UTC day (2026-12-24): fresh budget allows remaining historical games to finish
+    clock += 24 * 60 * 60 * 1000;
+    const r3 = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 10,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => clock, log: () => {} }
+    );
+    assert.equal(r3.status, 'completed');
+    assert.equal(r3.daily!.historicalBackfill.imported, remainingAfterR2);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c, 7);
+    assert.ok(db.prepare('SELECT day_utc FROM hist_daily_usage WHERE day_utc = ?').all('2026-12-24').length === 1);
+    db.close();
+  });
+
+  await test('Daily budget: quota exhaustion in Phase 1 (mid-discovery), Phase 2, and Phase 3 halts subsequent phases', async () => {
+    // Phase 1 mid-discovery (26 clean 2027 events, no errors)
+    {
+      const db = await openInMemoryDb();
+      const now = Date.UTC(2026, 11, 23, 19, 0, 0);
+      const events = Array.from({ length: 26 }, (_, idx) => ({
+        id: String(86000 + idx),
+        date: `2026-12-${String((idx % 20) + 1).padStart(2, '0')}T00:00Z`,
+        seasonYear: 2027,
+        statusName: 'STATUS_FINAL',
+      }));
+      const d1 = new SqliteMockD1(db, () => now, (label, _s, changes) => {
+        if (changes <= 0) return 0;
+        if (label.startsWith('daily_discover_q_')) return 4;
+        return 1;
+      });
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/teams?limit=50')) return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+        if (url.includes('seasontype=2')) {
+          return jsonResponse(makeSchedResp({ requestedYear: 2027, requestedType: 2, events }));
+        }
+        return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      }) as typeof fetch;
+
+      const res = await runHistoryImport(
+        {
+          mode: 'daily',
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          maxGames: 20,
+          dailyWriteCap: 118,
+          pacingMs: 1000,
+          dryRun: false,
+        },
+        { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+      );
+      assert.equal(res.status, 'paused_quota');
+      assert.equal(res.daily!.discoveryStatus, 'paused_quota');
+      assert.equal(res.discovery!.eventsQueued, 25);
+      assert.equal(res.daily!.currentSeason.status, 'not_run');
+      assert.equal(res.daily!.retries.status, 'not_run');
+      assert.equal(res.daily!.historicalBackfill.status, 'not_run');
+      db.close();
+    }
+
+    // Phase 2 current-season import exhaustion (2 pending 2027, 1 retry 2025, 1 pending 2025)
+    {
+      const db = await openInMemoryDb();
+      const now = Date.UTC(2026, 11, 23, 19, 10, 0);
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES
+           ('86101', 2027, 2, '2026-12-20T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1),
+           ('86102', 2027, 2, '2026-12-21T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1),
+           ('86103', 2025, 2, '2025-01-05T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?2, ?1),
+           ('86104', 2025, 2, '2025-01-06T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1)`
+      ).run(now - 60_000, now - 5_000);
+
+      const d1 = new SqliteMockD1(db, () => now, (label, sql, changes) => {
+        if (changes <= 0) return 0;
+        if (/^game_861\d+$/.test(label) && sql.includes('INTO hist_games')) return 120;
+        return 1;
+      });
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/teams?limit=50')) return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+        if (url.includes('/schedule?')) return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+        const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+        return jsonResponse(makeSummaryFixture({ eventId: eid, seasonYear: 2027, seasonType: 2, date: '2026-12-20T00:00Z' }));
+      }) as typeof fetch;
+
+      const res = await runHistoryImport(
+        {
+          mode: 'daily',
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          maxGames: 20,
+          dailyWriteCap: 250,
+          pacingMs: 1000,
+          dryRun: false,
+        },
+        { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+      );
+      assert.equal(res.status, 'paused_quota');
+      assert.equal(res.daily!.currentSeason.imported, 1);
+      assert.equal(res.daily!.currentSeason.status, 'paused_quota');
+      assert.equal(res.daily!.retries.status, 'not_run');
+      assert.equal(res.daily!.historicalBackfill.status, 'not_run');
+      assert.ok(d1.trueRowsWritten <= 250);
+      db.close();
+    }
+
+    // Phase 3 retry exhaustion (1 pending 2027, 2 retry 2025, 1 pending 2025)
+    {
+      const db = await openInMemoryDb();
+      const now = Date.UTC(2026, 11, 23, 19, 20, 0);
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES
+           ('86201', 2027, 2, '2026-12-20T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1),
+           ('86202', 2025, 2, '2025-01-05T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?2, ?1),
+           ('86203', 2025, 2, '2025-01-06T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?2, ?1),
+           ('86204', 2025, 2, '2025-01-07T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1)`
+      ).run(now - 60_000, now - 5_000);
+
+      const d1 = new SqliteMockD1(db, () => now, (label, sql, changes) => {
+        if (changes <= 0) return 0;
+        if (/^game_862\d+$/.test(label) && sql.includes('INTO hist_games')) return 120;
+        return 1;
+      });
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/teams?limit=50')) return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+        if (url.includes('/schedule?')) return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+        const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+        return jsonResponse(makeSummaryFixture({ eventId: eid, seasonYear: eid === '86201' ? 2027 : 2025, seasonType: 2, date: '2025-01-05T00:00Z' }));
+      }) as typeof fetch;
+
+      const res = await runHistoryImport(
+        {
+          mode: 'daily',
+          accountId: 'acc',
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          apiToken: 'tok',
+          maxGames: 20,
+          dailyWriteCap: 390,
+          pacingMs: 1000,
+          dryRun: false,
+        },
+        { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+      );
+      assert.equal(res.status, 'paused_quota');
+      assert.equal(res.daily!.currentSeason.imported, 1);
+      assert.equal(res.daily!.currentSeason.status, 'completed');
+      assert.equal(res.daily!.retries.imported, 1);
+      assert.equal(res.daily!.retries.status, 'paused_quota');
+      assert.equal(res.daily!.historicalBackfill.status, 'not_run');
+      assert.ok(d1.trueRowsWritten <= 390);
+      db.close();
+    }
+  });
+
+  await test('Daily priority: current-season 2027 games import ahead of 2025 backlog when maxGames is limited', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 23, 20, 0, 0);
+    for (let i = 1; i <= 10; i++) {
+      db.prepare(
+        `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+         VALUES (?1, 2025, 2, ?2, 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3)`
+      ).run(String(87000 + i), `2025-01-${String(i).padStart(2, '0')}T00:00Z`, now - 60_000);
+    }
+
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    const fetchOrder: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      if (url.includes('seasontype=2')) {
+        return jsonResponse(
+          makeSchedResp({
+            requestedYear: 2027,
+            requestedType: 2,
+            events: [
+              { id: '87901', date: '2026-12-22T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+              { id: '87902', date: '2026-12-23T00:00Z', seasonYear: 2027, statusName: 'STATUS_FINAL' },
+            ],
+          })
+        );
+      }
+      if (url.includes('/schedule?')) return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+      fetchOrder.push(eid);
+      return jsonResponse(
+        makeSummaryFixture({
+          eventId: eid,
+          seasonYear: eid.startsWith('879') ? 2027 : 2025,
+          seasonType: 2,
+          date: eid.startsWith('879') ? '2026-12-22T00:00Z' : '2025-01-01T00:00Z',
+        })
+      );
+    }) as typeof fetch;
+
+    const res = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 3,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: d1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+
+    assert.equal(res.status, 'completed');
+    assert.deepEqual(fetchOrder, ['87901', '87902', '87001']);
+    assert.equal(res.daily!.currentSeason.imported, 2);
+    assert.equal(res.daily!.historicalBackfill.imported, 1);
+    db.close();
+  });
+
+  await test('Daily recovery: interrupted run before queue update recovers cleanly without duplicate games', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 23, 21, 0, 0);
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('88001', 2025, 2, '2025-02-10T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1),
+         ('88002', 2025, 2, '2025-02-11T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?1)`
+    ).run(now - 60_000);
+
+    const baseD1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    let crashOnce = true;
+    const flakyD1: D1Client = {
+      async query(sql, params, label) {
+        if (crashOnce && label === 'queue_imported_88001') {
+          crashOnce = false;
+          throw new Error('simulated_network_drop_before_queue_update');
+        }
+        return baseD1.query(sql, params, label);
+      },
+    };
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/teams?limit=50')) return jsonResponse(makeTeamsResp([{ id: '2', abbr: 'BOS' }]));
+      if (url.includes('/schedule?')) return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
+      const eid = (url.match(/event=(\d+)/) || [])[1] || '';
+      return jsonResponse(makeSummaryFixture({ eventId: eid, seasonYear: 2025, seasonType: 2, date: '2025-02-10T00:00Z' }));
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        runHistoryImport(
+          {
+            mode: 'daily',
+            accountId: 'acc',
+            databaseId: ALLOWED_HISTORY_DB_ID,
+            apiToken: 'tok',
+            maxGames: 5,
+            dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+            pacingMs: 1000,
+            dryRun: false,
+          },
+          { fetchImpl, d1Client: flakyD1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+        ),
+      /simulated_network_drop_before_queue_update/
+    );
+
+    // 88001 is already written in hist_games but still pending in hist_game_queue; run 1 recorded as failed
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_games WHERE event_id = ?').all('88001')[0].c, 1);
+    assert.equal(db.prepare('SELECT state FROM hist_game_queue WHERE event_id = ?').all('88001')[0].state, 'pending');
+    assert.equal(db.prepare('SELECT status FROM hist_collection_runs').all()[0].status, 'failed');
+
+    // Second daily run recovers cleanly with zero duplicate games or player stat rows
+    const recovery = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      { fetchImpl, d1Client: baseD1, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
+    );
+    assert.equal(recovery.status, 'completed');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM hist_games').all()[0].c, 2);
+    assert.equal(
+      db.prepare('SELECT COUNT(*) AS c FROM hist_player_game_stats WHERE event_id = ?').all('88001')[0].c,
+      db.prepare('SELECT COUNT(*) AS c FROM hist_player_game_stats WHERE event_id = ?').all('88002')[0].c
+    );
+    const states = db.prepare('SELECT event_id, state FROM hist_game_queue ORDER BY event_id').all();
+    assert.deepEqual(
+      states.map((r) => ({ id: r.event_id, state: r.state })),
+      [
+        { id: '88001', state: 'imported' },
+        { id: '88002', state: 'imported' },
+      ]
+    );
+    db.close();
   });
 
   console.log(`\nALL ${passed} HISTORY IMPORT OFFLINE TESTS PASSED`);
