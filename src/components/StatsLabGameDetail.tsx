@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -22,6 +22,10 @@ interface StatsLabGameDetailProps {
   eventId: string;
   isDark: boolean;
   photosOn: boolean;
+  backLabel?: string;
+  restoreScrollY?: number;
+  initialDetail?: HistoryGameDetailResponse | null;
+  onDetailLoaded?: (detail: HistoryGameDetailResponse) => void;
   onBack: () => void;
   onSelectPlayer: (playerId: string) => void;
 }
@@ -362,12 +366,26 @@ export const StatsLabGameDetail: React.FC<StatsLabGameDetailProps> = ({
   eventId,
   isDark,
   photosOn,
+  backLabel = 'Back to Games',
+  restoreScrollY = 0,
+  initialDetail = null,
+  onDetailLoaded,
   onBack,
   onSelectPlayer,
 }) => {
-  const [detail, setDetail] = useState<HistoryGameDetailResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const matchingInitialDetail =
+    initialDetail && initialDetail.game.eventId === eventId ? initialDetail : null;
+  const [detail, setDetail] = useState<HistoryGameDetailResponse | null>(
+    matchingInitialDetail
+  );
+  const [loading, setLoading] = useState<boolean>(!matchingInitialDetail);
   const [error, setError] = useState<HistoryApiError | null>(null);
+
+  const prevEventIdRef = useRef<string>(eventId);
+  const skipInitialFetchRef = useRef<boolean>(Boolean(matchingInitialDetail));
+  const hasRestoredScrollRef = useRef<boolean>(false);
+  const onDetailLoadedRef = useRef(onDetailLoaded);
+  onDetailLoadedRef.current = onDetailLoaded;
 
   const loadDetail = useCallback(
     async (signal?: AbortSignal) => {
@@ -376,6 +394,7 @@ export const StatsLabGameDetail: React.FC<StatsLabGameDetailProps> = ({
       try {
         const res = await fetchHistoryGameDetail(eventId, { signal });
         setDetail(res);
+        onDetailLoadedRef.current?.(res);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
         const apiErr =
@@ -396,11 +415,32 @@ export const StatsLabGameDetail: React.FC<StatsLabGameDetailProps> = ({
   );
 
   useEffect(() => {
-    setDetail(null);
+    if (prevEventIdRef.current !== eventId) {
+      prevEventIdRef.current = eventId;
+      skipInitialFetchRef.current = false;
+      hasRestoredScrollRef.current = false;
+      setDetail(null);
+    }
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
     const controller = new AbortController();
     void loadDetail(controller.signal);
     return () => controller.abort();
-  }, [loadDetail]);
+  }, [eventId, loadDetail]);
+
+  useEffect(() => {
+    if (hasRestoredScrollRef.current || loading || !detail) return;
+    hasRestoredScrollRef.current = true;
+    if (restoreScrollY > 0 && typeof window !== 'undefined') {
+      const raf = window.requestAnimationFrame(() => {
+        window.scrollTo({ top: restoreScrollY });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [loading, detail, restoreScrollY]);
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
@@ -411,7 +451,7 @@ export const StatsLabGameDetail: React.FC<StatsLabGameDetailProps> = ({
           className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141922] text-sm font-bold text-slate-800 dark:text-slate-100 inline-flex items-center gap-2 active:scale-[0.98] transition-transform whitespace-nowrap"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Back to Games</span>
+          <span>{backLabel}</span>
         </button>
       </div>
 

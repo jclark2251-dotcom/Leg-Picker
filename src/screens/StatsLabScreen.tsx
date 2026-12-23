@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type {
   HistoryCollectionRunSummary,
+  HistoryGameDetailResponse,
   HistoryGameListItem,
   HistoryOverviewResponse,
   HistoryPlayerListItem,
@@ -22,8 +23,20 @@ import {
   HistoryApiError,
   isHistoryOverviewEmpty,
 } from '../lib/historyApi';
+import {
+  getActiveStatsLabEntry,
+  getStatsLabBackLabel,
+  popStatsLabNav,
+  pushStatsLabGame,
+  pushStatsLabPlayer,
+  type StatsLabNavEntry,
+  updateTopStatsLabPlayerSeason,
+} from '../lib/statsLabNav';
 import { StatsLabPlayerExplorer } from '../components/StatsLabPlayerExplorer';
-import { StatsLabPlayerProfile } from '../components/StatsLabPlayerProfile';
+import {
+  type PlayerProfileCacheSnapshot,
+  StatsLabPlayerProfile,
+} from '../components/StatsLabPlayerProfile';
 import { StatsLabGameExplorer } from '../components/StatsLabGameExplorer';
 import { StatsLabGameDetail } from '../components/StatsLabGameDetail';
 
@@ -31,10 +44,8 @@ interface StatsLabScreenProps {
   user: User | null;
   isDark?: boolean;
   photosOn?: boolean;
-  selectedPlayerId?: string | null;
-  onSelectPlayer?: (playerId: string | null) => void;
-  selectedGameId?: string | null;
-  onSelectGame?: (eventId: string | null) => void;
+  navStack?: StatsLabNavEntry[];
+  onChangeNavStack?: React.Dispatch<React.SetStateAction<StatsLabNavEntry[]>>;
   onOpenAuth: () => void;
   onToast?: (msg: string) => void;
 }
@@ -109,10 +120,8 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   user,
   isDark = false,
   photosOn = true,
-  selectedPlayerId: controlledPlayerId,
-  onSelectPlayer,
-  selectedGameId: controlledGameId,
-  onSelectGame,
+  navStack: controlledNavStack,
+  onChangeNavStack,
   onOpenAuth,
   onToast,
 }) => {
@@ -122,29 +131,20 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   const [error, setError] = useState<HistoryApiError | null>(null);
   const [explorerSection, setExplorerSection] = useState<'players' | 'games'>('players');
 
-  // Player Explorer state (lifted here so navigating back from Profile preserves search/sort/page)
-  const [internalPlayerId, setInternalPlayerId] = useState<string | null>(null);
-  const activePlayerId =
-    controlledPlayerId !== undefined ? controlledPlayerId : internalPlayerId;
-  const setActivePlayerId = useCallback(
-    (nextId: string | null) => {
-      if (onSelectPlayer) onSelectPlayer(nextId);
-      else setInternalPlayerId(nextId);
+  // Navigation stack supporting Player Profile <-> Game Details drill-down and scroll/season restoration
+  const [internalNavStack, setInternalNavStack] = useState<StatsLabNavEntry[]>([]);
+  const activeNavStack =
+    controlledNavStack !== undefined ? controlledNavStack : internalNavStack;
+  const setNavStack = useCallback(
+    (updater: React.SetStateAction<StatsLabNavEntry[]>) => {
+      if (onChangeNavStack) onChangeNavStack(updater);
+      else setInternalNavStack(updater);
     },
-    [onSelectPlayer]
+    [onChangeNavStack]
   );
 
-  // Game Explorer state (lifted here so navigating back from Detail preserves filters/page)
-  const [internalGameId, setInternalGameId] = useState<string | null>(null);
-  const activeGameId =
-    controlledGameId !== undefined ? controlledGameId : internalGameId;
-  const setActiveGameId = useCallback(
-    (nextId: string | null) => {
-      if (onSelectGame) onSelectGame(nextId);
-      else setInternalGameId(nextId);
-    },
-    [onSelectGame]
-  );
+  const playerCacheRef = useRef<Map<string, PlayerProfileCacheSnapshot>>(new Map());
+  const gameCacheRef = useRef<Map<string, HistoryGameDetailResponse>>(new Map());
 
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedQuery, setAppliedQuery] = useState<string>('');
@@ -416,40 +416,43 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
   }, [gameSeasonYear, gameSeasonType, gameTeamId, gameDateFrom, gameDateTo, loadGamesList]);
 
   const handleSelectPlayer = (playerId: string) => {
-    setActivePlayerId(playerId);
+    const currentScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    setNavStack((prev) => pushStatsLabPlayer(prev, playerId, currentScrollY));
     window.scrollTo({ top: 0 });
   };
 
   const handleSelectGame = (eventId: string) => {
-    setActivePlayerId(null);
-    setActiveGameId(eventId);
+    const currentScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    setNavStack((prev) => pushStatsLabGame(prev, eventId, currentScrollY));
     window.scrollTo({ top: 0 });
   };
 
-  const handleBackFromProfile = () => {
-    const returningToGame = activeGameId !== null;
-    setActivePlayerId(null);
-    if (returningToGame) {
-      window.scrollTo({ top: 0 });
-      return;
-    }
-    window.setTimeout(() => {
-      const el = document.getElementById('stats-lab-players');
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    }, 30);
-  };
+  const handlePlayerSeasonChange = useCallback(
+    (seasonYear: number | null) => {
+      setNavStack((prev) => updateTopStatsLabPlayerSeason(prev, seasonYear));
+    },
+    [setNavStack]
+  );
 
-  const handleBackFromGameDetail = () => {
-    setActiveGameId(null);
-    setExplorerSection('games');
-    window.setTimeout(() => {
-      const el = document.getElementById('stats-lab-games');
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const handleBackNavigation = () => {
+    const topEntry = getActiveStatsLabEntry(activeNavStack);
+    const returningToExplorer = activeNavStack.length <= 1;
+    setNavStack((prev) => popStatsLabNav(prev));
+    if (returningToExplorer && topEntry) {
+      const targetId =
+        topEntry.kind === 'game' ? 'stats-lab-games' : 'stats-lab-players';
+      if (topEntry.kind === 'game') {
+        setExplorerSection('games');
+      } else {
+        setExplorerSection('players');
       }
-    }, 30);
+      window.setTimeout(() => {
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 30);
+    }
   };
 
   if (!user) {
@@ -576,25 +579,50 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     );
   }
 
-  if (activePlayerId !== null) {
+  const activeEntry = getActiveStatsLabEntry(activeNavStack);
+  const activeBackLabel = getStatsLabBackLabel(activeNavStack);
+
+  if (activeEntry?.kind === 'player') {
+    const cacheKey = `${activeEntry.playerId}:${activeEntry.seasonYear ?? 'all'}`;
+    const cachedSnapshot = playerCacheRef.current.get(cacheKey) ?? null;
     return (
       <StatsLabPlayerProfile
-        playerId={activePlayerId}
+        key={`player:${activeEntry.playerId}:${activeNavStack.length}`}
+        playerId={activeEntry.playerId}
         isDark={isDark}
         photosOn={photosOn}
-        backLabel={activeGameId !== null ? 'Back to Game' : 'Back to Players'}
-        onBack={handleBackFromProfile}
+        backLabel={activeBackLabel}
+        initialSeasonYear={activeEntry.seasonYear}
+        restoreScrollY={activeEntry.scrollY}
+        initialCache={cachedSnapshot}
+        onSeasonYearChange={handlePlayerSeasonChange}
+        onSnapshotChange={(snapshot) => {
+          playerCacheRef.current.set(
+            `${snapshot.playerId}:${snapshot.seasonYear ?? 'all'}`,
+            snapshot
+          );
+        }}
+        onSelectGame={handleSelectGame}
+        onBack={handleBackNavigation}
       />
     );
   }
 
-  if (activeGameId !== null) {
+  if (activeEntry?.kind === 'game') {
+    const cachedGame = gameCacheRef.current.get(activeEntry.eventId) ?? null;
     return (
       <StatsLabGameDetail
-        eventId={activeGameId}
+        key={`game:${activeEntry.eventId}:${activeNavStack.length}`}
+        eventId={activeEntry.eventId}
         isDark={isDark}
         photosOn={photosOn}
-        onBack={handleBackFromGameDetail}
+        backLabel={activeBackLabel}
+        restoreScrollY={activeEntry.scrollY}
+        initialDetail={cachedGame}
+        onDetailLoaded={(detailRes) => {
+          gameCacheRef.current.set(detailRes.game.eventId, detailRes);
+        }}
+        onBack={handleBackNavigation}
         onSelectPlayer={handleSelectPlayer}
       />
     );
@@ -629,6 +657,8 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
         <button
           type="button"
           onClick={() => {
+            playerCacheRef.current.clear();
+            gameCacheRef.current.clear();
             void loadOverview(true);
             void loadPlayers({ query: appliedQuery, sort, page: 1, append: false });
             void loadGamesList({

@@ -17,6 +17,16 @@ import {
   fetchHistoryGames,
   HistoryApiError,
 } from '../src/lib/historyApi';
+import {
+  getActiveStatsLabEntry,
+  getStatsLabBackLabel,
+  getStatsLabHeaderTitle,
+  popStatsLabNav,
+  pushStatsLabGame,
+  pushStatsLabPlayer,
+  type StatsLabNavEntry,
+  updateTopStatsLabPlayerSeason,
+} from '../src/lib/statsLabNav';
 import type {
   HistoryGameDetailResponse,
   HistoryGamesListResponse,
@@ -594,6 +604,7 @@ async function runTests(): Promise<void> {
       path.resolve('src/components/StatsLabPlayerProfile.tsx'),
       'utf-8'
     );
+    const navSrc = fs.readFileSync(path.resolve('src/lib/statsLabNav.ts'), 'utf-8');
 
     for (const [label, src] of [
       ['StatsLabGameExplorer', gameExplorerSrc],
@@ -613,9 +624,97 @@ async function runTests(): Promise<void> {
       'Game detail box score must allow opening player profile'
     );
     assert.ok(
-      statsLabSrc.includes('Back to Game') && profileSrc.includes('backLabel'),
-      'Navigating from Game Detail -> Player Profile must return cleanly to Game Detail'
+      profileSrc.includes('onSelectGame(g.eventId)') &&
+        profileSrc.includes('initialSeasonYear') &&
+        profileSrc.includes('restoreScrollY'),
+      'Player profile game log must be clickable and preserve season + scroll on Back'
     );
+    assert.ok(
+      statsLabSrc.includes('onSelectGame={handleSelectGame}') &&
+        navSrc.includes('Back to Game') &&
+        navSrc.includes('Back to Player') &&
+        profileSrc.includes('backLabel') &&
+        gameDetailSrc.includes('backLabel'),
+      'Stats Lab must support bidirectional Player Profile <-> Game Details back navigation'
+    );
+  }
+
+  // 8. Bidirectional navigation stack tests (Player Profile <-> Game Details)
+  {
+    // Flow A: Players Explorer -> Player Profile (select season 2025, scroll 480) -> Game Details -> Back -> Players Explorer
+    let stack: StatsLabNavEntry[] = [];
+    assert.equal(getStatsLabHeaderTitle(stack), 'Stats Lab');
+
+    stack = pushStatsLabPlayer(stack, '1966', 120);
+    assert.equal(getStatsLabHeaderTitle(stack), 'Player Profile');
+    assert.equal(getStatsLabBackLabel(stack), 'Back to Players');
+
+    stack = updateTopStatsLabPlayerSeason(stack, 2025);
+    stack = pushStatsLabGame(stack, '401700001', 480);
+    assert.equal(stack.length, 2);
+    assert.deepEqual(getActiveStatsLabEntry(stack), {
+      kind: 'game',
+      eventId: '401700001',
+      scrollY: 0,
+    });
+    assert.equal(getStatsLabHeaderTitle(stack), 'Game Details');
+    assert.equal(getStatsLabBackLabel(stack), 'Back to Player');
+
+    // Back from Game Details restores exact Player Profile, selected season (2025), and scroll position (480)
+    stack = popStatsLabNav(stack);
+    assert.equal(stack.length, 1);
+    assert.deepEqual(getActiveStatsLabEntry(stack), {
+      kind: 'player',
+      playerId: '1966',
+      seasonYear: 2025,
+      scrollY: 480,
+    });
+    assert.equal(getStatsLabHeaderTitle(stack), 'Player Profile');
+    assert.equal(getStatsLabBackLabel(stack), 'Back to Players');
+
+    // Back from Player Profile returns to Explorer root
+    stack = popStatsLabNav(stack);
+    assert.equal(stack.length, 0);
+    assert.equal(getStatsLabHeaderTitle(stack), 'Stats Lab');
+
+    // Flow B: Games Explorer -> Game 1 -> Player A (season 2026, scroll 310) -> Game 2 -> Back -> Back -> Back
+    let gameFirstStack: StatsLabNavEntry[] = [];
+    gameFirstStack = pushStatsLabGame(gameFirstStack, '401800010', 200);
+    assert.equal(getStatsLabHeaderTitle(gameFirstStack), 'Game Details');
+    assert.equal(getStatsLabBackLabel(gameFirstStack), 'Back to Games');
+
+    gameFirstStack = pushStatsLabPlayer(gameFirstStack, '3975', 650);
+    assert.equal(getStatsLabHeaderTitle(gameFirstStack), 'Player Profile');
+    assert.equal(getStatsLabBackLabel(gameFirstStack), 'Back to Game');
+
+    gameFirstStack = updateTopStatsLabPlayerSeason(gameFirstStack, 2026);
+    gameFirstStack = pushStatsLabGame(gameFirstStack, '401800005', 310);
+    assert.equal(getStatsLabHeaderTitle(gameFirstStack), 'Game Details');
+    assert.equal(getStatsLabBackLabel(gameFirstStack), 'Back to Player');
+    assert.equal(getActiveStatsLabEntry(gameFirstStack)?.kind, 'game');
+
+    // Back from Game 2 restores Player A with season 2026, scroll 310, and "Back to Game"
+    gameFirstStack = popStatsLabNav(gameFirstStack);
+    assert.deepEqual(getActiveStatsLabEntry(gameFirstStack), {
+      kind: 'player',
+      playerId: '3975',
+      seasonYear: 2026,
+      scrollY: 310,
+    });
+    assert.equal(getStatsLabBackLabel(gameFirstStack), 'Back to Game');
+
+    // Back from Player A restores Game 1 at scroll 650 and "Back to Games"
+    gameFirstStack = popStatsLabNav(gameFirstStack);
+    assert.deepEqual(getActiveStatsLabEntry(gameFirstStack), {
+      kind: 'game',
+      eventId: '401800010',
+      scrollY: 650,
+    });
+    assert.equal(getStatsLabBackLabel(gameFirstStack), 'Back to Games');
+
+    // Back from Game 1 returns to Games Explorer
+    gameFirstStack = popStatsLabNav(gameFirstStack);
+    assert.equal(gameFirstStack.length, 0);
   }
 
   console.log('ALL STATS LAB STAGE 2 GAME EXPLORER & DETAIL TESTS PASSED');

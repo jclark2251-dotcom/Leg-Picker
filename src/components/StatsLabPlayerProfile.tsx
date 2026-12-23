@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  ChevronRight,
   Loader2,
   RefreshCw,
 } from 'lucide-react';
@@ -17,11 +18,27 @@ import {
 import { PlayerPhoto } from './PlayerPhoto';
 import { TeamLogo } from './TeamLogo';
 
+export interface PlayerProfileCacheSnapshot {
+  playerId: string;
+  seasonYear: number | null;
+  profile: HistoryPlayerProfileResponse;
+  games: HistoryPlayerGameLogItem[];
+  gamesPage: number;
+  gamesTotal: number;
+  gamesHasMore: boolean;
+}
+
 interface StatsLabPlayerProfileProps {
   playerId: string;
   isDark: boolean;
   photosOn: boolean;
   backLabel?: string;
+  initialSeasonYear?: number | null;
+  restoreScrollY?: number;
+  initialCache?: PlayerProfileCacheSnapshot | null;
+  onSeasonYearChange?: (seasonYear: number | null) => void;
+  onSnapshotChange?: (snapshot: PlayerProfileCacheSnapshot) => void;
+  onSelectGame?: (eventId: string) => void;
   onBack: () => void;
 }
 
@@ -75,21 +92,57 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
   isDark,
   photosOn,
   backLabel = 'Back to Players',
+  initialSeasonYear = null,
+  restoreScrollY = 0,
+  initialCache = null,
+  onSeasonYearChange,
+  onSnapshotChange,
+  onSelectGame,
   onBack,
 }) => {
-  const [selectedSeasonYear, setSelectedSeasonYear] = useState<number | null>(null);
-  const [profile, setProfile] = useState<HistoryPlayerProfileResponse | null>(null);
-  const [games, setGames] = useState<HistoryPlayerGameLogItem[]>([]);
-  const [gamesPage, setGamesPage] = useState<number>(1);
-  const [gamesTotal, setGamesTotal] = useState<number>(0);
-  const [gamesHasMore, setGamesHasMore] = useState<boolean>(false);
-  const [loading, setLoading] = useState<boolean>(true);
+  const normalizedInitialSeason = initialSeasonYear ?? null;
+  const matchingInitialCache =
+    initialCache &&
+    initialCache.playerId === playerId &&
+    initialCache.seasonYear === normalizedInitialSeason
+      ? initialCache
+      : null;
+
+  const [selectedSeasonYear, setSelectedSeasonYear] = useState<number | null>(
+    normalizedInitialSeason
+  );
+  const [profile, setProfile] = useState<HistoryPlayerProfileResponse | null>(
+    matchingInitialCache?.profile ?? null
+  );
+  const [games, setGames] = useState<HistoryPlayerGameLogItem[]>(
+    matchingInitialCache?.games ?? []
+  );
+  const [gamesPage, setGamesPage] = useState<number>(
+    matchingInitialCache?.gamesPage ?? 1
+  );
+  const [gamesTotal, setGamesTotal] = useState<number>(
+    matchingInitialCache?.gamesTotal ?? 0
+  );
+  const [gamesHasMore, setGamesHasMore] = useState<boolean>(
+    matchingInitialCache?.gamesHasMore ?? false
+  );
+  const [loading, setLoading] = useState<boolean>(!matchingInitialCache);
   const [loadingMoreGames, setLoadingMoreGames] = useState<boolean>(false);
   const [error, setError] = useState<HistoryApiError | null>(null);
   const [gamesError, setGamesError] = useState<HistoryApiError | null>(null);
 
+  const prevPlayerIdRef = useRef<string>(playerId);
+  const skipInitialFetchRef = useRef<boolean>(Boolean(matchingInitialCache));
+  const hasRestoredScrollRef = useRef<boolean>(false);
+  const onSnapshotChangeRef = useRef(onSnapshotChange);
+  onSnapshotChangeRef.current = onSnapshotChange;
+
   useEffect(() => {
-    setSelectedSeasonYear(null);
+    if (prevPlayerIdRef.current === playerId) return;
+    prevPlayerIdRef.current = playerId;
+    hasRestoredScrollRef.current = false;
+    skipInitialFetchRef.current = false;
+    setSelectedSeasonYear(initialSeasonYear ?? null);
     setProfile(null);
     setGames([]);
     setGamesPage(1);
@@ -97,7 +150,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
     setGamesHasMore(false);
     setError(null);
     setGamesError(null);
-  }, [playerId]);
+  }, [playerId, initialSeasonYear]);
 
   const loadProfileAndFirstGames = useCallback(
     async (seasonYear: number | null, signal?: AbortSignal) => {
@@ -138,10 +191,46 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
   );
 
   useEffect(() => {
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
     const controller = new AbortController();
     void loadProfileAndFirstGames(selectedSeasonYear, controller.signal);
     return () => controller.abort();
   }, [loadProfileAndFirstGames, selectedSeasonYear]);
+
+  useEffect(() => {
+    if (hasRestoredScrollRef.current || loading || !profile) return;
+    hasRestoredScrollRef.current = true;
+    if (restoreScrollY > 0 && typeof window !== 'undefined') {
+      const raf = window.requestAnimationFrame(() => {
+        window.scrollTo({ top: restoreScrollY });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [loading, profile, restoreScrollY]);
+
+  const handleSelectSeason = (seasonYear: number | null) => {
+    hasRestoredScrollRef.current = true;
+    skipInitialFetchRef.current = false;
+    setSelectedSeasonYear(seasonYear);
+    onSeasonYearChange?.(seasonYear);
+  };
+
+  useEffect(() => {
+    if (loading || !profile) return;
+    onSnapshotChangeRef.current?.({
+      playerId,
+      seasonYear: selectedSeasonYear,
+      profile,
+      games,
+      gamesPage,
+      gamesTotal,
+      gamesHasMore,
+    });
+  }, [playerId, selectedSeasonYear, loading, profile, games, gamesPage, gamesTotal, gamesHasMore]);
 
   const handleLoadMoreGames = async () => {
     if (loadingMoreGames || !gamesHasMore) return;
@@ -298,7 +387,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => setSelectedSeasonYear(null)}
+                  onClick={() => handleSelectSeason(null)}
                   className={`min-h-[44px] px-3.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
                     selectedSeasonYear === null
                       ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
@@ -313,7 +402,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
                     <button
                       key={s.seasonYear}
                       type="button"
-                      onClick={() => setSelectedSeasonYear(s.seasonYear)}
+                      onClick={() => handleSelectSeason(s.seasonYear)}
                       className={`min-h-[44px] px-3.5 rounded-lg text-xs font-bold font-mono-num whitespace-nowrap shrink-0 transition-colors ${
                         active
                           ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
@@ -529,8 +618,8 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
                   const didWin =
                     g.winnerTeamId !== null ? g.winnerTeamId === g.teamId : null;
 
-                  return (
-                    <div key={g.eventId} className="py-3.5 space-y-2.5">
+                  const rowContent = (
+                    <>
                       {/* Row Header: Date · Matchup · Home/Away · Season */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
@@ -574,7 +663,7 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
                           </div>
                         </div>
 
-                        <div className="text-right shrink-0">
+                        <div className="flex items-center gap-1.5 text-right shrink-0">
                           {g.playerStatus === 'dnp' ? (
                             <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
                               DNP
@@ -597,6 +686,12 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
                               {scoreText}
                             </span>
                           ) : null}
+                          {onSelectGame && (
+                            <ChevronRight
+                              className="w-4 h-4 text-slate-400 dark:text-slate-500"
+                              aria-hidden="true"
+                            />
+                          )}
                         </div>
                       </div>
 
@@ -688,6 +783,26 @@ export const StatsLabPlayerProfile: React.FC<StatsLabPlayerProfileProps> = ({
                           )}
                         </>
                       )}
+                    </>
+                  );
+
+                  if (onSelectGame) {
+                    return (
+                      <button
+                        key={g.eventId}
+                        type="button"
+                        onClick={() => onSelectGame(g.eventId)}
+                        aria-label={`Open game details for ${g.gameDate} ${matchupPrefix} ${oppLabel}`}
+                        className="w-full min-h-[44px] py-3.5 space-y-2.5 text-left rounded-xl hover:bg-slate-50/80 dark:hover:bg-slate-800/30 active:scale-[0.99] transition-all block"
+                      >
+                        {rowContent}
+                      </button>
+                    );
+                  }
+
+                  return (
+                    <div key={g.eventId} className="py-3.5 space-y-2.5">
+                      {rowContent}
                     </div>
                   );
                 })}

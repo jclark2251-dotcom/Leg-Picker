@@ -176,6 +176,11 @@ import { SettingsScreen } from './screens/SettingsScreen';
 import { HelpScreen } from './screens/HelpScreen';
 import { ResearchScreen } from './screens/ResearchScreen';
 import { StatsLabScreen } from './screens/StatsLabScreen';
+import {
+  getStatsLabHeaderTitle,
+  popStatsLabNav,
+  type StatsLabNavEntry,
+} from './lib/statsLabNav';
 
 const STAGE_TITLES: Record<Stage, string> = {
   0: 'Home',
@@ -194,8 +199,7 @@ export default function App() {
   const [pickStage, setPickStage] = useState<Stage>(1);
   const [betsView, setBetsView] = useState<'bets' | 'stats'>('bets');
   const [statsLabReturnStage, setStatsLabReturnStage] = useState<0 | 4>(0);
-  const [statsLabPlayerId, setStatsLabPlayerId] = useState<string | null>(null);
-  const [statsLabGameId, setStatsLabGameId] = useState<string | null>(null);
+  const [statsLabNavStack, setStatsLabNavStack] = useState<StatsLabNavEntry[]>([]);
 
   // Theme
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
@@ -1067,8 +1071,7 @@ export default function App() {
   const openStatsLab = useCallback(
     (fromStage: 0 | 4) => {
       setStatsLabReturnStage(fromStage);
-      setStatsLabPlayerId(null);
-      setStatsLabGameId(null);
+      setStatsLabNavStack([]);
       navigate(8);
     },
     [navigate]
@@ -2879,11 +2882,9 @@ export default function App() {
       ? betsView === 'stats'
         ? 'Stats'
         : 'Bets'
-      : stage === 8 && statsLabPlayerId !== null
-        ? 'Player Profile'
-        : stage === 8 && statsLabGameId !== null
-          ? 'Game Details'
-          : STAGE_TITLES[stage];
+      : stage === 8
+        ? getStatsLabHeaderTitle(statsLabNavStack)
+        : STAGE_TITLES[stage];
   const showBack = stage === 2 || stage === 3 || stage === 6 || stage === 7 || stage === 8;
 
   if (!authReady) {
@@ -2932,12 +2933,8 @@ export default function App() {
             {showBack && (
               <button
                 onClick={() => {
-                  if (stage === 8 && statsLabPlayerId !== null) {
-                    setStatsLabPlayerId(null);
-                    return;
-                  }
-                  if (stage === 8 && statsLabGameId !== null) {
-                    setStatsLabGameId(null);
+                  if (stage === 8 && statsLabNavStack.length > 0) {
+                    setStatsLabNavStack((prev) => popStatsLabNav(prev));
                     return;
                   }
                   navigate(
@@ -3690,10 +3687,8 @@ export default function App() {
             user={authUser}
             isDark={isDark}
             photosOn={photosOnState}
-            selectedPlayerId={statsLabPlayerId}
-            onSelectPlayer={setStatsLabPlayerId}
-            selectedGameId={statsLabGameId}
-            onSelectGame={setStatsLabGameId}
+            navStack={statsLabNavStack}
+            onChangeNavStack={setStatsLabNavStack}
             onOpenAuth={() => setAuthOpen(true)}
             onToast={showToast}
           />
