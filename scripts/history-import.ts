@@ -64,9 +64,40 @@ export const DEFAULT_MAX_QUEUE_ATTEMPTS = 5;
 export const DEFAULT_DISCOVER_MAX_GAMES = 10_000;
 export const DEFAULT_QUEUE_BATCH_GAMES = 100;
 export const DEFAULT_DAILY_WRITE_CAP = 5_000;
+export const DEFAULT_DAILY_CURRENT_SHARE = 0.4;
+export const DEFAULT_DAILY_CURRENT_GAMES = 2;
+export const DEFAULT_DAILY_HISTORICAL_GAMES = 3;
+export const DEFAULT_DAILY_MAX_CURRENT_RETRIES = 1;
+export const DEFAULT_DAILY_MAX_HISTORICAL_RETRIES = 1;
 export const MIN_DISCOVERY_BATCH_HEADROOM =
   Math.max(USAGE_WRITE_UPPER_BOUND, DISCOVER_BATCH_SIZE * DISCOVER_WRITES_PER_ROW_BOUND) +
   USAGE_WRITE_UPPER_BOUND * 2;
+
+/**
+ * Computes balanced current-season / historical-season lane quotas for daily mode.
+ *   - maxGames = 5 -> 2 current / 3 historical (exact 40/60)
+ *   - Smaller/larger values maintain an ~40/60 split with currentQuota + historicalQuota === maxGames.
+ */
+export function computeDailyLaneQuotas(maxGames: number): {
+  currentQuota: number;
+  historicalQuota: number;
+} {
+  const safeMax = Math.max(0, Math.floor(maxGames));
+  if (safeMax === 0) {
+    return { currentQuota: 0, historicalQuota: 0 };
+  }
+  if (safeMax === DEFAULT_DAILY_CURRENT_GAMES + DEFAULT_DAILY_HISTORICAL_GAMES) {
+    return {
+      currentQuota: DEFAULT_DAILY_CURRENT_GAMES,
+      historicalQuota: DEFAULT_DAILY_HISTORICAL_GAMES,
+    };
+  }
+  const currentQuota = Math.round(safeMax * DEFAULT_DAILY_CURRENT_SHARE);
+  return {
+    currentQuota,
+    historicalQuota: safeMax - currentQuota,
+  };
+}
 
 /**
  * Curated ESPN event IDs verified read-only via ESPN public scoreboard & summary APIs
@@ -257,9 +288,24 @@ export interface DailyPhaseSummary {
   status: DbCollectionRunStatus | 'not_run';
 }
 
+export interface DailyAllocationSummary {
+  maxGames: number;
+  currentTarget: number;
+  historicalTarget: number;
+  maxCurrentRetries: number;
+  maxHistoricalRetries: number;
+  currentSelected: number;
+  historicalSelected: number;
+  currentRetriesSelected: number;
+  historicalRetriesSelected: number;
+  unusedTransferredToHistorical: number;
+  unusedTransferredToCurrent: number;
+}
+
 export interface DailyOrchestrationSummary {
   currentSeasonYear: number;
   historicalSeasonYears: number[];
+  allocation?: DailyAllocationSummary;
   discoveryStatus: DbCollectionRunStatus;
   currentSeason: DailyPhaseSummary;
   retries: DailyPhaseSummary;
@@ -1233,6 +1279,7 @@ export function buildPendingQueueSelectSql(input: {
   prioritizeSeasonYear?: number | null;
   excludeSeasonYear?: number | null;
   seasonYears?: readonly number[] | null;
+  onlyFinalOrNullScheduleStatus?: boolean;
   limit: number;
 }): { sql: string; params: SqlParam[] } {
   const safeLimit = Math.max(1, Math.floor(input.limit));
@@ -1254,6 +1301,9 @@ export function buildPendingQueueSelectSql(input: {
     });
     seasonYearsClause = `\n        AND discovered_season_year IN (${placeholders.join(', ')})`;
   }
+  const finalStatusClause = input.onlyFinalOrNullScheduleStatus
+    ? `\n        AND (schedule_status IS NULL OR schedule_status = 'STATUS_FINAL')`
+    : '';
 
   params.push(safeLimit);
   const limitParamIndex = params.length;
@@ -1264,7 +1314,7 @@ export function buildPendingQueueSelectSql(input: {
       FROM hist_game_queue
       WHERE state = 'pending'
         AND (?1 IS NULL OR discovered_season_year = ?1)
-        AND (?2 IS NULL OR discovered_season_year IS NULL OR discovered_season_year != ?2)${seasonYearsClause}
+        AND (?2 IS NULL OR discovered_season_year IS NULL OR discovered_season_year != ?2)${seasonYearsClause}${finalStatusClause}
         AND (discovered_season_type IS NULL OR discovered_season_type IN (2, 3, 5))
       ORDER BY
         CASE WHEN ?3 IS NOT NULL AND discovered_season_year = ?3 THEN 0 ELSE 1 END ASC,
@@ -1286,10 +1336,29 @@ export function buildRetryQueueSelectSql(input: {
   nowMs: number;
   maxAttempts: number;
   seasonYear: number | null;
+  seasonYears?: readonly number[] | null;
   limit: number;
 }): { sql: string; params: SqlParam[] } {
   const safeLimit = Math.max(1, Math.floor(input.limit));
   const safeMaxAttempts = Math.max(1, Math.floor(input.maxAttempts));
+  const params: SqlParam[] = [input.nowMs, safeMaxAttempts, input.seasonYear];
+  let seasonYearsClause = '';
+  if (input.seasonYears && input.seasonYears.length > 0) {
+    const validYears = input.seasonYears.map((y) => {
+      if (!Number.isInteger(y) || y < 2000 || y > 2100) {
+        throw new SafetyError(`Invalid season year filter: ${String(y)}`);
+      }
+      return y;
+    });
+    const placeholders = validYears.map((y) => {
+      params.push(y);
+      return `?${params.length}`;
+    });
+    seasonYearsClause = `\n        AND discovered_season_year IN (${placeholders.join(', ')})`;
+  }
+  params.push(safeLimit);
+  const limitParamIndex = params.length;
+
   return {
     sql: `
       SELECT event_id
@@ -1297,12 +1366,12 @@ export function buildRetryQueueSelectSql(input: {
       WHERE state = 'error'
         AND next_retry_at <= ?1
         AND attempts < ?2
-        AND (?3 IS NULL OR discovered_season_year = ?3)
+        AND (?3 IS NULL OR discovered_season_year = ?3)${seasonYearsClause}
         AND (discovered_season_type IS NULL OR discovered_season_type IN (2, 3, 5))
       ORDER BY next_retry_at ASC, event_id ASC
-      LIMIT ?4
+      LIMIT ?${limitParamIndex}
     `.trim(),
-    params: [input.nowMs, safeMaxAttempts, input.seasonYear, safeLimit],
+    params,
   };
 }
 
@@ -2848,22 +2917,211 @@ export async function runHistoryImport(
       if (canContinueAfterDiscovery && (config.dryRun || !d1)) {
         runWarnings.push('dry_run_queue_reads_skipped');
       } else if (canContinueAfterDiscovery && d1) {
-        let remainingGames = config.maxGames;
+        const nowMs = nowImpl();
+        const { currentQuota, historicalQuota } = computeDailyLaneQuotas(config.maxGames);
+        const seenSelected = new Set<string>();
 
-        // Phase 2: Import pending current-season games first
-        if (remainingGames > 0) {
-          const curSel = buildPendingQueueSelectSql({
-            seasonYear: currentSeasonYear,
-            limit: remainingGames,
-          });
-          const curRes = await d1.query(curSel.sql, curSel.params, 'daily_select_current_pending');
-          const curIds = curRes.results
-            .map((r) => String(r.event_id ?? '').trim())
-            .filter((id) => /^\d+$/.test(id));
-          gamesRequested += curIds.length;
+        const pickUniqueIds = (
+          rows: Array<Record<string, unknown>>,
+          maxTake: number
+        ): string[] => {
+          const picked: string[] = [];
+          if (maxTake <= 0) return picked;
+          for (const row of rows) {
+            const id = String(row.event_id ?? '').trim();
+            if (/^\d+$/.test(id) && !seenSelected.has(id)) {
+              seenSelected.add(id);
+              picked.push(id);
+              if (picked.length >= maxTake) break;
+            }
+          }
+          return picked;
+        };
 
+        const curRetryIds: string[] = [];
+        const curPendingIds: string[] = [];
+        const histRetryIds: string[] = [];
+        const histPendingIds: string[] = [];
+
+        // Initial lane selection — Current season (2027)
+        if (currentQuota > 0) {
+          const curRetryCap = Math.min(DEFAULT_DAILY_MAX_CURRENT_RETRIES, currentQuota);
+          if (curRetryCap > 0) {
+            const retryCurSel = buildRetryQueueSelectSql({
+              nowMs,
+              maxAttempts: maxQueueAttempts,
+              seasonYear: currentSeasonYear,
+              limit: curRetryCap,
+            });
+            const retryCurRes = await d1.query(
+              retryCurSel.sql,
+              retryCurSel.params,
+              'daily_select_current_retry'
+            );
+            curRetryIds.push(...pickUniqueIds(retryCurRes.results, curRetryCap));
+          }
+
+          const curPendingCap = currentQuota - curRetryIds.length;
+          if (curPendingCap > 0) {
+            const curSel = buildPendingQueueSelectSql({
+              seasonYear: currentSeasonYear,
+              onlyFinalOrNullScheduleStatus: true,
+              limit: curPendingCap,
+            });
+            const curRes = await d1.query(
+              curSel.sql,
+              curSel.params,
+              'daily_select_current_pending'
+            );
+            curPendingIds.push(...pickUniqueIds(curRes.results, curPendingCap));
+          }
+        }
+
+        // Initial lane selection — Historical seasons (2022–2026, chronological)
+        if (historicalQuota > 0 && historicalSeasonYears.length > 0) {
+          const histRetryCap = Math.min(DEFAULT_DAILY_MAX_HISTORICAL_RETRIES, historicalQuota);
+          if (histRetryCap > 0) {
+            const retryHistSel = buildRetryQueueSelectSql({
+              nowMs,
+              maxAttempts: maxQueueAttempts,
+              seasonYear: null,
+              seasonYears: historicalSeasonYears,
+              limit: histRetryCap,
+            });
+            const retryHistRes = await d1.query(
+              retryHistSel.sql,
+              retryHistSel.params,
+              'daily_select_historical_retry'
+            );
+            histRetryIds.push(...pickUniqueIds(retryHistRes.results, histRetryCap));
+          }
+
+          const histPendingCap = historicalQuota - histRetryIds.length;
+          if (histPendingCap > 0) {
+            const histSel = buildPendingQueueSelectSql({
+              seasonYear: null,
+              seasonYears: historicalSeasonYears,
+              limit: histPendingCap,
+            });
+            const histRes = await d1.query(
+              histSel.sql,
+              histSel.params,
+              'daily_select_historical_pending'
+            );
+            histPendingIds.push(...pickUniqueIds(histRes.results, histPendingCap));
+          }
+        }
+
+        const initialCurrentCount = curRetryIds.length + curPendingIds.length;
+        const initialHistoricalCount = histRetryIds.length + histPendingIds.length;
+        const unusedFromCurrent = Math.max(0, currentQuota - initialCurrentCount);
+        const unusedFromHistorical = Math.max(0, historicalQuota - initialHistoricalCount);
+        let unusedTransferredToHistorical = 0;
+        let unusedTransferredToCurrent = 0;
+
+        // Transfer unused current-season slots to historical lane (preserving max-1 retry cap)
+        if (unusedFromCurrent > 0 && historicalSeasonYears.length > 0) {
+          let extraSlots = unusedFromCurrent;
+          const extraHistRetryCap = Math.min(
+            Math.max(0, DEFAULT_DAILY_MAX_HISTORICAL_RETRIES - histRetryIds.length),
+            extraSlots
+          );
+          if (extraHistRetryCap > 0) {
+            const extraHistRetrySel = buildRetryQueueSelectSql({
+              nowMs,
+              maxAttempts: maxQueueAttempts,
+              seasonYear: null,
+              seasonYears: historicalSeasonYears,
+              limit: histRetryIds.length + extraHistRetryCap,
+            });
+            const extraHistRetryRes = await d1.query(
+              extraHistRetrySel.sql,
+              extraHistRetrySel.params,
+              'daily_select_historical_retry_carryover'
+            );
+            const added = pickUniqueIds(extraHistRetryRes.results, extraHistRetryCap);
+            histRetryIds.push(...added);
+            extraSlots -= added.length;
+            unusedTransferredToHistorical += added.length;
+          }
+          if (extraSlots > 0) {
+            const extraHistPendingSel = buildPendingQueueSelectSql({
+              seasonYear: null,
+              seasonYears: historicalSeasonYears,
+              limit: histPendingIds.length + extraSlots,
+            });
+            const extraHistPendingRes = await d1.query(
+              extraHistPendingSel.sql,
+              extraHistPendingSel.params,
+              'daily_select_historical_pending_carryover'
+            );
+            const added = pickUniqueIds(extraHistPendingRes.results, extraSlots);
+            histPendingIds.push(...added);
+            unusedTransferredToHistorical += added.length;
+          }
+        }
+
+        // Transfer unused historical slots to current-season lane (preserving max-1 retry cap & STATUS_FINAL filter)
+        if (unusedFromHistorical > 0) {
+          let extraSlots = unusedFromHistorical;
+          const extraCurRetryCap = Math.min(
+            Math.max(0, DEFAULT_DAILY_MAX_CURRENT_RETRIES - curRetryIds.length),
+            extraSlots
+          );
+          if (extraCurRetryCap > 0) {
+            const extraCurRetrySel = buildRetryQueueSelectSql({
+              nowMs,
+              maxAttempts: maxQueueAttempts,
+              seasonYear: currentSeasonYear,
+              limit: curRetryIds.length + extraCurRetryCap,
+            });
+            const extraCurRetryRes = await d1.query(
+              extraCurRetrySel.sql,
+              extraCurRetrySel.params,
+              'daily_select_current_retry_carryover'
+            );
+            const added = pickUniqueIds(extraCurRetryRes.results, extraCurRetryCap);
+            curRetryIds.push(...added);
+            extraSlots -= added.length;
+            unusedTransferredToCurrent += added.length;
+          }
+          if (extraSlots > 0) {
+            const extraCurPendingSel = buildPendingQueueSelectSql({
+              seasonYear: currentSeasonYear,
+              onlyFinalOrNullScheduleStatus: true,
+              limit: curPendingIds.length + extraSlots,
+            });
+            const extraCurPendingRes = await d1.query(
+              extraCurPendingSel.sql,
+              extraCurPendingSel.params,
+              'daily_select_current_pending_carryover'
+            );
+            const added = pickUniqueIds(extraCurPendingRes.results, extraSlots);
+            curPendingIds.push(...added);
+            unusedTransferredToCurrent += added.length;
+          }
+        }
+
+        const retryIds = [...curRetryIds, ...histRetryIds];
+        dailySummary.allocation = {
+          maxGames: config.maxGames,
+          currentTarget: currentQuota,
+          historicalTarget: historicalQuota,
+          maxCurrentRetries: DEFAULT_DAILY_MAX_CURRENT_RETRIES,
+          maxHistoricalRetries: DEFAULT_DAILY_MAX_HISTORICAL_RETRIES,
+          currentSelected: curRetryIds.length + curPendingIds.length,
+          historicalSelected: histRetryIds.length + histPendingIds.length,
+          currentRetriesSelected: curRetryIds.length,
+          historicalRetriesSelected: histRetryIds.length,
+          unusedTransferredToHistorical,
+          unusedTransferredToCurrent,
+        };
+
+        // Phase 2: Import selected fresh current-season games (STATUS_FINAL or legacy NULL)
+        if (curPendingIds.length > 0) {
+          gamesRequested += curPendingIds.length;
           const p2 = await processQueueEventIds({
-            eventIds: curIds,
+            eventIds: curPendingIds,
             dryRun: config.dryRun,
             dailyWriteCap: config.dailyWriteCap,
             timeoutMs,
@@ -2886,7 +3144,6 @@ export async function runHistoryImport(
           gamesImported += p2.imported;
           gamesSkipped += p2.skipped;
           gamesErrored += p2.errored;
-          remainingGames = Math.max(0, remainingGames - (p2.imported + p2.skipped + p2.errored));
           if (p2.errored > 0) {
             runWarnings.push(`daily_phase_current_season_errored_${p2.errored}`);
           }
@@ -2895,48 +3152,8 @@ export async function runHistoryImport(
           }
         }
 
-        // Phase 3: Process eligible retryable failures (prioritizing current season)
-        if (finalStatus === 'completed' && remainingGames > 0) {
-          const nowMs = nowImpl();
-          const retryCurSel = buildRetryQueueSelectSql({
-            nowMs,
-            maxAttempts: maxQueueAttempts,
-            seasonYear: currentSeasonYear,
-            limit: remainingGames,
-          });
-          const retryCurRes = await d1.query(
-            retryCurSel.sql,
-            retryCurSel.params,
-            'daily_select_current_retry'
-          );
-          const retryCurIds = retryCurRes.results
-            .map((r) => String(r.event_id ?? '').trim())
-            .filter((id) => /^\d+$/.test(id));
-
-          let retryIds = [...retryCurIds];
-          if (retryIds.length < remainingGames) {
-            const retryAllSel = buildRetryQueueSelectSql({
-              nowMs,
-              maxAttempts: maxQueueAttempts,
-              seasonYear: null,
-              limit: remainingGames,
-            });
-            const retryAllRes = await d1.query(
-              retryAllSel.sql,
-              retryAllSel.params,
-              'daily_select_all_retry'
-            );
-            const seenRetry = new Set(retryIds);
-            for (const row of retryAllRes.results) {
-              const id = String(row.event_id ?? '').trim();
-              if (/^\d+$/.test(id) && !seenRetry.has(id)) {
-                seenRetry.add(id);
-                retryIds.push(id);
-              }
-            }
-            retryIds = retryIds.slice(0, remainingGames);
-          }
-
+        // Phase 3: Process lane-scoped eligible retryable failures (max 1 current, max 1 historical)
+        if (finalStatus === 'completed' && retryIds.length > 0) {
           gamesRequested += retryIds.length;
           const p3 = await processQueueEventIds({
             eventIds: retryIds,
@@ -2962,7 +3179,6 @@ export async function runHistoryImport(
           gamesImported += p3.imported;
           gamesSkipped += p3.skipped;
           gamesErrored += p3.errored;
-          remainingGames = Math.max(0, remainingGames - (p3.imported + p3.skipped + p3.errored));
           if (p3.errored > 0) {
             runWarnings.push(`daily_phase_retries_errored_${p3.errored}`);
           }
@@ -2971,21 +3187,11 @@ export async function runHistoryImport(
           }
         }
 
-        // Phase 4: Continue historical backfill across 2022-2026
-        if (finalStatus === 'completed' && remainingGames > 0 && historicalSeasonYears.length > 0) {
-          const histSel = buildPendingQueueSelectSql({
-            seasonYear: null,
-            seasonYears: historicalSeasonYears,
-            limit: remainingGames,
-          });
-          const histRes = await d1.query(histSel.sql, histSel.params, 'daily_select_historical_pending');
-          const histIds = histRes.results
-            .map((r) => String(r.event_id ?? '').trim())
-            .filter((id) => /^\d+$/.test(id));
-          gamesRequested += histIds.length;
-
+        // Phase 4: Import selected historical backfill games across 2022–2026 (chronological)
+        if (finalStatus === 'completed' && histPendingIds.length > 0) {
+          gamesRequested += histPendingIds.length;
           const p4 = await processQueueEventIds({
-            eventIds: histIds,
+            eventIds: histPendingIds,
             dryRun: config.dryRun,
             dailyWriteCap: config.dailyWriteCap,
             timeoutMs,
