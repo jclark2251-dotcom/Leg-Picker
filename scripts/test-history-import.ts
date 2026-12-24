@@ -4135,6 +4135,191 @@ async function main() {
     db.close();
   });
 
+  await test('Balanced daily carryover retry cap: 0 current eligible with >=2 historical retries caps historical retries at 1 and fills 4 fresh historical games', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 24, 16, 0, 0);
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('94001', 2027, 2, '2026-12-20T00:00Z', 'STATUS_SCHEDULED', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94002', 2027, 2, '2026-12-18T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'backoff', ?2, ?3),
+         ('94003', 2027, 2, '2026-12-17T00:00Z', 'STATUS_FINAL', 'permanent_error', 5, 503, 'max_attempts_reached', 0, ?3),
+         ('94101', 2025, 2, '2025-01-01T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?3),
+         ('94102', 2025, 2, '2025-01-02T00:00Z', 'STATUS_FINAL', 'error', 2, 503, 'prev', ?1, ?3),
+         ('94103', 2025, 2, '2025-01-03T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'backoff', ?2, ?3),
+         ('94104', 2025, 2, '2025-01-04T00:00Z', 'STATUS_FINAL', 'error', 5, 503, 'exhausted_attempts', ?1, ?3),
+         ('94111', 2025, 2, '2025-01-10T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94112', 2025, 2, '2025-01-11T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94113', 2025, 2, '2025-01-12T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94114', 2025, 2, '2025-01-13T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94115', 2025, 2, '2025-01-14T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3)`
+    ).run(now - 5_000, now + 60 * 60 * 1000, now - 60_000);
+
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    const fetchOrder: string[] = [];
+    const res = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      {
+        fetchImpl: makeBalancedFetch({
+          fetchOrder,
+          seasonYearForId: (e) => (e.startsWith('940') ? 2027 : 2025),
+          dateForId: () => '2025-01-10T00:00Z',
+        }),
+        d1Client: d1,
+        sleepImpl: async () => {},
+        nowImpl: () => now,
+        log: () => {},
+      }
+    );
+    assert.equal(res.status, 'completed');
+    assert.deepEqual(fetchOrder, ['94101', '94111', '94112', '94113', '94114']);
+    assert.equal(new Set(fetchOrder).size, 5);
+    assert.equal(res.daily!.allocation!.currentSelected, 0);
+    assert.equal(res.daily!.allocation!.historicalSelected, 5);
+    assert.equal(res.daily!.allocation!.currentRetriesSelected, 0);
+    assert.equal(res.daily!.allocation!.historicalRetriesSelected, 1);
+    assert.equal(res.daily!.allocation!.unusedTransferredToHistorical, 2);
+    assert.equal(res.daily!.retries.imported, 1);
+    assert.equal(res.daily!.historicalBackfill.imported, 4);
+    assert.ok(!fetchOrder.includes('94102'));
+    assert.ok(!fetchOrder.includes('94103'));
+    assert.ok(!fetchOrder.includes('94104'));
+    assert.ok(!fetchOrder.includes('94115'));
+    db.close();
+  });
+
+  await test('Balanced daily carryover retry cap (reverse): 0 historical eligible with >=2 current retries caps current retries at 1 and fills 4 fresh current games', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 24, 16, 30, 0);
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('94203', 2025, 2, '2025-01-03T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'backoff', ?2, ?3),
+         ('94204', 2025, 2, '2025-01-04T00:00Z', 'STATUS_FINAL', 'error', 5, 503, 'exhausted_attempts', ?1, ?3),
+         ('94201', 2027, 2, '2026-12-10T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?3),
+         ('94202', 2027, 2, '2026-12-11T00:00Z', 'STATUS_FINAL', 'error', 2, 503, 'prev', ?1, ?3),
+         ('94205', 2027, 2, '2026-12-12T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'backoff', ?2, ?3),
+         ('94206', 2027, 2, '2026-12-13T00:00Z', 'STATUS_FINAL', 'permanent_error', 5, 404, 'http_404_permanent', 0, ?3),
+         ('94211', 2027, 2, '2026-12-20T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94212', 2027, 2, '2026-12-21T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94213', 2027, 2, '2026-12-22T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94214', 2027, 2, '2026-12-23T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3),
+         ('94215', 2027, 2, '2026-12-24T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?3)`
+    ).run(now - 5_000, now + 60 * 60 * 1000, now - 60_000);
+
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    const fetchOrder: string[] = [];
+    const res = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      {
+        fetchImpl: makeBalancedFetch({
+          fetchOrder,
+          seasonYearForId: (e) => (e === '94203' || e === '94204' ? 2025 : 2027),
+          dateForId: () => '2026-12-20T00:00Z',
+        }),
+        d1Client: d1,
+        sleepImpl: async () => {},
+        nowImpl: () => now,
+        log: () => {},
+      }
+    );
+    assert.equal(res.status, 'completed');
+    assert.deepEqual(fetchOrder, ['94211', '94212', '94213', '94214', '94201']);
+    assert.equal(new Set(fetchOrder).size, 5);
+    assert.equal(res.daily!.allocation!.historicalSelected, 0);
+    assert.equal(res.daily!.allocation!.currentSelected, 5);
+    assert.equal(res.daily!.allocation!.historicalRetriesSelected, 0);
+    assert.equal(res.daily!.allocation!.currentRetriesSelected, 1);
+    assert.equal(res.daily!.allocation!.unusedTransferredToCurrent, 3);
+    assert.equal(res.daily!.currentSeason.imported, 4);
+    assert.equal(res.daily!.retries.imported, 1);
+    assert.ok(!fetchOrder.includes('94202'));
+    assert.ok(!fetchOrder.includes('94203'));
+    assert.ok(!fetchOrder.includes('94204'));
+    assert.ok(!fetchOrder.includes('94205'));
+    assert.ok(!fetchOrder.includes('94206'));
+    assert.ok(!fetchOrder.includes('94215'));
+    db.close();
+  });
+
+  await test('Balanced daily carryover retry cap (mixed): 1 current retry and 0 fresh current transfers 1 slot to historical while both lanes stay capped at 1 retry', async () => {
+    const db = await openInMemoryDb();
+    const now = Date.UTC(2026, 11, 24, 17, 0, 0);
+    db.prepare(
+      `INSERT INTO hist_game_queue (event_id, discovered_season_year, discovered_season_type, scheduled_date_utc, schedule_status, state, attempts, last_http_status, last_error, next_retry_at, updated_at)
+       VALUES
+         ('94301', 2027, 2, '2026-12-10T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?2),
+         ('94302', 2027, 2, '2026-12-11T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?2),
+         ('94321', 2025, 2, '2025-01-01T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?2),
+         ('94322', 2025, 2, '2025-01-02T00:00Z', 'STATUS_FINAL', 'error', 1, 503, 'prev', ?1, ?2),
+         ('94331', 2025, 2, '2025-01-10T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?2),
+         ('94332', 2025, 2, '2025-01-11T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?2),
+         ('94333', 2025, 2, '2025-01-12T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?2),
+         ('94334', 2025, 2, '2025-01-13T00:00Z', 'STATUS_FINAL', 'pending', 0, NULL, NULL, 0, ?2)`
+    ).run(now - 5_000, now - 60_000);
+
+    const d1 = new SqliteMockD1(db, () => now, (_l, _s, changes) => (changes > 0 ? 1 : 0));
+    const fetchOrder: string[] = [];
+    const res = await runHistoryImport(
+      {
+        mode: 'daily',
+        accountId: 'acc',
+        databaseId: ALLOWED_HISTORY_DB_ID,
+        apiToken: 'tok',
+        maxGames: 5,
+        maxQueueAttempts: 5,
+        dailyWriteCap: DEFAULT_DAILY_WRITE_CAP,
+        pacingMs: 1000,
+        dryRun: false,
+      },
+      {
+        fetchImpl: makeBalancedFetch({
+          fetchOrder,
+          seasonYearForId: (e) => (e.startsWith('9430') ? 2027 : 2025),
+          dateForId: (e) => (e.startsWith('9430') ? '2026-12-10T00:00Z' : '2025-01-10T00:00Z'),
+        }),
+        d1Client: d1,
+        sleepImpl: async () => {},
+        nowImpl: () => now,
+        log: () => {},
+      }
+    );
+    assert.equal(res.status, 'completed');
+    assert.deepEqual(fetchOrder, ['94301', '94321', '94331', '94332', '94333']);
+    assert.equal(new Set(fetchOrder).size, 5);
+    assert.equal(res.daily!.allocation!.currentSelected, 1);
+    assert.equal(res.daily!.allocation!.historicalSelected, 4);
+    assert.equal(res.daily!.allocation!.currentRetriesSelected, 1);
+    assert.equal(res.daily!.allocation!.historicalRetriesSelected, 1);
+    assert.equal(res.daily!.allocation!.unusedTransferredToHistorical, 1);
+    assert.equal(res.daily!.retries.imported, 2);
+    assert.equal(res.daily!.historicalBackfill.imported, 3);
+    assert.ok(!fetchOrder.includes('94302'));
+    assert.ok(!fetchOrder.includes('94322'));
+    assert.ok(!fetchOrder.includes('94334'));
+    db.close();
+  });
+
   console.log(`\nALL ${passed} HISTORY IMPORT OFFLINE TESTS PASSED`);
 }
 
