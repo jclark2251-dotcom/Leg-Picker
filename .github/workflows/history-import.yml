@@ -1,15 +1,15 @@
-# INACTIVE TEMPLATE — DO NOT MOVE TO .github/workflows/ UNTIL EXPLICITLY APPROVED.
-# Kept outside .github/workflows/ with a .disabled extension so GitHub Actions
-# cannot discover, schedule, or execute this file automatically.
+# Manual-only GitHub Actions workflow for the Leg-Picker historical NBA collector.
+# There is no schedule trigger — runs are started exclusively via workflow_dispatch.
 #
-# When live Phase 3B is approved:
-#   1. Create dedicated Cloudflare API token (leg-picker-history-d1-importer)
-#      with minimum D1 edit scope and verify token scoping in Cloudflare UI.
-#   2. Add the 3 GitHub Actions secrets documented in history/SETUP.md:
-#        - CLOUDFLARE_API_TOKEN
-#        - CLOUDFLARE_ACCOUNT_ID
-#        - HISTORY_D1_DATABASE_ID (ce896b72-bf03-451b-ac13-0ed3149fc4be)
-#   3. Copy/rename this file to .github/workflows/history-import.yml.
+# Safety & database isolation:
+#   - Targets ONLY the dedicated leg-picker-history D1 database
+#     (ce896b72-bf03-451b-ac13-0ed3149fc4be).
+#   - The collector script independently allowlists the history database ID and
+#     hard-blocks the live database ID (leg-picker-push).
+#   - Non-dry-run imports require the following GitHub Actions secrets:
+#       * CLOUDFLARE_API_TOKEN
+#       * CLOUDFLARE_ACCOUNT_ID
+#       * HISTORY_D1_DATABASE_ID
 #
 # Note: workflow input mode 'test_sample' maps internally to
 #       hist_collection_runs.mode = 'recheck' (no schema migration required).
@@ -27,6 +27,7 @@ on:
         options:
           - test_sample
           - discover
+          - daily
           - backfill
           - retry
           - recheck
