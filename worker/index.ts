@@ -24,6 +24,7 @@ import {
   verifyFirebaseIdToken,
 } from './firestore';
 import { handleHistoryApiRequest } from './history';
+import { handleModelLabApiRequest } from './modelLab';
 import {
   clearUserOddsKeyWorker,
   fetchLiveOddsWorker,
@@ -1037,6 +1038,11 @@ export default {
     if (url.pathname === '/api/history' || url.pathname.startsWith('/api/history/')) {
       const historyResponse = await handleHistoryApiRequest(request, env);
       if (historyResponse) return historyResponse;
+    }
+
+    if (url.pathname === '/api/model-lab' || url.pathname.startsWith('/api/model-lab/')) {
+      const modelLabResponse = await handleModelLabApiRequest(request, env);
+      if (modelLabResponse) return modelLabResponse;
     }
 
     if (url.pathname.startsWith('/api/')) {
