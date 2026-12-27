@@ -45,12 +45,12 @@ on:
         description: "Max games to process (hard cap 15 in test_sample)"
         required: true
         type: string
-        default: "15"
+        default: "250"
       daily_write_cap:
         description: "Hard cap on actual D1 meta.rows_written per UTC day (max 5000 in test_sample, 45000 otherwise)"
         required: true
         type: string
-        default: "5000"
+        default: "20000"
       pacing_ms:
         description: "Delay in ms after each ESPN request (minimum 1000)"
         required: true
@@ -75,7 +75,7 @@ jobs:
   import:
     name: Run historical NBA collector
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 180
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
