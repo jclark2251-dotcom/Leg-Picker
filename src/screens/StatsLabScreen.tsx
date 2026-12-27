@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
+  ChevronRight,
   Database,
   Loader2,
   LogIn,
@@ -28,10 +29,12 @@ import {
   getStatsLabBackLabel,
   popStatsLabNav,
   pushStatsLabGame,
+  pushStatsLabModelLab,
   pushStatsLabPlayer,
   type StatsLabNavEntry,
   updateTopStatsLabPlayerSeason,
 } from '../lib/statsLabNav';
+import type { ModelLabCacheSnapshot } from '../lib/modelLabApi';
 import { StatsLabPlayerExplorer } from '../components/StatsLabPlayerExplorer';
 import {
   type PlayerProfileCacheSnapshot,
@@ -39,6 +42,7 @@ import {
 } from '../components/StatsLabPlayerProfile';
 import { StatsLabGameExplorer } from '../components/StatsLabGameExplorer';
 import { StatsLabGameDetail } from '../components/StatsLabGameDetail';
+import { StatsLabModelPerformanceLab } from '../components/StatsLabModelPerformanceLab';
 
 interface StatsLabScreenProps {
   user: User | null;
@@ -145,6 +149,7 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
 
   const playerCacheRef = useRef<Map<string, PlayerProfileCacheSnapshot>>(new Map());
   const gameCacheRef = useRef<Map<string, HistoryGameDetailResponse>>(new Map());
+  const modelLabCacheRef = useRef<ModelLabCacheSnapshot | null>(null);
 
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedQuery, setAppliedQuery] = useState<string>('');
@@ -427,6 +432,12 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     window.scrollTo({ top: 0 });
   };
 
+  const handleOpenModelLab = () => {
+    const currentScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    setNavStack((prev) => pushStatsLabModelLab(prev, currentScrollY));
+    window.scrollTo({ top: 0 });
+  };
+
   const handlePlayerSeasonChange = useCallback(
     (seasonYear: number | null) => {
       setNavStack((prev) => updateTopStatsLabPlayerSeason(prev, seasonYear));
@@ -439,6 +450,15 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
     const returningToExplorer = activeNavStack.length <= 1;
     setNavStack((prev) => popStatsLabNav(prev));
     if (returningToExplorer && topEntry) {
+      if (topEntry.kind === 'model_lab') {
+        const restoreY = topEntry.scrollY;
+        window.setTimeout(() => {
+          const el = document.getElementById('stats-lab-model-lab-entry');
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          else if (restoreY > 0) window.scrollTo({ top: restoreY });
+        }, 30);
+        return;
+      }
       const targetId =
         topEntry.kind === 'game' ? 'stats-lab-games' : 'stats-lab-players';
       if (topEntry.kind === 'game') {
@@ -581,6 +601,20 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
 
   const activeEntry = getActiveStatsLabEntry(activeNavStack);
   const activeBackLabel = getStatsLabBackLabel(activeNavStack);
+
+  if (activeEntry?.kind === 'model_lab') {
+    return (
+      <StatsLabModelPerformanceLab
+        backLabel={activeBackLabel}
+        initialCache={modelLabCacheRef.current}
+        onCacheChange={(snapshot) => {
+          modelLabCacheRef.current = snapshot;
+        }}
+        onOpenAuth={onOpenAuth}
+        onBack={handleBackNavigation}
+      />
+    );
+  }
 
   if (activeEntry?.kind === 'player') {
     const cacheKey = `${activeEntry.playerId}:${activeEntry.seasonYear ?? 'all'}`;
@@ -740,6 +774,24 @@ export const StatsLabScreen: React.FC<StatsLabScreenProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Model Performance Lab Navigation Entry */}
+      <button
+        id="stats-lab-model-lab-entry"
+        type="button"
+        onClick={handleOpenModelLab}
+        className="w-full text-left rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3 active:scale-[0.99] transition-transform focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ff5a1f]/40"
+      >
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-slate-900 dark:text-white">
+            Model Performance Lab
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Compare points prediction models on completed historical games
+          </p>
+        </div>
+        <ChevronRight className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" aria-hidden="true" />
+      </button>
 
       {/* Last Successful Import */}
       <section className="rounded-2xl bg-white dark:bg-[#141922] border border-slate-200 dark:border-slate-800 p-4 space-y-3">

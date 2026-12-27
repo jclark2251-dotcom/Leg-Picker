@@ -11,7 +11,15 @@ export interface StatsLabGameNavEntry {
   scrollY: number;
 }
 
-export type StatsLabNavEntry = StatsLabPlayerNavEntry | StatsLabGameNavEntry;
+export interface StatsLabModelLabNavEntry {
+  kind: 'model_lab';
+  scrollY: number;
+}
+
+export type StatsLabNavEntry =
+  | StatsLabPlayerNavEntry
+  | StatsLabGameNavEntry
+  | StatsLabModelLabNavEntry;
 
 export function getActiveStatsLabEntry(
   stack: StatsLabNavEntry[]
@@ -78,6 +86,30 @@ export function pushStatsLabGame(
   ];
 }
 
+export function pushStatsLabModelLab(
+  stack: StatsLabNavEntry[],
+  currentScrollY = 0
+): StatsLabNavEntry[] {
+  const safeScroll = Number.isFinite(currentScrollY) && currentScrollY > 0 ? currentScrollY : 0;
+  const top = getActiveStatsLabEntry(stack);
+  if (top?.kind === 'model_lab') {
+    return stack;
+  }
+  const updated =
+    stack.length > 0
+      ? stack.map((entry, idx) =>
+          idx === stack.length - 1 ? { ...entry, scrollY: safeScroll } : entry
+        )
+      : [];
+  return [
+    ...updated,
+    {
+      kind: 'model_lab',
+      scrollY: 0,
+    },
+  ];
+}
+
 export function updateTopStatsLabPlayerSeason(
   stack: StatsLabNavEntry[],
   seasonYear: number | null
@@ -103,12 +135,16 @@ export function getStatsLabHeaderTitle(stack: StatsLabNavEntry[]): string {
   const top = getActiveStatsLabEntry(stack);
   if (top?.kind === 'player') return 'Player Profile';
   if (top?.kind === 'game') return 'Game Details';
+  if (top?.kind === 'model_lab') return 'Model Performance Lab';
   return 'Stats Lab';
 }
 
 export function getStatsLabBackLabel(stack: StatsLabNavEntry[]): string {
   const top = getActiveStatsLabEntry(stack);
   const prev = getPreviousStatsLabEntry(stack);
+  if (top?.kind === 'model_lab') {
+    return 'Back to Stats Lab';
+  }
   if (top?.kind === 'player') {
     if (prev?.kind === 'game') return 'Back to Game';
     if (prev?.kind === 'player') return 'Back to Player';
