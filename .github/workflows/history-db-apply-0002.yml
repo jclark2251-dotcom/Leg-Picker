@@ -1,0 +1,271 @@
+name: Apply History DB Model Lab Migration 0002
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm the history database"
+        required: true
+        type: string
+      confirm_migration:
+        description: "Type I_CONFIRM_APPLY_HISTORY_MIGRATION_0002 to authorize migration 0002"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-db-apply-migration-0002
+  cancel-in-progress: false
+
+jobs:
+  apply-migration-0002:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify explicit confirmations and database target
+        env:
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          CONFIRM_MIGRATION: ${{ inputs.confirm_migration }}
+          HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_TARGET" != "HISTORY_DB" ]; then
+            echo "BLOCKED: confirm_target must equal HISTORY_DB."
+            exit 1
+          fi
+          if [ "$CONFIRM_MIGRATION" != "I_CONFIRM_APPLY_HISTORY_MIGRATION_0002" ]; then
+            echo "BLOCKED: exact migration confirmation is required."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: live push database target."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "BLOCKED: unexpected database UUID."
+            exit 1
+          fi
+
+      - name: Inspect and verify exact pre-apply state
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=inspect --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" > artifacts/history-db-0002-preflight.log 2>&1
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const initialChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const migrationChecksum =
+            'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d';
+          const raw = fs.readFileSync('artifacts/history-db-0002-preflight.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The inspect command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-0002-preflight.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+
+          const report = result.report;
+          if (
+            result.mode !== 'inspect' ||
+            result.statementsExecuted !== 0 ||
+            !report ||
+            report.trackingTablePresent !== true ||
+            report.histSchemaIntact !== true ||
+            !Array.isArray(report.unexpectedObjects) ||
+            report.unexpectedObjects.length !== 0
+          ) {
+            throw new Error('Preflight inspection did not pass the required read-only schema checks.');
+          }
+          if (!Array.isArray(report.migrations)) {
+            throw new Error('Preflight inspection did not include migration results.');
+          }
+
+          const migrations = new Map(report.migrations.map((migration) => [migration.name, migration]));
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'applied' ||
+            initial.recordedStatus !== 'baseline_verified' ||
+            initial.recordedChecksumSha256 !== initialChecksum
+          ) {
+            throw new Error('Migration 0001 is not recorded as the exact verified baseline.');
+          }
+
+          const second = migrations.get('0002_model_lab_experiments.sql');
+          if (
+            !second ||
+            second.status !== 'pending' ||
+            second.safeToApply !== true ||
+            second.fileChecksumSha256 !== migrationChecksum ||
+            second.expectedChecksumSha256 !== migrationChecksum ||
+            !Array.isArray(second.reasons) ||
+            second.reasons.some((reason) => /prerequisite/i.test(reason))
+          ) {
+            throw new Error('Migration 0002 is not pending with the exact checksum and satisfied prerequisites.');
+          }
+
+          const third = migrations.get('0003_model_lab_write_safety.sql');
+          if (
+            !third ||
+            third.status !== 'missing_prerequisite' ||
+            third.recordedStatus !== null ||
+            third.recordedChecksumSha256 !== null
+          ) {
+            throw new Error('Migration 0003 is not in the expected missing-prerequisite, unrecorded state.');
+          }
+
+          if (
+            report.migrations.some(
+              (migration) =>
+                migration.name !== '0001_initial_schema.sql' &&
+                (migration.status === 'applied' ||
+                  migration.recordedStatus !== null ||
+                  migration.recordedChecksumSha256 !== null)
+            )
+          ) {
+            throw new Error('A migration beyond 0001 is already recorded; refusing to write.');
+          }
+
+          console.log('Verified read-only preflight; only migration 0002 is eligible to apply.');
+          NODE
+
+      - name: Apply migration 0002 only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=apply --migration=0002_model_lab_experiments.sql --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" --dry-run=false --confirm-write=I_CONFIRM_MIGRATE_HISTORY_DB > artifacts/history-db-0002-apply.log 2>&1
+
+      - name: Verify migration 0002 apply result
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const initialChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const migrationChecksum =
+            'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d';
+          const expectedObjects = [
+            'table:mlab_model_versions',
+            'table:mlab_experiments',
+            'table:mlab_experiment_breakdowns',
+            'index:idx_mlab_experiments_status_created',
+            'index:idx_mlab_experiments_model_ver',
+            'unique:mlab_model_versions(model_id,config_hash)',
+            'trigger:trg_mlab_model_versions_no_update',
+            'trigger:trg_mlab_model_versions_no_delete',
+            'trigger:trg_mlab_experiments_no_status_reopen',
+            'trigger:trg_mlab_experiments_lock_completed_metrics',
+            'trigger:trg_mlab_experiments_no_delete_completed',
+            'trigger:trg_mlab_breakdowns_no_update_completed',
+            'trigger:trg_mlab_breakdowns_no_delete_completed',
+          ];
+          const raw = fs.readFileSync('artifacts/history-db-0002-apply.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The apply command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-0002-apply.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+
+          const report = result.report;
+          if (
+            result.mode !== 'apply' ||
+            result.appliedMigration !== '0002_model_lab_experiments.sql' ||
+            !Number.isInteger(result.statementsExecuted) ||
+            result.statementsExecuted <= 0 ||
+            result.statementsExecuted !== result.statementsPlanned ||
+            !report ||
+            report.trackingTablePresent !== true ||
+            report.histSchemaIntact !== true ||
+            !Array.isArray(report.unexpectedObjects) ||
+            report.unexpectedObjects.length !== 0 ||
+            report.overallStatus !== 'pending_migrations'
+          ) {
+            throw new Error('Migration 0002 apply result did not pass the required post-write checks.');
+          }
+          if (!Array.isArray(report.migrations)) {
+            throw new Error('Apply result did not include migration results.');
+          }
+
+          const migrations = new Map(report.migrations.map((migration) => [migration.name, migration]));
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'applied' ||
+            initial.recordedStatus !== 'baseline_verified' ||
+            initial.recordedChecksumSha256 !== initialChecksum
+          ) {
+            throw new Error('Migration 0001 baseline changed or no longer has its exact checksum.');
+          }
+
+          const second = migrations.get('0002_model_lab_experiments.sql');
+          if (
+            !second ||
+            second.status !== 'applied' ||
+            second.recordedStatus !== 'applied' ||
+            second.fileChecksumSha256 !== migrationChecksum ||
+            second.expectedChecksumSha256 !== migrationChecksum ||
+            second.recordedChecksumSha256 !== migrationChecksum ||
+            !Array.isArray(second.missingObjects) ||
+            second.missingObjects.length !== 0 ||
+            !Array.isArray(second.presentObjects)
+          ) {
+            throw new Error('Migration 0002 is not recorded applied with the exact checksum and complete schema.');
+          }
+          for (const objectName of expectedObjects) {
+            if (!second.presentObjects.includes(objectName)) {
+              throw new Error(`Migration 0002 post-apply verification is missing ${objectName}.`);
+            }
+          }
+
+          const third = migrations.get('0003_model_lab_write_safety.sql');
+          if (
+            !third ||
+            third.status !== 'pending' ||
+            third.recordedStatus !== null ||
+            third.recordedChecksumSha256 !== null
+          ) {
+            throw new Error('Migration 0003 must remain pending and unrecorded after migration 0002.');
+          }
+
+          console.log(
+            `Verified migration 0002: ${result.statementsExecuted}/${result.statementsPlanned} statements executed; expected objects and migration records are intact.`
+          );
+          NODE
+
+      - name: Upload preflight and apply output
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-db-apply-migration-0002
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
