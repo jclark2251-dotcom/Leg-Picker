@@ -31,9 +31,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: npm install
-
       - name: Verify database target
         run: |
           set -euo pipefail
