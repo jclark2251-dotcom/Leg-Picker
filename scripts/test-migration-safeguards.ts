@@ -84,7 +84,7 @@ async function applyFileRaw(db: NodeSqliteDatabase, name: string): Promise<void>
 
 async function runTests() {
   let passed = 0;
-  const total = 19;
+  const total = 20;
   async function test(name: string, fn: () => Promise<void>) {
     await fn();
     passed++;
@@ -488,7 +488,18 @@ async function runTests() {
     db.close();
   });
 
-  // 15. Unexpected schema object detected and blocks apply/baseline
+  // 15. Cloudflare system object is excluded from unexpected schema objects
+  await test('Cloudflare _cf_KV system table is ignored by schema verification', async () => {
+    const db = await openEmptyDb();
+    const d1 = new SqliteMigrationD1(db);
+    db.exec('CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB)');
+    const report = await verifyHistorySchemaAndMigrations(d1);
+    assert.deepEqual(report.unexpectedObjects, []);
+    assert.equal(report.migrations[0].safeToApply, true);
+    db.close();
+  });
+
+  // 16. Unexpected schema object detected and blocks apply/baseline
   await test('Unexpected schema object is reported and blocks apply or baseline', async () => {
     const db = await openEmptyDb();
     const d1 = new SqliteMigrationD1(db);
@@ -506,10 +517,21 @@ async function runTests() {
         }),
       /unexpected schema objects/
     );
+    await assert.rejects(
+      () =>
+        recordVerifiedBaseline(d1, {
+          databaseId: ALLOWED_HISTORY_DB_ID,
+          migrationName: '0001_initial_schema.sql',
+          dryRun: false,
+          confirmWritePhrase: MIGRATION_CONFIRM_PHRASE,
+        }),
+      /unexpected schema objects/
+    );
+    assert.equal(d1.writeCalls, 0);
     db.close();
   });
 
-  // 16. Live push database UUID hard-blocked
+  // 17. Live push database UUID hard-blocked
   await test('Live push database UUID is strictly hard-blocked', async () => {
     const db = await openEmptyDb();
     const d1 = new SqliteMigrationD1(db);
@@ -525,7 +547,7 @@ async function runTests() {
     db.close();
   });
 
-  // 17. Wrong/unknown database UUID rejected
+  // 18. Wrong/unknown database UUID rejected
   await test('Unknown database UUID is rejected before any query executes', async () => {
     const db = await openEmptyDb();
     const d1 = new SqliteMigrationD1(db);
@@ -541,7 +563,7 @@ async function runTests() {
     db.close();
   });
 
-  // 18. Write confirmation phrase required when dryRun is false
+  // 19. Write confirmation phrase required when dryRun is false
   await test('Non-dry-run apply requires explicit confirmation phrase', async () => {
     const db = await openEmptyDb();
     const d1 = new SqliteMigrationD1(db);
@@ -559,7 +581,7 @@ async function runTests() {
     db.close();
   });
 
-  // 19. Interrupted / failed migration does NOT get recorded as applied
+  // 20. Interrupted / failed migration does NOT get recorded as applied
   await test('Failed mid-migration stops immediately without recording success and reports partially_applied', async () => {
     const db = await openEmptyDb();
     const setupD1 = new SqliteMigrationD1(db);

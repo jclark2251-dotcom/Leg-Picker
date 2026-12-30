@@ -374,6 +374,7 @@ function isWithoutRowidSql(sqlText: string | null | undefined): boolean {
 const EXPECTED_NON_MIGRATION_OBJECTS = new Set([
   MIGRATION_TRACKING_TABLE,
   'd1_migrations',
+  '_cf_KV',
 ]);
 
 async function readMasterObjects(d1: D1Client): Promise<
