@@ -36,6 +36,10 @@ const MIGRATION_0002 = fs.readFileSync(
   path.resolve('history/migrations/0002_model_lab_experiments.sql'),
   'utf-8'
 );
+const MIGRATION_0003 = fs.readFileSync(
+  path.resolve('history/migrations/0003_model_lab_write_safety.sql'),
+  'utf-8'
+);
 
 const FIXED_NOW_MS = Date.parse('2026-12-30T10:00:00.000Z');
 const FIXED_DAY_UTC = '2026-12-30';
@@ -66,6 +70,7 @@ async function createLocalHistoryD1(options: { failBatchAtIndex?: number } = {})
   const rawDb = new mod.DatabaseSync(':memory:');
   rawDb.exec(MIGRATION_0001);
   rawDb.exec(MIGRATION_0002);
+  rawDb.exec(MIGRATION_0003);
 
   // Seed historical teams, players, games, and player-game stats
   rawDb
@@ -151,13 +156,17 @@ async function createLocalHistoryD1(options: { failBatchAtIndex?: number } = {})
 
   const writeStatements: string[] = [];
   const assertNoHistWrite = (sql: string) => {
-    const upper = sql.toUpperCase();
-    if (/\b(INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP)\b/.test(upper)) {
-      assert.equal(
-        /\bHIST_[A-Z0-9_]+\b/.test(upper),
-        false,
-        `WRITE ISOLATION VIOLATION: SQL attempted to mutate hist_* table: ${sql}`
+    const upper = sql.replace(/\s+/g, ' ').trim().toUpperCase();
+    const mutatesHist =
+      /\b(?:INSERT(?:\s+OR\s+[A-Z]+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+[A-Z]+)?|DELETE\s+FROM|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|TRIGGER))\s+HIST_[A-Z0-9_]+\b/.test(
+        upper
       );
+    assert.equal(
+      mutatesHist,
+      false,
+      `WRITE ISOLATION VIOLATION: SQL attempted to mutate hist_* table: ${sql}`
+    );
+    if (/^(?:INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP)\b/.test(upper)) {
       writeStatements.push(sql);
     }
   };
@@ -510,6 +519,7 @@ async function main(): Promise<void> {
         .all()
         .map((r) => String(r.name));
       assert.deepEqual(tables.sort(), [
+        'mlab_daily_write_ledger',
         'mlab_experiment_breakdowns',
         'mlab_experiments',
         'mlab_model_versions',

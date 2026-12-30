@@ -4,6 +4,7 @@ import {
   ELIGIBILITY_RULES_VERSION,
   EVALUATION_ENGINE_VERSION,
   POINTS_BAND_DEFINITIONS,
+  canonicalizeJson,
   computeModelConfigHash,
   createClaudeExperimentalModel,
   createDefaultModels,
@@ -59,6 +60,13 @@ export const MLAB_MAX_PREDICTIONS_PAGE_SIZE = 200;
 export const MLAB_MAX_PREDICTIONS_PAGE = 10_000;
 export const MLAB_MAX_EXPERIMENT_NAME_LEN = 160;
 export const MLAB_MAX_NOTE_LEN = 4_000;
+
+// Index-inclusive D1 row-write accounting constants (matches migrations 0002 + 0003)
+export const MLAB_MODEL_VERSION_INSERT_WRITES = 2; // 1 table + 1 unique autoindex
+export const MLAB_EXPERIMENT_INSERT_WRITES = 4; // 1 table + 2 secondary indexes + 1 unique dedupe index
+export const MLAB_EXPERIMENT_PATCH_WRITES = 3; // 1 table + up to 2 index ops on status change
+export const MLAB_BREAKDOWN_INSERT_WRITES = 1; // 1 table + 0 secondary indexes
+export const MLAB_LEDGER_OVERHEAD_WRITES = 3; // 1 init INSERT OR IGNORE + 1 reserve UPDATE + 1 reconcile UPDATE
 
 const MLAB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{2,127}$/;
 const MLAB_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{7,127}$/;
@@ -147,13 +155,21 @@ const FORBIDDEN_CLIENT_METRIC_KEYS = new Set([
   'target_games_count',
 ]);
 
-const ALLOWED_PATCH_KEYS = new Set([
+const MUTABLE_PATCH_KEYS = new Set([
   'experiment_name',
   'status',
   'hypothesis',
   'changes_summary',
   'results_observations',
   'decision_notes',
+]);
+
+const ALLOWED_PATCH_KEYS = new Set([
+  ...MUTABLE_PATCH_KEYS,
+  'expectedUpdatedAt',
+  'expected_updated_at',
+  'expectedRevision',
+  'expected_revision',
 ]);
 
 const VALID_EXPERIMENT_STATUSES = new Set([
@@ -185,10 +201,23 @@ export interface ModelLabWriteBudgetCheck {
   dayUtc: string;
   dailyWriteCap: number | null;
   collectorUsedToday: number;
+  collectorReservedToday: number;
   mlabEstimatedUsedToday: number;
+  mlabActualUsedToday: number;
   usedToday: number;
   remainingBudget: number | null;
   estimatedWrites: number;
+  ledgerOverheadWrites: number;
+  reservedTotalWrites: number;
+}
+
+export interface ModelLabWriteReservation {
+  dayUtc: string;
+  dailyWriteCap: number;
+  payloadWritesReserved: number;
+  ledgerOverheadWrites: number;
+  totalReserved: number;
+  budgetBefore: ModelLabWriteBudgetCheck;
 }
 
 export interface ModelLabExperimentsHandlerDeps {
@@ -227,21 +256,53 @@ function toSafeInt(val: unknown): number {
   return 0;
 }
 
+function isUniqueOrConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed|PRIMARY KEY constraint failed|SQLITE_CONSTRAINT/i.test(msg);
+}
+
+function isTriggerAbortError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /immutable|cannot revert|cannot be deleted|SQLITE_ABORT|RAISE\(ABORT\)/i.test(msg);
+}
+
+function isConfirmedRollbackError(err: unknown): boolean {
+  return isUniqueOrConstraintError(err) || isTriggerAbortError(err);
+}
+
+function extractConfirmedRowsWritten(
+  results: Array<{ meta?: { rows_written?: number } }> | undefined,
+  fallbackWrites: number
+): { value: number; exact: boolean } {
+  if (!Array.isArray(results) || results.length === 0) {
+    return { value: fallbackWrites, exact: false };
+  }
+  let sum = 0;
+  for (const r of results) {
+    const rw = r?.meta?.rows_written;
+    if (typeof rw !== 'number' || !Number.isFinite(rw) || rw < 0) {
+      return { value: fallbackWrites, exact: false };
+    }
+    sum += Math.trunc(rw);
+  }
+  return { value: sum, exact: true };
+}
+
 /**
- * Checks remaining daily D1 row-write safety budget before any mlab_* write.
- * - Reads env.HISTORY_DAILY_WRITE_CAP (never hardcodes a Cloudflare daily allowance).
- * - Fails closed when no cap is configured.
- * - Reads hist_daily_usage read-only plus conservatively estimates today's mlab_* writes.
+ * Reads the combined UTC-day write-budget snapshot from mlab_daily_write_ledger
+ * and hist_daily_usage (read-only). Fails closed when HISTORY_DAILY_WRITE_CAP
+ * is unset or invalid. Never hardcodes Cloudflare's account-wide write quota.
  */
 export async function checkModelLabWriteBudget(
   historyDb: WorkerD1Database,
   env: WorkerEnv,
-  estimatedWrites: number,
+  estimatedPayloadWrites: number,
   options: { nowMs?: number; dailyWriteCap?: number } = {}
 ): Promise<ModelLabWriteBudgetCheck> {
   const nowMs = options.nowMs ?? Date.now();
-  const { dayUtc, dayStartMs } = utcDayBoundsMs(nowMs);
-  const safeEstimatedWrites = Math.max(1, Math.trunc(estimatedWrites));
+  const { dayUtc } = utcDayBoundsMs(nowMs);
+  const safePayloadWrites = Math.max(1, Math.trunc(estimatedPayloadWrites));
+  const totalReserved = safePayloadWrites + MLAB_LEDGER_OVERHEAD_WRITES;
   const dailyWriteCap = parseConfiguredDailyWriteCap(env, options.dailyWriteCap);
 
   if (dailyWriteCap === null) {
@@ -252,10 +313,14 @@ export async function checkModelLabWriteBudget(
       dayUtc,
       dailyWriteCap: null,
       collectorUsedToday: 0,
+      collectorReservedToday: 0,
       mlabEstimatedUsedToday: 0,
+      mlabActualUsedToday: 0,
       usedToday: 0,
       remainingBudget: null,
-      estimatedWrites: safeEstimatedWrites,
+      estimatedWrites: safePayloadWrites,
+      ledgerOverheadWrites: MLAB_LEDGER_OVERHEAD_WRITES,
+      reservedTotalWrites: totalReserved,
     };
   }
 
@@ -263,44 +328,31 @@ export async function checkModelLabWriteBudget(
     .prepare('SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1')
     .bind(dayUtc)
     .first<{ rows_written_actual?: unknown }>();
-  const collectorUsedToday = toSafeInt(usageRow?.rows_written_actual);
+  const histCollectorActual = toSafeInt(usageRow?.rows_written_actual);
 
-  const mvTodayRow = await historyDb
-    .prepare('SELECT COUNT(*) AS cnt FROM mlab_model_versions WHERE created_at >= ?1')
-    .bind(dayStartMs)
-    .first<{ cnt?: unknown }>();
-  const expTodayRow = await historyDb
-    .prepare('SELECT COUNT(*) AS cnt FROM mlab_experiments WHERE created_at >= ?1')
-    .bind(dayStartMs)
-    .first<{ cnt?: unknown }>();
-  const expUpdatedTodayRow = await historyDb
+  const ledgerRow = await historyDb
     .prepare(
-      'SELECT COUNT(*) AS cnt FROM mlab_experiments WHERE updated_at >= ?1 AND updated_at > created_at'
+      `SELECT mlab_rows_reserved, mlab_rows_actual,
+              collector_rows_reserved, collector_rows_actual
+       FROM mlab_daily_write_ledger
+       WHERE day_utc = ?1`
     )
-    .bind(dayStartMs)
-    .first<{ cnt?: unknown }>();
-  const bdTodayRow = await historyDb
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM mlab_experiment_breakdowns
-       WHERE experiment_id IN (SELECT experiment_id FROM mlab_experiments WHERE created_at >= ?1)`
-    )
-    .bind(dayStartMs)
-    .first<{ cnt?: unknown }>();
+    .bind(dayUtc)
+    .first<{
+      mlab_rows_reserved?: unknown;
+      mlab_rows_actual?: unknown;
+      collector_rows_reserved?: unknown;
+      collector_rows_actual?: unknown;
+    }>();
 
-  // Conservative index-inclusive write estimates:
-  // mlab_model_versions: 1 row + 1 unique autoindex = 2
-  // mlab_experiments INSERT: 1 row + 2 secondary indexes = 3
-  // mlab_experiments UPDATE: up to 1 row + 2 secondary indexes = 3
-  // mlab_experiment_breakdowns: 1 row + 0 secondary indexes = 1
-  const mlabEstimatedUsedToday =
-    toSafeInt(mvTodayRow?.cnt) * 2 +
-    toSafeInt(expTodayRow?.cnt) * 3 +
-    toSafeInt(expUpdatedTodayRow?.cnt) * 3 +
-    toSafeInt(bdTodayRow?.cnt);
+  const mlabReserved = toSafeInt(ledgerRow?.mlab_rows_reserved);
+  const mlabActual = toSafeInt(ledgerRow?.mlab_rows_actual);
+  const collectorReserved = toSafeInt(ledgerRow?.collector_rows_reserved);
+  const collectorUsedToday = Math.max(histCollectorActual, toSafeInt(ledgerRow?.collector_rows_actual));
 
-  const usedToday = collectorUsedToday + mlabEstimatedUsedToday;
+  const usedToday = mlabReserved + collectorReserved + collectorUsedToday;
   const remainingBudget = Math.max(0, dailyWriteCap - usedToday);
-  const allowed = usedToday + safeEstimatedWrites <= dailyWriteCap;
+  const allowed = usedToday + totalReserved <= dailyWriteCap;
 
   return {
     allowed,
@@ -309,11 +361,279 @@ export async function checkModelLabWriteBudget(
     dayUtc,
     dailyWriteCap,
     collectorUsedToday,
-    mlabEstimatedUsedToday,
+    collectorReservedToday: collectorReserved,
+    mlabEstimatedUsedToday: mlabReserved,
+    mlabActualUsedToday: mlabActual,
     usedToday,
     remainingBudget,
-    estimatedWrites: safeEstimatedWrites,
+    estimatedWrites: safePayloadWrites,
+    ledgerOverheadWrites: MLAB_LEDGER_OVERHEAD_WRITES,
+    reservedTotalWrites: totalReserved,
   };
+}
+
+/**
+ * Atomically reserves budget in mlab_daily_write_ledger inside a single D1 batch
+ * transaction so concurrent POST/PATCH requests cannot both consume the same
+ * remaining cap. Includes ledger write overhead in the reserved total.
+ */
+export async function reserveModelLabWriteBudget(
+  historyDb: WorkerD1Database,
+  env: WorkerEnv,
+  estimatedPayloadWrites: number,
+  options: { nowMs?: number; dailyWriteCap?: number } = {}
+): Promise<
+  | { ok: true; reservation: ModelLabWriteReservation }
+  | { ok: false; status: 429 | 503; code: 'write_budget_unconfigured' | 'write_budget_exceeded'; budget: ModelLabWriteBudgetCheck }
+> {
+  const nowMs = options.nowMs ?? Date.now();
+  const { dayUtc } = utcDayBoundsMs(nowMs);
+  const safePayloadWrites = Math.max(1, Math.trunc(estimatedPayloadWrites));
+  const totalReserved = safePayloadWrites + MLAB_LEDGER_OVERHEAD_WRITES;
+  const dailyWriteCap = parseConfiguredDailyWriteCap(env, options.dailyWriteCap);
+
+  if (dailyWriteCap === null) {
+    const budget = await checkModelLabWriteBudget(historyDb, env, safePayloadWrites, {
+      nowMs,
+      dailyWriteCap: options.dailyWriteCap,
+    });
+    return {
+      ok: false,
+      status: 503,
+      code: 'write_budget_unconfigured',
+      budget,
+    };
+  }
+
+  // Fast pre-check avoids even initializing a day row when budget is obviously exhausted.
+  const preCheck = await checkModelLabWriteBudget(historyDb, env, safePayloadWrites, {
+    nowMs,
+    dailyWriteCap,
+  });
+  if (!preCheck.allowed) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'write_budget_exceeded',
+      budget: preCheck,
+    };
+  }
+
+  // Authoritative atomic reservation: SQLite serializes these batch statements so
+  // two concurrent requests cannot both satisfy the WHERE <= cap predicate.
+  const batchRes = await historyDb.batch([
+    historyDb
+      .prepare(
+        `INSERT OR IGNORE INTO mlab_daily_write_ledger (
+          day_utc, mlab_rows_reserved, mlab_rows_actual,
+          collector_rows_reserved, collector_rows_actual,
+          total_rows_committed, updated_at
+        ) VALUES (?1, 0, 0, 0, 0, 0, ?2)`
+      )
+      .bind(dayUtc, nowMs),
+    historyDb
+      .prepare(
+        `UPDATE mlab_daily_write_ledger
+         SET mlab_rows_reserved = mlab_rows_reserved + ?2,
+             collector_rows_actual = MAX(
+               collector_rows_actual,
+               COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0)
+             ),
+             total_rows_committed = (
+               mlab_rows_reserved + ?2
+               + MAX(
+                   collector_rows_actual,
+                   COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0)
+                 )
+               + collector_rows_reserved
+             ),
+             updated_at = ?3
+         WHERE day_utc = ?1
+           AND (
+             mlab_rows_reserved + ?2
+             + MAX(
+                 collector_rows_actual,
+                 COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0)
+               )
+             + collector_rows_reserved
+           ) <= ?4`
+      )
+      .bind(dayUtc, totalReserved, nowMs, dailyWriteCap),
+  ]);
+
+  const changes = batchRes?.[1]?.meta?.changes ?? 0;
+  if (changes !== 1) {
+    const afterBudget = await checkModelLabWriteBudget(historyDb, env, safePayloadWrites, {
+      nowMs,
+      dailyWriteCap,
+    });
+    return {
+      ok: false,
+      status: 429,
+      code: 'write_budget_exceeded',
+      budget: {
+        ...afterBudget,
+        allowed: false,
+        reason: 'exceeded',
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    reservation: {
+      dayUtc,
+      dailyWriteCap,
+      payloadWritesReserved: safePayloadWrites,
+      ledgerOverheadWrites: MLAB_LEDGER_OVERHEAD_WRITES,
+      totalReserved,
+      budgetBefore: preCheck,
+    },
+  };
+}
+
+/**
+ * Reconciles a reservation strictly on its original UTC day using a delta update
+ * (safe under concurrency and UTC midnight rollover).
+ * - On confirmed commit: adjusts reserved by (actualTotal - totalReserved) and records actualTotal.
+ * - On confirmed rollback: releases payloadWritesReserved while retaining ledgerOverheadWrites.
+ * - On ambiguous failure: callers MUST NOT invoke release (full reservation stays held).
+ */
+export async function reconcileModelLabWriteBudget(
+  historyDb: WorkerD1Database,
+  reservation: ModelLabWriteReservation,
+  outcome:
+    | { kind: 'committed'; actualPayloadWrites: number }
+    | { kind: 'rolled_back' },
+  nowMs: number
+): Promise<void> {
+  const actualTotal =
+    outcome.kind === 'committed'
+      ? Math.max(0, Math.trunc(outcome.actualPayloadWrites)) + reservation.ledgerOverheadWrites
+      : reservation.ledgerOverheadWrites;
+  const reservedDelta = actualTotal - reservation.totalReserved;
+
+  await historyDb
+    .prepare(
+      `UPDATE mlab_daily_write_ledger
+       SET mlab_rows_reserved = MAX(0, mlab_rows_reserved + ?2),
+           mlab_rows_actual = mlab_rows_actual + ?3,
+           total_rows_committed = MAX(
+             0,
+             MAX(0, mlab_rows_reserved + ?2) + collector_rows_actual + collector_rows_reserved
+           ),
+           updated_at = ?4
+       WHERE day_utc = ?1`
+    )
+    .bind(reservation.dayUtc, reservedDelta, actualTotal, nowMs)
+    .run();
+}
+
+export function computeExperimentRequestHash(input: {
+  experimentName: string;
+  candidateModelVersionId: string;
+  candidateConfigHash: string;
+  baselineModelVersionId: string;
+  baselineConfigHash: string;
+  baselineExperimentId: string | null;
+  seasonYears: readonly number[];
+  seasonTypes: readonly number[];
+  minPriorGames: number;
+  minPriorGamesScope: 'season' | 'overall';
+  smallSampleThreshold: number | undefined;
+  groupSmallSampleThreshold: number | undefined;
+  meaningfulMaeDiffThreshold: number | undefined;
+  hypothesis: string;
+  changesSummary: string;
+  resultsObservations: string;
+  decisionNotes: string;
+}): string {
+  const canonical = canonicalizeJson({
+    experimentName: input.experimentName,
+    candidateModelVersionId: input.candidateModelVersionId,
+    candidateConfigHash: input.candidateConfigHash,
+    baselineModelVersionId: input.baselineModelVersionId,
+    baselineConfigHash: input.baselineConfigHash,
+    baselineExperimentId: input.baselineExperimentId ?? null,
+    seasonYears: [...input.seasonYears].sort((a, b) => a - b),
+    seasonTypes: [...input.seasonTypes].sort((a, b) => a - b),
+    minPriorGames: input.minPriorGames,
+    minPriorGamesScope: input.minPriorGamesScope,
+    smallSampleThreshold: input.smallSampleThreshold ?? null,
+    groupSmallSampleThreshold: input.groupSmallSampleThreshold ?? null,
+    meaningfulMaeDiffThreshold: input.meaningfulMaeDiffThreshold ?? null,
+    hypothesis: input.hypothesis,
+    changesSummary: input.changesSummary,
+    resultsObservations: input.resultsObservations,
+    decisionNotes: input.decisionNotes,
+  });
+  return `sha256:${sha256Hex(canonical)}`;
+}
+
+export function computeExperimentDedupeSignature(input: {
+  candidateModelVersionId: string;
+  datasetFingerprint: string;
+  seasonYears: readonly number[];
+  seasonTypes: readonly number[];
+  minPriorGames: number;
+  minPriorGamesScope: 'season' | 'overall';
+  baselineConfigHash: string;
+  baselineExperimentId: string | null;
+  experimentName: string;
+  smallSampleThreshold: number | undefined;
+  groupSmallSampleThreshold: number | undefined;
+  meaningfulMaeDiffThreshold: number | undefined;
+}): string {
+  const canonical = canonicalizeJson({
+    candidateModelVersionId: input.candidateModelVersionId,
+    datasetFingerprint: input.datasetFingerprint,
+    seasonYears: [...input.seasonYears].sort((a, b) => a - b),
+    seasonTypes: [...input.seasonTypes].sort((a, b) => a - b),
+    minPriorGames: input.minPriorGames,
+    minPriorGamesScope: input.minPriorGamesScope,
+    baselineConfigHash: input.baselineConfigHash,
+    baselineExperimentId: input.baselineExperimentId ?? null,
+    experimentName: input.experimentName,
+    smallSampleThreshold: input.smallSampleThreshold ?? null,
+    groupSmallSampleThreshold: input.groupSmallSampleThreshold ?? null,
+    meaningfulMaeDiffThreshold: input.meaningfulMaeDiffThreshold ?? null,
+  });
+  return `sha256:${sha256Hex(canonical)}`;
+}
+
+function legacyIdempotencyMatches(
+  existing: Record<string, unknown>,
+  input: {
+    candidateModelVersionId: string;
+    baselineModelVersionId: string;
+    baselineConfigHash: string;
+    baselineExperimentId: string | null;
+    seasonYearsJson: string;
+    seasonTypesJson: string;
+    minPriorGames: number;
+    minPriorGamesScope: 'season' | 'overall';
+    experimentName: string;
+    hypothesis: string;
+    changesSummary: string;
+    resultsObservations: string;
+    decisionNotes: string;
+  }
+): boolean {
+  return (
+    String(existing.model_version_id ?? '') === input.candidateModelVersionId &&
+    (existing.baseline_model_version_id ?? null) === input.baselineModelVersionId &&
+    (existing.baseline_config_hash ?? null) === input.baselineConfigHash &&
+    (existing.baseline_experiment_id ?? null) === input.baselineExperimentId &&
+    String(existing.season_years_json ?? '') === input.seasonYearsJson &&
+    String(existing.season_types_json ?? '') === input.seasonTypesJson &&
+    Number(existing.min_prior_games) === input.minPriorGames &&
+    String(existing.min_prior_games_scope ?? 'season') === input.minPriorGamesScope &&
+    String(existing.experiment_name ?? '') === input.experimentName &&
+    String(existing.hypothesis ?? '') === input.hypothesis &&
+    String(existing.changes_summary ?? '') === input.changesSummary &&
+    String(existing.results_observations ?? '') === input.resultsObservations &&
+    String(existing.decision_notes ?? '') === input.decisionNotes
+  );
 }
 
 function modelVersionIdFor(modelId: string, configHash: string): string {
@@ -441,6 +761,8 @@ function formatExperimentRow(row: Record<string, unknown>) {
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
     completedAt: typeof row.completed_at === 'number' ? row.completed_at : null,
+    revision: typeof row.revision === 'number' && Number.isInteger(row.revision) ? row.revision : 1,
+    requestHash: typeof row.request_hash === 'string' ? row.request_hash : null,
     createdByRole: String(row.created_by_role ?? 'admin'),
   };
 }
@@ -1271,10 +1593,55 @@ async function handleCreateExperiment(
     baselineExperimentId = String(baseExpRow.experiment_id);
   }
 
+  const seasonYearsJson = JSON.stringify(seasonYears);
+  const seasonTypesJson = JSON.stringify(seasonTypes);
+
+  // Full canonical request hash over ALL evaluation-affecting and experiment-defining inputs
+  const requestHash = computeExperimentRequestHash({
+    experimentName,
+    candidateModelVersionId,
+    candidateConfigHash,
+    baselineModelVersionId,
+    baselineConfigHash,
+    baselineExperimentId,
+    seasonYears,
+    seasonTypes,
+    minPriorGames,
+    minPriorGamesScope,
+    smallSampleThreshold,
+    groupSmallSampleThreshold,
+    meaningfulMaeDiffThreshold,
+    hypothesis: hypothesis.value,
+    changesSummary: changesSummary.value,
+    resultsObservations: resultsObservations.value,
+    decisionNotes: decisionNotes.value,
+  });
+
   // Deterministic experiment ID when idempotencyKey is supplied
   const derivedIdemExperimentId = idempotencyKey
     ? `exp_${sha256Hex(`idem:${idempotencyKey}`).slice(0, 24)}`
     : null;
+
+  const checkIdempotentMatch = (existing: Record<string, unknown>): boolean => {
+    if (typeof existing.request_hash === 'string' && existing.request_hash.length > 0) {
+      return existing.request_hash === requestHash;
+    }
+    return legacyIdempotencyMatches(existing, {
+      candidateModelVersionId,
+      baselineModelVersionId,
+      baselineConfigHash,
+      baselineExperimentId,
+      seasonYearsJson,
+      seasonTypesJson,
+      minPriorGames,
+      minPriorGamesScope,
+      experimentName,
+      hypothesis: hypothesis.value,
+      changesSummary: changesSummary.value,
+      resultsObservations: resultsObservations.value,
+      decisionNotes: decisionNotes.value,
+    });
+  };
 
   // Check idempotent replay BEFORE doing expensive evaluation or writes
   if (derivedIdemExperimentId) {
@@ -1283,16 +1650,10 @@ async function handleCreateExperiment(
       .bind(derivedIdemExperimentId)
       .first<Record<string, unknown>>();
     if (existingByIdem) {
-      const sameModel = String(existingByIdem.model_version_id) === candidateModelVersionId;
-      const sameYears =
-        String(existingByIdem.season_years_json) === JSON.stringify(seasonYears);
-      const sameTypes =
-        String(existingByIdem.season_types_json) === JSON.stringify(seasonTypes);
-      const sameMinPrior = Number(existingByIdem.min_prior_games) === minPriorGames;
-      if (!sameModel || !sameYears || !sameTypes || !sameMinPrior) {
+      if (!checkIdempotentMatch(existingByIdem)) {
         return modelLabJsonResponse(
           {
-            error: 'Idempotency-Key was already used with a different model or scope.',
+            error: 'Idempotency-Key was already used with a different request payload.',
             code: 'idempotency_key_conflict',
             existingExperimentId: derivedIdemExperimentId,
           },
@@ -1383,26 +1744,44 @@ async function handleCreateExperiment(
     );
   }
 
-  const seasonYearsJson = JSON.stringify(seasonYears);
-  const seasonTypesJson = JSON.stringify(seasonTypes);
   const exclusionCountsJson = JSON.stringify(evalReport.summary.exclusionCounts);
+  const dedupeSignature = computeExperimentDedupeSignature({
+    candidateModelVersionId,
+    datasetFingerprint: evalReport.datasetFingerprint.hash,
+    seasonYears,
+    seasonTypes,
+    minPriorGames,
+    minPriorGamesScope,
+    baselineConfigHash,
+    baselineExperimentId,
+    experimentName,
+    smallSampleThreshold,
+    groupSmallSampleThreshold,
+    meaningfulMaeDiffThreshold,
+  });
 
-  // Duplicate submission check (same model version, dataset fingerprint, baseline config, scope, and name)
+  // Duplicate submission pre-check (also enforced at DB layer via unique partial index on dedupe_signature)
   const dupRow = await historyDb
     .prepare(
       `SELECT experiment_id
        FROM mlab_experiments
-       WHERE model_version_id = ?1
-         AND dataset_fingerprint = ?2
-         AND season_years_json = ?3
-         AND season_types_json = ?4
-         AND min_prior_games = ?5
-         AND min_prior_games_scope = ?6
-         AND (baseline_config_hash IS ?7)
-         AND experiment_name = ?8
+       WHERE dedupe_signature = ?1
+          OR (
+            dedupe_signature IS NULL
+            AND model_version_id = ?2
+            AND dataset_fingerprint = ?3
+            AND season_years_json = ?4
+            AND season_types_json = ?5
+            AND min_prior_games = ?6
+            AND min_prior_games_scope = ?7
+            AND (baseline_config_hash IS ?8)
+            AND (baseline_experiment_id IS ?9)
+            AND experiment_name = ?10
+          )
        LIMIT 1`
     )
     .bind(
+      dedupeSignature,
       candidateModelVersionId,
       evalReport.datasetFingerprint.hash,
       seasonYearsJson,
@@ -1410,6 +1789,7 @@ async function handleCreateExperiment(
       minPriorGames,
       minPriorGamesScope,
       baselineConfigHash,
+      baselineExperimentId,
       experimentName
     )
     .first<{ experiment_id?: unknown }>();
@@ -1488,41 +1868,39 @@ async function handleCreateExperiment(
 
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
   const modelVersionWritesNeeded =
-    (candidateModelVersionExists ? 0 : 2) +
-    (!sameConfig && !baselineModelVersionExists ? 2 : 0);
-  // 1 experiment row + 2 secondary indexes = 3 writes, plus 1 write per breakdown rollup row.
-  const estimatedWrites = modelVersionWritesNeeded + 3 + breakdownEntries.length;
+    (candidateModelVersionExists ? 0 : MLAB_MODEL_VERSION_INSERT_WRITES) +
+    (!sameConfig && !baselineModelVersionExists ? MLAB_MODEL_VERSION_INSERT_WRITES : 0);
+  // 1 experiment row + 2 secondary indexes + 1 unique dedupe index = 4 writes,
+  // plus 1 write per breakdown rollup row (and ledger overhead added inside reserve).
+  const estimatedPayloadWrites =
+    modelVersionWritesNeeded +
+    MLAB_EXPERIMENT_INSERT_WRITES +
+    breakdownEntries.length * MLAB_BREAKDOWN_INSERT_WRITES;
 
-  const budget = await checkModelLabWriteBudget(historyDb, env, estimatedWrites, {
+  const reserved = await reserveModelLabWriteBudget(historyDb, env, estimatedPayloadWrites, {
     nowMs,
     dailyWriteCap: deps?.dailyWriteCap,
   });
-  if (!budget.configured) {
+  if (!reserved.ok) {
+    const message =
+      reserved.code === 'write_budget_unconfigured'
+        ? 'Experiment persistence is disabled until HISTORY_DAILY_WRITE_CAP is configured for this environment.'
+        : `Persisting this experiment requires an estimated ${reserved.budget.reservedTotalWrites} row writes (including ledger overhead), exceeding the remaining daily safety budget (${reserved.budget.remainingBudget} of ${reserved.budget.dailyWriteCap}).`;
     return modelLabJsonResponse(
       {
-        error:
-          'Experiment persistence is disabled until HISTORY_DAILY_WRITE_CAP is configured for this environment.',
-        code: 'write_budget_unconfigured',
-        budget,
+        error: message,
+        code: reserved.code,
+        budget: reserved.budget,
       },
-      503
+      reserved.status
     );
   }
-  if (!budget.allowed) {
-    return modelLabJsonResponse(
-      {
-        error: `Persisting this experiment requires an estimated ${budget.estimatedWrites} row writes, exceeding the remaining daily safety budget (${budget.remainingBudget} of ${budget.dailyWriteCap}).`,
-        code: 'write_budget_exceeded',
-        budget,
-      },
-      429
-    );
-  }
+  const { reservation } = reserved;
 
   const experimentId =
     derivedIdemExperimentId ??
     `exp_${sha256Hex(
-      `${candidateModelVersionId}|${evalReport.datasetFingerprint.hash}|${experimentName}|${nowMs}`
+      `${candidateModelVersionId}|${evalReport.datasetFingerprint.hash}|${dedupeSignature}|${nowMs}`
     ).slice(0, 24)}`;
 
   const statements: WorkerD1PreparedStatement[] = [];
@@ -1596,7 +1974,8 @@ async function handleCreateExperiment(
           predicted_band_total, actual_band_total,
           predicted_bands_reconcile, actual_bands_reconcile,
           small_sample_flag, meaningful_diff_flag, interpretation_note,
-          created_at, updated_at, completed_at, created_by_role
+          created_at, updated_at, completed_at, created_by_role,
+          request_hash, dedupe_signature, revision
         ) VALUES (
           ?1, ?2, 'completed', ?3, ?4,
           ?5, ?6, ?7, ?8,
@@ -1614,7 +1993,8 @@ async function handleCreateExperiment(
           ?41, ?42,
           ?43, ?44,
           ?45, ?46, ?47,
-          ?48, ?48, ?48, 'admin'
+          ?48, ?48, ?48, 'admin',
+          ?49, ?50, 1
         )`
       )
       .bind(
@@ -1665,7 +2045,9 @@ async function handleCreateExperiment(
         evalReport.summary.commonSampleIsSmall ? 1 : 0,
         evalReport.summary.meaningfulDifferenceObserved ? 1 : 0,
         evalReport.summary.interpretationNote,
-        nowMs
+        nowMs,
+        requestHash,
+        dedupeSignature
       )
   );
 
@@ -1697,7 +2079,90 @@ async function handleCreateExperiment(
   }
 
   // Persist model versions, experiment snapshot, and breakdowns atomically in a single D1 batch.
-  await historyDb.batch(statements);
+  let batchResults: Array<{ meta?: { rows_written?: number } }>;
+  try {
+    batchResults = await historyDb.batch(statements);
+  } catch (err) {
+    const reconcileTime = deps?.nowMs ? deps.nowMs() : Date.now();
+    if (isConfirmedRollbackError(err)) {
+      try {
+        await reconcileModelLabWriteBudget(historyDb, reservation, { kind: 'rolled_back' }, reconcileTime);
+      } catch {
+        // Keep conservative reservation intact if reconciliation fails
+      }
+
+      if (isUniqueOrConstraintError(err)) {
+        // Concurrent collision on either Idempotency-Key (experiment_id) or dedupe_signature.
+        if (derivedIdemExperimentId) {
+          const existingByIdem = await historyDb
+            .prepare('SELECT * FROM mlab_experiments WHERE experiment_id = ?1')
+            .bind(derivedIdemExperimentId)
+            .first<Record<string, unknown>>();
+          if (existingByIdem) {
+            if (checkIdempotentMatch(existingByIdem)) {
+              return modelLabJsonResponse(
+                {
+                  idempotentReplay: true,
+                  experiment: formatExperimentRow(existingByIdem),
+                },
+                200
+              );
+            }
+            return modelLabJsonResponse(
+              {
+                error: 'Idempotency-Key was already used with a different request payload.',
+                code: 'idempotency_key_conflict',
+                existingExperimentId: derivedIdemExperimentId,
+              },
+              409
+            );
+          }
+        }
+        const existingByDedupe = await historyDb
+          .prepare('SELECT experiment_id FROM mlab_experiments WHERE dedupe_signature = ?1 LIMIT 1')
+          .bind(dedupeSignature)
+          .first<{ experiment_id?: unknown }>();
+        if (existingByDedupe?.experiment_id) {
+          return modelLabJsonResponse(
+            {
+              error: 'An identical experiment for this model, dataset fingerprint, baseline, and name already exists.',
+              code: 'duplicate_experiment',
+              existingExperimentId: String(existingByDedupe.experiment_id),
+            },
+            409
+          );
+        }
+      }
+
+      return modelLabJsonResponse(
+        {
+          error: 'Experiment could not be saved due to a database integrity conflict.',
+          code: 'experiment_conflict',
+        },
+        409
+      );
+    }
+
+    // Ambiguous/unknown failure: DO NOT refund the reserved budget (fail closed).
+    throw err;
+  }
+
+  // Confirmed commit: reconcile ledger against actual D1 meta.rows_written when available.
+  const actualPayload = extractConfirmedRowsWritten(batchResults, estimatedPayloadWrites);
+  try {
+    await reconcileModelLabWriteBudget(
+      historyDb,
+      reservation,
+      { kind: 'committed', actualPayloadWrites: actualPayload.value },
+      deps?.nowMs ? deps.nowMs() : Date.now()
+    );
+  } catch (reconcileErr) {
+    // Experiment is already committed; leaving the conservative reservation held is fail-closed.
+    console.error(
+      'Model Performance Lab ledger reconcile warning:',
+      reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+    );
+  }
 
   const savedRow = await historyDb
     .prepare('SELECT * FROM mlab_experiments WHERE experiment_id = ?1')
@@ -1710,10 +2175,13 @@ async function handleCreateExperiment(
       experiment: savedRow ? formatExperimentRow(savedRow) : null,
       breakdownsCount: breakdownEntries.length,
       writeBudget: {
-        dayUtc: budget.dayUtc,
-        dailyWriteCap: budget.dailyWriteCap,
-        estimatedWrites: budget.estimatedWrites,
-        remainingBeforeWrite: budget.remainingBudget,
+        dayUtc: reservation.dayUtc,
+        dailyWriteCap: reservation.dailyWriteCap,
+        estimatedWrites: reservation.payloadWritesReserved,
+        ledgerOverheadWrites: reservation.ledgerOverheadWrites,
+        totalReserved: reservation.totalReserved,
+        actualPayloadWrites: actualPayload.exact ? actualPayload.value : null,
+        remainingBeforeWrite: reservation.budgetBefore.remainingBudget,
       },
     },
     201
@@ -1761,6 +2229,55 @@ async function handlePatchExperiment(
     );
   }
 
+  const mutableKeys = keys.filter((k) => MUTABLE_PATCH_KEYS.has(k));
+  if (mutableKeys.length === 0) {
+    return modelLabJsonResponse(
+      { error: 'At least one allowed lifecycle metadata field is required.', code: 'invalid_request' },
+      400
+    );
+  }
+
+  // Parse optional optimistic concurrency preconditions (body or If-Match header)
+  let clientExpectedRevision: number | null = null;
+  const rawExpRev = pickStringField(body, 'expectedRevision', 'expected_revision');
+  if (rawExpRev !== undefined) {
+    if (typeof rawExpRev !== 'number' || !Number.isInteger(rawExpRev) || rawExpRev < 1) {
+      return modelLabJsonResponse(
+        { error: 'expectedRevision must be a positive integer.', code: 'invalid_request' },
+        400
+      );
+    }
+    clientExpectedRevision = rawExpRev;
+  } else {
+    const ifMatch = request.headers.get('If-Match')?.trim();
+    if (ifMatch) {
+      const cleaned = ifMatch.replace(/^W\//i, '').replace(/^"|"$/g, '');
+      if (!/^\d+$/.test(cleaned) || Number(cleaned) < 1) {
+        return modelLabJsonResponse(
+          { error: 'If-Match header must be a positive integer revision.', code: 'invalid_request' },
+          400
+        );
+      }
+      clientExpectedRevision = Number(cleaned);
+    }
+  }
+
+  let clientExpectedUpdatedAt: number | null = null;
+  const rawExpUpdatedAt = pickStringField(body, 'expectedUpdatedAt', 'expected_updated_at');
+  if (rawExpUpdatedAt !== undefined) {
+    if (
+      typeof rawExpUpdatedAt !== 'number' ||
+      !Number.isInteger(rawExpUpdatedAt) ||
+      rawExpUpdatedAt <= 0
+    ) {
+      return modelLabJsonResponse(
+        { error: 'expectedUpdatedAt must be a positive integer timestamp (ms).', code: 'invalid_request' },
+        400
+      );
+    }
+    clientExpectedUpdatedAt = rawExpUpdatedAt;
+  }
+
   const existing = await historyDb
     .prepare('SELECT * FROM mlab_experiments WHERE experiment_id = ?1')
     .bind(experimentId)
@@ -1770,6 +2287,27 @@ async function handlePatchExperiment(
     return modelLabJsonResponse(
       { error: 'Experiment not found.', code: 'not_found' },
       404
+    );
+  }
+
+  const currentUpdatedAt = Number(existing.updated_at ?? 0);
+  const currentRevision =
+    typeof existing.revision === 'number' && Number.isInteger(existing.revision)
+      ? existing.revision
+      : 1;
+
+  if (
+    (clientExpectedRevision !== null && clientExpectedRevision !== currentRevision) ||
+    (clientExpectedUpdatedAt !== null && clientExpectedUpdatedAt !== currentUpdatedAt)
+  ) {
+    return modelLabJsonResponse(
+      {
+        error: 'Experiment was modified by another request. Refetch and retry.',
+        code: 'stale_experiment_update',
+        currentRevision,
+        currentUpdatedAt,
+      },
+      409
     );
   }
 
@@ -1831,55 +2369,118 @@ async function handlePatchExperiment(
   }
 
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
-  const budget = await checkModelLabWriteBudget(historyDb, env, 3, {
+  // Ensure updated_at always advances monotonically even for sub-millisecond sequential PATCHes.
+  const nextUpdatedAt = Math.max(nowMs, currentUpdatedAt + 1);
+
+  const reserved = await reserveModelLabWriteBudget(historyDb, env, MLAB_EXPERIMENT_PATCH_WRITES, {
     nowMs,
     dailyWriteCap: deps?.dailyWriteCap,
   });
-  if (!budget.configured) {
+  if (!reserved.ok) {
+    const message =
+      reserved.code === 'write_budget_unconfigured'
+        ? 'Experiment updates are disabled until HISTORY_DAILY_WRITE_CAP is configured for this environment.'
+        : 'Updating this experiment would exceed the remaining daily safety budget.';
     return modelLabJsonResponse(
       {
-        error:
-          'Experiment updates are disabled until HISTORY_DAILY_WRITE_CAP is configured for this environment.',
-        code: 'write_budget_unconfigured',
-        budget,
+        error: message,
+        code: reserved.code,
+        budget: reserved.budget,
       },
-      503
+      reserved.status
     );
   }
-  if (!budget.allowed) {
+  const { reservation } = reserved;
+
+  let updateRes: { meta?: { changes?: number; rows_written?: number } };
+  try {
+    updateRes = await historyDb
+      .prepare(
+        `UPDATE mlab_experiments
+         SET experiment_name = ?1,
+             status = ?2,
+             hypothesis = ?3,
+             changes_summary = ?4,
+             results_observations = ?5,
+             decision_notes = ?6,
+             updated_at = ?7,
+             revision = revision + 1
+         WHERE experiment_id = ?8
+           AND revision = ?9
+           AND updated_at = ?10`
+      )
+      .bind(
+        nextName,
+        nextStatus,
+        nextHypothesis,
+        nextChangesSummary,
+        nextResultsObservations,
+        nextDecisionNotes,
+        nextUpdatedAt,
+        experimentId,
+        currentRevision,
+        currentUpdatedAt
+      )
+      .run();
+  } catch (err) {
+    if (isConfirmedRollbackError(err)) {
+      try {
+        await reconcileModelLabWriteBudget(
+          historyDb,
+          reservation,
+          { kind: 'rolled_back' },
+          deps?.nowMs ? deps.nowMs() : Date.now()
+        );
+      } catch {
+        // Keep conservative reservation intact if reconciliation fails
+      }
+      return modelLabJsonResponse(
+        {
+          error: 'Experiment update conflicts with immutability or status rules.',
+          code: 'experiment_state_conflict',
+        },
+        409
+      );
+    }
+    // Ambiguous failure: retain full reservation (fail closed).
+    throw err;
+  }
+
+  const changedRows = updateRes?.meta?.changes ?? 0;
+  if (changedRows !== 1) {
+    try {
+      await reconcileModelLabWriteBudget(
+        historyDb,
+        reservation,
+        { kind: 'rolled_back' },
+        deps?.nowMs ? deps.nowMs() : Date.now()
+      );
+    } catch {
+      // Keep conservative reservation intact if reconciliation fails
+    }
     return modelLabJsonResponse(
       {
-        error: 'Updating this experiment would exceed the remaining daily safety budget.',
-        code: 'write_budget_exceeded',
-        budget,
+        error: 'Experiment was modified concurrently by another request. Refetch and retry.',
+        code: 'stale_experiment_update',
       },
-      429
+      409
     );
   }
 
-  await historyDb
-    .prepare(
-      `UPDATE mlab_experiments
-       SET experiment_name = ?1,
-           status = ?2,
-           hypothesis = ?3,
-           changes_summary = ?4,
-           results_observations = ?5,
-           decision_notes = ?6,
-           updated_at = ?7
-       WHERE experiment_id = ?8`
-    )
-    .bind(
-      nextName,
-      nextStatus,
-      nextHypothesis,
-      nextChangesSummary,
-      nextResultsObservations,
-      nextDecisionNotes,
-      nowMs,
-      experimentId
-    )
-    .run();
+  const actualPayload = extractConfirmedRowsWritten([updateRes], MLAB_EXPERIMENT_PATCH_WRITES);
+  try {
+    await reconcileModelLabWriteBudget(
+      historyDb,
+      reservation,
+      { kind: 'committed', actualPayloadWrites: actualPayload.value },
+      deps?.nowMs ? deps.nowMs() : Date.now()
+    );
+  } catch (reconcileErr) {
+    console.error(
+      'Model Performance Lab ledger reconcile warning:',
+      reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr)
+    );
+  }
 
   const updated = await historyDb
     .prepare('SELECT * FROM mlab_experiments WHERE experiment_id = ?1')

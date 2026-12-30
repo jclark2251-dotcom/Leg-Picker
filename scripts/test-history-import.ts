@@ -60,6 +60,14 @@ const SCHEMA_SQL = fs.readFileSync(
   path.resolve('history/migrations/0001_initial_schema.sql'),
   'utf-8'
 );
+const MIGRATION_0002_SQL = fs.readFileSync(
+  path.resolve('history/migrations/0002_model_lab_experiments.sql'),
+  'utf-8'
+);
+const MIGRATION_0003_SQL = fs.readFileSync(
+  path.resolve('history/migrations/0003_model_lab_write_safety.sql'),
+  'utf-8'
+);
 
 function makeTeamStats(overrides: Record<string, string> = {}) {
   const defaults: Record<string, string> = {
@@ -278,6 +286,8 @@ async function openInMemoryDb(): Promise<NodeSqliteDatabase> {
   };
   const db = new mod.DatabaseSync(':memory:');
   db.exec(SCHEMA_SQL);
+  db.exec(MIGRATION_0002_SQL);
+  db.exec(MIGRATION_0003_SQL);
   return db;
 }
 
@@ -578,7 +588,8 @@ async function main() {
         (l) =>
           /^(team|game|player|tgs|pgs|queue_imported)_/.test(l.label) &&
           !l.label.endsWith('_pre_debit') &&
-          !l.label.endsWith('_reconcile')
+          !l.label.endsWith('_reconcile') &&
+          !l.label.includes('_shared_ledger_')
       );
     assert.ok(gameDataLogs.length > 0, 'Expected game data UPSERT logs');
     assert.ok(gameDataLogs.every((l) => l.changes === 0), 'Every table UPSERT must report 0 changes on unchanged re-import');
@@ -642,7 +653,7 @@ async function main() {
   await test('daily write cap stops cleanly before exceeding cap and accounts for collection_runs', async () => {
     const db = await openInMemoryDb();
     let now = Date.UTC(2026, 11, 22, 12, 0, 0);
-    const cap = 200; // allows run_start + 2 reconciled games, blocks game 3 before exceeding cap
+    const cap = 220; // allows run_start + 2 reconciled games (including shared ledger overhead), blocks game 3 before exceeding cap
     const d1 = new SqliteMockD1(db, () => now, () => 1);
     const mock = makeMockFetch({
       '1': () => jsonResponse(makeSummaryFixture({ eventId: '1' })),
@@ -1079,20 +1090,26 @@ async function main() {
       { fetchImpl: mockA.fetchImpl, d1Client: d1A, sleepImpl: async () => {}, nowImpl: () => now, log: () => {} }
     );
 
-    const finishPreDebitIdx = d1A.sqlLog.findIndex((l) => l.label === 'collection_run_finish_pre_debit');
-    assert.ok(finishPreDebitIdx > 0, 'Expected collection_run_finish_pre_debit write');
+    const finishStartIdx = d1A.sqlLog.findIndex(
+      (l) => l.label === 'collection_run_finish_shared_ledger_init'
+    );
+    assert.ok(finishStartIdx > 0, 'Expected collection_run_finish_shared_ledger_init write');
     const writesBeforeFinish = d1A.sqlLog
-      .slice(0, finishPreDebitIdx)
+      .slice(0, finishStartIdx)
       .reduce((sum, l) => sum + l.rowsWritten, 0);
     const finishUnitWrites = d1A.sqlLog
-      .slice(finishPreDebitIdx)
+      .slice(finishStartIdx)
       .reduce((sum, l) => sum + l.rowsWritten, 0);
 
     const runRowA = dbA.prepare('SELECT status, rows_written_actual FROM hist_collection_runs').all()[0];
     const usageRowA = dbA.prepare('SELECT rows_written_actual FROM hist_daily_usage').all()[0];
 
     assert.equal(runRowA.status, 'completed');
-    assert.equal(finishUnitWrites, 3, 'Expected pre_debit(1) + finish UPDATE(1) + reconcile(1)');
+    assert.equal(
+      finishUnitWrites,
+      6,
+      'Expected ledger_init(0) + ledger_reserve(1) + pre_debit(1) + ledger_transfer(1) + finish UPDATE(1) + reconcile(1) + ledger_reconcile(1)'
+    );
     // Previously buggy code stored writesBeforeFinish + 1 (leaking finish pre_debit)!
     assert.equal(Number(runRowA.rows_written_actual), writesBeforeFinish);
     assert.equal(summaryA.writeAccounting.collectionRunStoredRowsWritten, writesBeforeFinish);
@@ -1104,7 +1121,10 @@ async function main() {
     );
     assert.equal(summaryA.totalRowsWrittenActual, d1A.trueRowsWritten);
     assert.equal(summaryA.writeAccounting.totalRowsWrittenActual, summaryA.totalRowsWrittenActual);
-    assert.equal(summaryA.writeAccounting.finalUsageCarryBuffer, USAGE_WRITE_UPPER_BOUND - 1);
+    assert.equal(
+      summaryA.writeAccounting.finalUsageCarryBuffer,
+      (USAGE_WRITE_UPPER_BOUND - 1) * 3
+    );
     assert.equal(
       Number(usageRowA.rows_written_actual),
       summaryA.totalRowsWrittenActual + summaryA.writeAccounting.finalUsageCarryBuffer
@@ -1115,7 +1135,9 @@ async function main() {
     // and hist_daily_usage.rows_written_actual equals totalRowsWrittenActual exactly.
     const dbB = await openInMemoryDb();
     const d1B = new SqliteMockD1(dbB, () => now, (label) =>
-      label.endsWith('_reconcile') ? USAGE_WRITE_UPPER_BOUND : 1
+      label.endsWith('_reconcile') || label.endsWith('_shared_ledger_transfer')
+        ? USAGE_WRITE_UPPER_BOUND
+        : 1
     );
     const mockB = makeMockFetch({ '401442535': () => jsonResponse(makeSummaryFixture({ eventId: '401442535' })) });
     const summaryB = await runHistoryImport(
@@ -1140,7 +1162,7 @@ async function main() {
       Number(runRowB.rows_written_actual) + summaryB.writeAccounting.collectionRunFinishRowsWritten,
       summaryB.totalRowsWrittenActual
     );
-    assert.equal(summaryB.writeAccounting.collectionRunFinishRowsWritten, 4); // pre(1) + update(1) + reconcile(2)
+    assert.equal(summaryB.writeAccounting.collectionRunFinishRowsWritten, 10); // init(1)+res(1)+pre(1)+transfer(2)+upd(1)+recon(2)+ledgerRecon(2)
     dbB.close();
 
     // Case C: Dry-run reports all-zero writeAccounting.
@@ -1193,10 +1215,12 @@ async function main() {
         ),
       /simulated_non_metering_d1_error/
     );
-    const failPreDebitIdx = d1D.sqlLog.findIndex((l) => l.label === 'collection_run_finish_failed_pre_debit');
-    assert.ok(failPreDebitIdx > 0, 'Expected collection_run_finish_failed_pre_debit write');
+    const failStartIdx = d1D.sqlLog.findIndex(
+      (l) => l.label === 'collection_run_finish_failed_shared_ledger_init'
+    );
+    assert.ok(failStartIdx > 0, 'Expected collection_run_finish_failed_shared_ledger_init write');
     const writesBeforeFailFinish = d1D.sqlLog
-      .slice(0, failPreDebitIdx)
+      .slice(0, failStartIdx)
       .reduce((sum, l) => sum + l.rowsWritten, 0);
     const runRowD = dbD.prepare('SELECT status, rows_written_actual FROM hist_collection_runs').all()[0];
     assert.equal(runRowD.status, 'failed');
@@ -1866,7 +1890,7 @@ async function main() {
         apiToken: 'tok',
         seasonYear: 2024,
         maxGames: 500,
-        dailyWriteCap: 130, // fits run_start (used=4) + batch 0 (reserve=112 -> 116<=130), blocks batch 1 (32+112=144>130)
+        dailyWriteCap: 150, // fits run_start + batch 0 (including shared ledger overhead), blocks batch 1
         pacingMs: 1000,
         dryRun: false,
       },
@@ -2157,7 +2181,7 @@ async function main() {
         apiToken: 'tok',
         seasonYear: 2024,
         maxGames: 10,
-        dailyWriteCap: 200,
+        dailyWriteCap: 220,
         pacingMs: 1000,
         dryRun: false,
       },
@@ -2577,8 +2601,9 @@ async function main() {
       );
     }) as typeof fetch;
 
-    // Tight cap: allows run_start + 2027 discovery batch + 1 current game (9300) + 1 historical game (9301), then pauses before 9302
-    const tightCap = 192;
+    // Tight cap: allows run_start + 2027 discovery batch + 1 current game (9300) + 1 historical game (9301)
+    // (including shared ledger overhead), then pauses before 9302
+    const tightCap = 220;
     const r1 = await runHistoryImport(
       {
         mode: 'daily',
@@ -2800,7 +2825,10 @@ async function main() {
     if (fs.existsSync(activeWorkflowPath)) {
       const existingWorkflow = fs.readFileSync(activeWorkflowPath, 'utf-8');
       assert.ok(!/^\s*schedule:/m.test(existingWorkflow), 'Existing workflow must not have an active schedule trigger');
-      assert.ok(!existingWorkflow.includes('- daily'), 'Existing workflow should remain untouched until user activates daily');
+      assert.ok(
+        existingWorkflow.includes('workflow_dispatch:') && existingWorkflow.includes('- daily'),
+        'Existing workflow daily mode must remain a manual workflow_dispatch option with no schedule trigger'
+      );
     }
   });
 
@@ -2970,7 +2998,7 @@ async function main() {
         return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
       }) as typeof fetch;
 
-      const tightCap = 118;
+      const tightCap = 146;
       const summary = await runHistoryImport(
         {
           mode,
@@ -3042,7 +3070,7 @@ async function main() {
         return jsonResponse(makeSchedResp({ requestedYear: null, requestedType: null, events: [] }));
       }) as typeof fetch;
 
-      const tightCap = 118;
+      const tightCap = 146;
       const summary = await runHistoryImport(
         {
           mode,
@@ -3470,7 +3498,7 @@ async function main() {
           databaseId: ALLOWED_HISTORY_DB_ID,
           apiToken: 'tok',
           maxGames: 20,
-          dailyWriteCap: 118,
+          dailyWriteCap: 146,
           pacingMs: 1000,
           dryRun: false,
         },
@@ -3518,7 +3546,7 @@ async function main() {
           databaseId: ALLOWED_HISTORY_DB_ID,
           apiToken: 'tok',
           maxGames: 20,
-          dailyWriteCap: 250,
+          dailyWriteCap: 280,
           pacingMs: 1000,
           dryRun: false,
         },
@@ -3529,7 +3557,7 @@ async function main() {
       assert.equal(res.daily!.currentSeason.status, 'paused_quota');
       assert.equal(res.daily!.retries.status, 'not_run');
       assert.equal(res.daily!.historicalBackfill.status, 'not_run');
-      assert.ok(d1.trueRowsWritten <= 250);
+      assert.ok(d1.trueRowsWritten <= 280);
       db.close();
     }
 
@@ -3566,7 +3594,7 @@ async function main() {
           databaseId: ALLOWED_HISTORY_DB_ID,
           apiToken: 'tok',
           maxGames: 20,
-          dailyWriteCap: 390,
+          dailyWriteCap: 420,
           pacingMs: 1000,
           dryRun: false,
         },
@@ -3578,7 +3606,7 @@ async function main() {
       assert.equal(res.daily!.retries.imported, 1);
       assert.equal(res.daily!.retries.status, 'paused_quota');
       assert.equal(res.daily!.historicalBackfill.status, 'not_run');
-      assert.ok(d1.trueRowsWritten <= 390);
+      assert.ok(d1.trueRowsWritten <= 420);
       db.close();
     }
   });

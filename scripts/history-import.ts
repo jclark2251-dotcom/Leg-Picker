@@ -47,6 +47,15 @@ export const MAX_RETRY_AFTER_MS = 60_000;
  * meta.rows_written during the controlled live Phase 3B run).
  */
 export const USAGE_WRITE_UPPER_BOUND = 2;
+export const SHARED_LEDGER_INIT_UPPER_BOUND = USAGE_WRITE_UPPER_BOUND;
+export const SHARED_LEDGER_RESERVE_UPPER_BOUND = USAGE_WRITE_UPPER_BOUND;
+export const SHARED_LEDGER_TRANSFER_UPPER_BOUND = USAGE_WRITE_UPPER_BOUND;
+export const SHARED_LEDGER_RECONCILE_UPPER_BOUND = USAGE_WRITE_UPPER_BOUND;
+export const SHARED_LEDGER_OVERHEAD_UPPER_BOUND =
+  SHARED_LEDGER_INIT_UPPER_BOUND +
+  SHARED_LEDGER_RESERVE_UPPER_BOUND +
+  SHARED_LEDGER_TRANSFER_UPPER_BOUND +
+  SHARED_LEDGER_RECONCILE_UPPER_BOUND;
 export const PER_GAME_UPPER_BOUND = 150;
 export const PARSER_VERSION = 1;
 
@@ -1486,6 +1495,155 @@ export function buildDailyUsageReconcileSql(
   };
 }
 
+/**
+ * Shared daily write ledger SQL builders (migration 0003_model_lab_write_safety.sql).
+ * Strictly single-statement atomic queries compatible with Cloudflare D1 HTTP /query.
+ */
+/**
+ * Step L0: Initializes the UTC-day shared ledger row if absent.
+ * Seeds collector_rows_actual and total_rows_committed with
+ * SHARED_LEDGER_INIT_UPPER_BOUND so the INSERT write is conservatively
+ * accounted for immediately — even if Step L1 fails or loses a concurrent race.
+ * If the row already exists, OR IGNORE performs 0 writes and leaves values untouched.
+ */
+export function buildSharedLedgerInitSql(
+  dayUtc: string,
+  nowMs: number
+): { sql: string; params: SqlParam[] } {
+  return {
+    sql: `
+      INSERT OR IGNORE INTO mlab_daily_write_ledger (
+        day_utc, mlab_rows_reserved, mlab_rows_actual,
+        collector_rows_reserved, collector_rows_actual,
+        total_rows_committed, updated_at
+      ) VALUES (?1, 0, 0, 0, ?2, ?2, ?3)
+    `.trim(),
+    params: [dayUtc, SHARED_LEDGER_INIT_UPPER_BOUND, nowMs],
+  };
+}
+
+/**
+ * Resolves the authoritative collector committed usage without permanently
+ * latching another concurrent collector's temporary pre-debit:
+ * - While hist_daily_usage is absent or 0 (e.g., only Step L0 ran), preserves
+ *   collector_rows_actual (so the Step L0 init write is never dropped).
+ * - Once hist_daily_usage.rows_written_actual > 0, mirrors it directly
+ *   (no MAX high-water mark latch).
+ */
+const COLLECTOR_ACTUAL_SYNC_EXPR = `
+  CASE
+    WHEN COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0) > 0
+      THEN (SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1)
+    ELSE collector_rows_actual
+  END
+`.trim();
+
+export function buildSharedLedgerCollectorReserveSql(
+  dayUtc: string,
+  reserveDelta: number,
+  reserveExtraHeadroom: number,
+  dailyWriteCap: number,
+  nowMs: number
+): { sql: string; params: SqlParam[] } {
+  if (!Number.isInteger(reserveDelta) || reserveDelta < 0) {
+    throw new SafetyError(`Shared ledger reserveDelta must be non-negative (got ${reserveDelta}).`);
+  }
+  if (!Number.isInteger(reserveExtraHeadroom) || reserveExtraHeadroom < 0) {
+    throw new SafetyError(
+      `Shared ledger reserveExtraHeadroom must be non-negative (got ${reserveExtraHeadroom}).`
+    );
+  }
+  return {
+    sql: `
+      UPDATE mlab_daily_write_ledger
+      SET
+        collector_rows_reserved = collector_rows_reserved + ?2,
+        collector_rows_actual = ${COLLECTOR_ACTUAL_SYNC_EXPR},
+        total_rows_committed = (
+          mlab_rows_reserved
+          + collector_rows_reserved + ?2
+          + MAX(
+              ${COLLECTOR_ACTUAL_SYNC_EXPR},
+              COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0)
+            )
+        ),
+        updated_at = ?3
+      WHERE day_utc = ?1
+        AND (
+          mlab_rows_reserved
+          + collector_rows_reserved + ?2
+          + MAX(
+              collector_rows_actual,
+              COALESCE((SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1), 0)
+            )
+        ) + ?4 <= ?5
+    `.trim(),
+    params: [dayUtc, reserveDelta, nowMs, reserveExtraHeadroom, dailyWriteCap],
+  };
+}
+
+/**
+ * Step L1b: Transfers the portion of collector_rows_reserved that is now
+ * durably represented in hist_daily_usage (immediately after Step A succeeds),
+ * leaving only the unapplied residual (preRes.rowsWritten) in collector_rows_reserved.
+ * Eliminates double counting across Step B, Step C, and post-Step-A failures.
+ */
+export function buildSharedLedgerCollectorTransferSql(
+  dayUtc: string,
+  transferRelease: number,
+  nowMs: number
+): { sql: string; params: SqlParam[] } {
+  if (!Number.isInteger(transferRelease) || transferRelease < 0) {
+    throw new SafetyError(
+      `Shared ledger transferRelease must be non-negative (got ${transferRelease}).`
+    );
+  }
+  return {
+    sql: `
+      UPDATE mlab_daily_write_ledger
+      SET
+        collector_rows_reserved = MAX(0, collector_rows_reserved - ?2),
+        collector_rows_actual = ${COLLECTOR_ACTUAL_SYNC_EXPR},
+        total_rows_committed = (
+          mlab_rows_reserved
+          + MAX(0, collector_rows_reserved - ?2)
+          + ${COLLECTOR_ACTUAL_SYNC_EXPR}
+        ),
+        updated_at = ?3
+      WHERE day_utc = ?1
+    `.trim(),
+    params: [dayUtc, transferRelease, nowMs],
+  };
+}
+
+export function buildSharedLedgerCollectorReconcileSql(
+  dayUtc: string,
+  reservedToRelease: number,
+  nowMs: number
+): { sql: string; params: SqlParam[] } {
+  if (!Number.isInteger(reservedToRelease) || reservedToRelease < 0) {
+    throw new SafetyError(
+      `Shared ledger reservedToRelease must be non-negative (got ${reservedToRelease}).`
+    );
+  }
+  return {
+    sql: `
+      UPDATE mlab_daily_write_ledger
+      SET
+        collector_rows_reserved = MAX(0, collector_rows_reserved - ?2),
+        collector_rows_actual = ${COLLECTOR_ACTUAL_SYNC_EXPR},
+        total_rows_committed = (
+          mlab_rows_reserved
+          + MAX(0, collector_rows_reserved - ?2)
+          + ${COLLECTOR_ACTUAL_SYNC_EXPR}
+        ),
+        updated_at = ?3
+      WHERE day_utc = ?1
+    `.trim(),
+    params: [dayUtc, reservedToRelease, nowMs],
+  };
+}
+
 // ============================================================================
 // Duplicate Player Deduplication / Quarantine
 // ============================================================================
@@ -1569,8 +1727,11 @@ export function deduplicatePlayerRows(rows: ParsedPlayerGameRow[]): {
 
 export class DailyBudgetTracker {
   private currentDay: string | null = null;
+  private histUsedToday = 0;
   private usedToday = 0;
   private pendingDelta = 0;
+  private pendingLedgerDelta = 0;
+  private sharedLedgerVerified = false;
   private totalRowsWritten = 0;
   readonly dayTotals = new Map<string, number>();
 
@@ -1586,31 +1747,92 @@ export class DailyBudgetTracker {
 
   /**
    * Conservative carry buffer currently retained in hist_daily_usage above
-   * returned meta.rows_written (USAGE_WRITE_UPPER_BOUND - lastReconcileRowsWritten
-   * after a completed budgeted unit, or 0 before any unit runs on the active day).
+   * returned meta.rows_written (hist_daily_usage reconcile carry + shared
+   * ledger reconcile carry).
    */
   get usageCarryBuffer(): number {
-    return Math.max(0, -this.pendingDelta);
+    return Math.max(0, -this.pendingDelta) + Math.max(0, -this.pendingLedgerDelta);
   }
 
-  private async ensureDayLoaded(dayUtc: string): Promise<void> {
-    if (this.currentDay === dayUtc) return;
-    const res = await this.d1.query(
+  /**
+   * Fails closed with a clear SafetyError if migration 0003 has not been applied.
+   */
+  private async ensureSharedLedgerAvailable(): Promise<void> {
+    if (this.sharedLedgerVerified) return;
+    let res: D1QueryMetrics;
+    try {
+      res = await this.d1.query(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mlab_daily_write_ledger'`,
+        [],
+        'verify_shared_ledger_table'
+      );
+    } catch (err) {
+      throw new SafetyError(
+        `Failed to verify shared daily write ledger table "mlab_daily_write_ledger" (migration 0003): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    if (!Array.isArray(res.results) || res.results.length === 0) {
+      throw new SafetyError(
+        'Shared daily write ledger table "mlab_daily_write_ledger" is missing. Apply migration 0003_model_lab_write_safety.sql before running the collector.'
+      );
+    }
+    this.sharedLedgerVerified = true;
+  }
+
+  private parseNonNegInt(rawVal: unknown, label: string): number {
+    if (rawVal === undefined || rawVal === null) return 0;
+    if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal >= 0) {
+      return Math.floor(rawVal);
+    }
+    throw new MeteringError(`Invalid ${label}: ${String(rawVal)}`);
+  }
+
+  private async refreshCombinedUsage(dayUtc: string): Promise<void> {
+    await this.ensureSharedLedgerAvailable();
+
+    const usageRes = await this.d1.query(
       'SELECT rows_written_actual FROM hist_daily_usage WHERE day_utc = ?1',
       [dayUtc],
       `read_daily_usage_${dayUtc}`
     );
-    const rawVal = res.results[0]?.rows_written_actual;
-    if (rawVal === undefined || rawVal === null) {
-      this.usedToday = 0;
-    } else if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal >= 0) {
-      this.usedToday = Math.floor(rawVal);
-    } else {
-      throw new MeteringError(`Invalid hist_daily_usage.rows_written_actual: ${String(rawVal)}`);
-    }
+    const histVal = this.parseNonNegInt(
+      usageRes.results[0]?.rows_written_actual,
+      'hist_daily_usage.rows_written_actual'
+    );
+
+    const ledgerRes = await this.d1.query(
+      `SELECT mlab_rows_reserved, collector_rows_reserved, collector_rows_actual
+       FROM mlab_daily_write_ledger
+       WHERE day_utc = ?1`,
+      [dayUtc],
+      `read_shared_ledger_${dayUtc}`
+    );
+    const lRow = ledgerRes.results[0];
+    const mlabReserved = this.parseNonNegInt(
+      lRow?.mlab_rows_reserved,
+      'mlab_daily_write_ledger.mlab_rows_reserved'
+    );
+    const collectorReserved = this.parseNonNegInt(
+      lRow?.collector_rows_reserved,
+      'mlab_daily_write_ledger.collector_rows_reserved'
+    );
+    const collectorActual = this.parseNonNegInt(
+      lRow?.collector_rows_actual,
+      'mlab_daily_write_ledger.collector_rows_actual'
+    );
+
+    const isNewDay = this.currentDay !== dayUtc;
+    this.histUsedToday = histVal;
+    // Use the greater of ledger collector_rows_actual and hist_daily_usage to avoid double counting.
+    this.usedToday = mlabReserved + collectorReserved + Math.max(collectorActual, histVal);
     this.currentDay = dayUtc;
-    this.pendingDelta = 0;
-    this.dayTotals.set(dayUtc, this.usedToday);
+    if (isNewDay) {
+      this.pendingDelta = 0;
+      this.pendingLedgerDelta = 0;
+    }
+    this.dayTotals.set(dayUtc, this.histUsedToday);
   }
 
   private assertWithinBound(value: number, upperBound: number, label: string): void {
@@ -1623,14 +1845,14 @@ export class DailyBudgetTracker {
 
   async hasHeadroom(requiredWrites: number): Promise<boolean> {
     const dayUtc = utcDayString(this.nowImpl());
-    await this.ensureDayLoaded(dayUtc);
+    await this.refreshCombinedUsage(dayUtc);
     return this.usedToday + requiredWrites <= this.dailyWriteCap;
   }
 
   /**
-   * Executes a pre-debited, reconciled write unit against the exact UTC day
-   * pre-debited in Step A. Works identically for game batches (upperBound=150)
-   * and hist_collection_runs writes (upperBound=USAGE_WRITE_UPPER_BOUND).
+   * Executes a pre-debited, atomically reserved, and same-day reconciled write unit
+   * participating in BOTH mlab_daily_write_ledger (shared with Model Lab) and
+   * hist_daily_usage (collector accounting ledger).
    */
   async executeBudgetedUnit<T>(opts: {
     upperBound: number;
@@ -1640,30 +1862,109 @@ export class DailyBudgetTracker {
     runUnit: () => Promise<{ actualBatchWrites: number; value: T }>;
   }): Promise<{ ok: true; value: T; actualBatchWrites: number } | { ok: false; reason: 'quota' }> {
     const batchDay = utcDayString(this.nowImpl());
-    await this.ensureDayLoaded(batchDay);
+    await this.refreshCombinedUsage(batchDay);
 
-    const reserveNeeded =
-      opts.upperBound + USAGE_WRITE_UPPER_BOUND * 2 + (opts.reserveExtra ?? 0);
+    const reserveExtra = opts.reserveExtra ?? 0;
+    const unitReserve =
+      opts.upperBound + USAGE_WRITE_UPPER_BOUND * 2 + SHARED_LEDGER_OVERHEAD_UPPER_BOUND;
+    const reserveNeeded = unitReserve + reserveExtra;
     if (this.usedToday + reserveNeeded > this.dailyWriteCap) {
       return { ok: false, reason: 'quota' };
     }
 
-    // Step A: Pre-debit strictly non-negative amount BEFORE running batch writes
-    const preDelta = opts.upperBound + USAGE_WRITE_UPPER_BOUND + this.pendingDelta;
+    // Step L0: Ensure shared ledger row exists for batchDay (idempotent; 0 writes after first call)
+    const initSql = buildSharedLedgerInitSql(batchDay, this.nowImpl());
+    const initRes = await this.d1.query(
+      initSql.sql,
+      initSql.params,
+      `${opts.label}_shared_ledger_init`
+    );
+    this.assertWithinBound(
+      initRes.rowsWritten,
+      SHARED_LEDGER_INIT_UPPER_BOUND,
+      `${opts.label}_shared_ledger_init`
+    );
+    this.totalRowsWritten += initRes.rowsWritten;
+
+    // Step L1: Atomic conditional reservation in mlab_daily_write_ledger.
+    // Prevents concurrent collector processes and Model Lab requests from exceeding dailyWriteCap.
+    const reserveSql = buildSharedLedgerCollectorReserveSql(
+      batchDay,
+      unitReserve,
+      reserveExtra,
+      this.dailyWriteCap,
+      this.nowImpl()
+    );
+    const reserveRes = await this.d1.query(
+      reserveSql.sql,
+      reserveSql.params,
+      `${opts.label}_shared_ledger_reserve`
+    );
+    this.assertWithinBound(
+      reserveRes.rowsWritten,
+      SHARED_LEDGER_RESERVE_UPPER_BOUND,
+      `${opts.label}_shared_ledger_reserve`
+    );
+    this.totalRowsWritten += reserveRes.rowsWritten;
+
+    if (reserveRes.changes !== 1) {
+      // Another process or Model Lab consumed the remaining budget concurrently.
+      return { ok: false, reason: 'quota' };
+    }
+    this.usedToday += unitReserve;
+
+    // Step A: Pre-debit strictly non-negative amount in hist_daily_usage BEFORE running batch writes.
+    // Includes actual initRes + reserveRes writes plus conservative bounds for Step L1b (transfer)
+    // and Step L2 (reconcile) so hist_daily_usage.rows_written_actual === totalActualRowsWritten + usageCarryBuffer
+    // holds identically once Step L2 completes.
+    const preDelta =
+      opts.upperBound +
+      USAGE_WRITE_UPPER_BOUND +
+      initRes.rowsWritten +
+      reserveRes.rowsWritten +
+      SHARED_LEDGER_TRANSFER_UPPER_BOUND +
+      SHARED_LEDGER_RECONCILE_UPPER_BOUND +
+      this.pendingDelta +
+      this.pendingLedgerDelta;
     const preSql = buildDailyUsagePreDebitSql(batchDay, preDelta, this.nowImpl());
     const preRes = await this.d1.query(preSql.sql, preSql.params, `${opts.label}_pre_debit`);
     this.assertWithinBound(preRes.rowsWritten, USAGE_WRITE_UPPER_BOUND, `${opts.label}_pre_debit`);
     this.totalRowsWritten += preRes.rowsWritten;
-    this.usedToday += preDelta;
+    this.histUsedToday += preDelta;
     this.pendingDelta = preRes.rowsWritten - USAGE_WRITE_UPPER_BOUND;
-    this.dayTotals.set(batchDay, this.usedToday);
+    this.dayTotals.set(batchDay, this.histUsedToday);
 
-    // Step B: Execute actual writes (if this throws or exceeds bound, full pre-debit remains!)
+    // Step L1b: Immediately transfer the portion now durably represented in hist_daily_usage
+    // out of collector_rows_reserved, leaving only residualReserve (= preRes.rowsWritten).
+    // Ordering Step A -> Step L1b ensures zero budget gap: if Step L1b fails before reaching D1,
+    // both records remain held conservatively rather than risking over-allocation.
+    const residualReserve = Math.min(unitReserve, preRes.rowsWritten);
+    const transferRelease = unitReserve - residualReserve;
+    const transferSql = buildSharedLedgerCollectorTransferSql(
+      batchDay,
+      transferRelease,
+      this.nowImpl()
+    );
+    const transferRes = await this.d1.query(
+      transferSql.sql,
+      transferSql.params,
+      `${opts.label}_shared_ledger_transfer`
+    );
+    this.assertWithinBound(
+      transferRes.rowsWritten,
+      SHARED_LEDGER_TRANSFER_UPPER_BOUND,
+      `${opts.label}_shared_ledger_transfer`
+    );
+    this.totalRowsWritten += transferRes.rowsWritten;
+    const transferDelta = transferRes.rowsWritten - SHARED_LEDGER_TRANSFER_UPPER_BOUND;
+
+    // Step B: Execute actual writes (if this throws or exceeds bound, hist_daily_usage pre-debit
+    // and the tiny residualReserve remain held with zero refund and zero full-unit double counting!)
     const { actualBatchWrites, value } = await opts.runUnit();
     this.assertWithinBound(actualBatchWrites, opts.upperBound, opts.label);
     this.totalRowsWritten += actualBatchWrites;
 
-    // Step C: Reconcile on the EXACT SAME batchDay via safe UPDATE (never INSERT)
+    // Step C: Reconcile hist_daily_usage on the EXACT SAME batchDay via safe UPDATE (never INSERT)
     const reconDelta =
       actualBatchWrites - opts.upperBound + USAGE_WRITE_UPPER_BOUND + this.pendingDelta;
     const reconSql = buildDailyUsageReconcileSql(
@@ -1676,9 +1977,31 @@ export class DailyBudgetTracker {
     const reconRes = await this.d1.query(reconSql.sql, reconSql.params, `${opts.label}_reconcile`);
     this.assertWithinBound(reconRes.rowsWritten, USAGE_WRITE_UPPER_BOUND, `${opts.label}_reconcile`);
     this.totalRowsWritten += reconRes.rowsWritten;
-    this.usedToday = Math.max(0, this.usedToday + reconDelta);
+    this.histUsedToday = Math.max(0, this.histUsedToday + reconDelta);
     this.pendingDelta = reconRes.rowsWritten - USAGE_WRITE_UPPER_BOUND;
-    this.dayTotals.set(batchDay, this.usedToday);
+    this.dayTotals.set(batchDay, this.histUsedToday);
+
+    // Step L2: Reconcile shared ledger on the EXACT SAME batchDay (release residualReserve,
+    // sync collector_rows_actual directly from hist_daily_usage without high-water latching).
+    // If Step L2 throws, residualReserve remains held conservatively (no refund).
+    const ledgerReconSql = buildSharedLedgerCollectorReconcileSql(
+      batchDay,
+      residualReserve,
+      this.nowImpl()
+    );
+    const ledgerReconRes = await this.d1.query(
+      ledgerReconSql.sql,
+      ledgerReconSql.params,
+      `${opts.label}_shared_ledger_reconcile`
+    );
+    this.assertWithinBound(
+      ledgerReconRes.rowsWritten,
+      SHARED_LEDGER_RECONCILE_UPPER_BOUND,
+      `${opts.label}_shared_ledger_reconcile`
+    );
+    this.totalRowsWritten += ledgerReconRes.rowsWritten;
+    this.pendingLedgerDelta =
+      transferDelta + (ledgerReconRes.rowsWritten - SHARED_LEDGER_RECONCILE_UPPER_BOUND);
 
     return { ok: true, value, actualBatchWrites };
   }
@@ -2215,7 +2538,11 @@ async function processQueueEventIds(opts: {
   for (const eventId of opts.eventIds) {
     // Pre-check headroom BEFORE even hitting ESPN
     if (opts.budget) {
-      const needed = PER_GAME_UPPER_BOUND + USAGE_WRITE_UPPER_BOUND * 2 + opts.reserveForRunFinish;
+      const needed =
+        PER_GAME_UPPER_BOUND +
+        USAGE_WRITE_UPPER_BOUND * 2 +
+        SHARED_LEDGER_OVERHEAD_UPPER_BOUND +
+        opts.reserveForRunFinish;
       const ok = await opts.budget.hasHeadroom(needed);
       if (!ok) {
         phaseStatus = 'paused_quota';
@@ -2573,7 +2900,7 @@ export async function runHistoryImport(
   let collectionRunFinishRowsWritten = 0;
 
   // Reserve budget so the end-of-run hist_collection_runs UPDATE + tracking always fits inside cap
-  const reserveForRunFinish = USAGE_WRITE_UPPER_BOUND * 4;
+  const reserveForRunFinish = USAGE_WRITE_UPPER_BOUND * 4 + SHARED_LEDGER_OVERHEAD_UPPER_BOUND;
 
   // For discovery-bearing modes, conservatively verify enough daily write capacity
   // exists for run start + at least one discovery queue batch + run-finish reserve
@@ -2590,8 +2917,10 @@ export async function runHistoryImport(
     const neededForDiscovery =
       USAGE_WRITE_UPPER_BOUND + // collection_run_start upper bound
       USAGE_WRITE_UPPER_BOUND * 2 + // pre_debit + reconcile for collection_run_start
+      SHARED_LEDGER_OVERHEAD_UPPER_BOUND + // shared ledger overhead for collection_run_start
       minBatchUpperBound + // at least one discovery batch upper bound
       USAGE_WRITE_UPPER_BOUND * 2 + // pre_debit + reconcile for that batch
+      SHARED_LEDGER_OVERHEAD_UPPER_BOUND + // shared ledger overhead for that batch
       reserveForRunFinish;
     const canStartDiscovery = await budget.hasHeadroom(neededForDiscovery);
     if (!canStartDiscovery) {
