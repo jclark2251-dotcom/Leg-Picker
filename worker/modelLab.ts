@@ -14,15 +14,21 @@ import {
 } from '../src/lib/modelPerformanceLab';
 import type { ParsedPlayerStatus } from '../src/lib/espnBoxscoreParser';
 import { getExpectedFirebaseProjectId, verifyFirebaseIdToken } from './firestore';
+import {
+  dispatchModelLabStage4Route,
+  matchModelLabExperimentRoute,
+} from './modelLabExperiments';
 import type { WorkerD1Database, WorkerD1Result, WorkerEnv } from './types';
 
 /**
- * Stage 2 Model Performance Lab: strictly read-only historical D1 connection.
+ * Model Performance Lab Worker API.
  *
  * Safety invariants:
- * - Reads ONLY from the dedicated HISTORY_DB binding (leg-picker-history).
+ * - Accesses ONLY the dedicated HISTORY_DB binding (leg-picker-history).
  * - Never references or touches the live DB binding (leg-picker-push).
- * - Executes ONLY parameterized SELECT queries via first()/all(); never run().
+ * - GET /api/model-lab/evaluation executes ONLY parameterized SELECT queries via first()/all().
+ * - Write operations (POST/PATCH on /api/model-lab/experiments*) live in worker/modelLabExperiments.ts,
+ *   require verified admin email, enforce safety budgets, and target only mlab_* tables.
  * - Never coerces missing statistics to zero.
  * - Never silently truncates datasets exceeding safe processing limits.
  * - Keeps Regular Season (2), Playoffs (3), and Play-In (5) strictly separate.
@@ -190,7 +196,7 @@ export interface EvaluateHistoricalOptions extends HistoricalFetchOptions {
   nowIso?: () => string;
 }
 
-function modelLabJsonResponse(
+export function modelLabJsonResponse(
   body: unknown,
   status = 200,
   extraHeaders?: Record<string, string>
@@ -596,7 +602,7 @@ export async function evaluateHistoricalModelsFromDb(
   };
 }
 
-function parseSeasonYearParam(raw: string | null): number | null | undefined {
+export function parseSeasonYearParam(raw: string | null): number | null | undefined {
   if (raw === null || raw === '' || raw === 'all') return null;
   if (!/^\d{4}$/.test(raw)) return undefined;
   const yr = Number(raw);
@@ -604,7 +610,7 @@ function parseSeasonYearParam(raw: string | null): number | null | undefined {
   return yr;
 }
 
-function parseSeasonTypeParam(raw: string | null): HistorySeasonType | null | undefined {
+export function parseSeasonTypeParam(raw: string | null): HistorySeasonType | null | undefined {
   if (raw === null || raw === '' || raw === 'all') return null;
   if (raw === '2') return 2;
   if (raw === '3') return 3;
@@ -612,13 +618,13 @@ function parseSeasonTypeParam(raw: string | null): HistorySeasonType | null | un
   return undefined;
 }
 
-function parsePlayerIdParam(raw: string | null): string | null | undefined {
+export function parsePlayerIdParam(raw: string | null): string | null | undefined {
   if (raw === null || raw === '') return null;
   const trimmed = raw.trim();
   return MODEL_LAB_PLAYER_ID_RE.test(trimmed) ? trimmed : undefined;
 }
 
-function parseBoundedIntParam(
+export function parseBoundedIntParam(
   raw: string | null,
   defaultVal: number,
   minVal: number,
@@ -633,14 +639,27 @@ function parseBoundedIntParam(
 
 export interface ModelLabHandlerDeps {
   verifyIdToken?: typeof verifyFirebaseIdToken;
+  nowMs?: () => number;
   nowIso?: () => string;
   maxRecords?: number;
   maxPages?: number;
+  dailyWriteCap?: number;
+}
+
+function allowedMethodsForPath(pathname: string): string[] | null {
+  if (pathname === '/api/model-lab/evaluation') return ['GET'];
+  const stage4 = matchModelLabExperimentRoute(pathname);
+  if (stage4.kind === 'models' || stage4.kind === 'predictions') return ['GET'];
+  if (stage4.kind === 'experiments_collection') return ['GET', 'POST'];
+  if (stage4.kind === 'experiment_item') return ['GET', 'PATCH'];
+  return null;
 }
 
 /**
- * Authenticated, strictly read-only HTTP handler for /api/model-lab/evaluation.
- * Mirrors Stats Lab's Firebase ID token + verified-email authentication pattern.
+ * Authenticated HTTP router for /api/model-lab/* endpoints.
+ * - All GET routes require valid Firebase ID token + verified email.
+ * - POST/PATCH experiment routes additionally require isAdminEmail authorization.
+ * - Keeps GET /api/model-lab/evaluation strictly read-only and backward compatible.
  */
 export async function handleModelLabApiRequest(
   request: Request,
@@ -652,14 +671,15 @@ export async function handleModelLabApiRequest(
     return null;
   }
 
-  if (request.method !== 'GET') {
+  const allowedMethods = allowedMethodsForPath(url.pathname);
+  if (allowedMethods && !allowedMethods.includes(request.method)) {
     return modelLabJsonResponse(
       {
-        error: 'Method not allowed. Model Performance Lab endpoints are read-only.',
+        error: `Method ${request.method} not allowed for this Model Performance Lab endpoint.`,
         code: 'method_not_allowed',
       },
       405,
-      { Allow: 'GET' }
+      { Allow: allowedMethods.join(', ') }
     );
   }
 
@@ -672,10 +692,12 @@ export async function handleModelLabApiRequest(
   }
 
   const verify = deps?.verifyIdToken ?? verifyFirebaseIdToken;
+  let email: string | undefined;
   let emailVerified = false;
   try {
     const projectId = getExpectedFirebaseProjectId(env);
     const decoded = await verify(idToken, projectId);
+    email = decoded.email;
     emailVerified = decoded.emailVerified;
   } catch {
     return modelLabJsonResponse(
@@ -692,9 +714,17 @@ export async function handleModelLabApiRequest(
   }
 
   if (url.pathname !== '/api/model-lab/evaluation') {
-    return modelLabJsonResponse(
-      { error: 'Model Performance Lab route not found', code: 'not_found' },
-      404
+    return dispatchModelLabStage4Route(
+      request,
+      env,
+      { email, emailVerified },
+      {
+        nowMs: deps?.nowMs,
+        nowIso: deps?.nowIso,
+        maxRecords: deps?.maxRecords,
+        maxPages: deps?.maxPages,
+        dailyWriteCap: deps?.dailyWriteCap,
+      }
     );
   }
 
