@@ -1,0 +1,93 @@
+name: History DB Baseline Dry Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm the history database"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-db-baseline-dry-run
+  cancel-in-progress: false
+
+jobs:
+  baseline-dry-run:
+    if: ${{ github.event.inputs.confirm_target == 'HISTORY_DB' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify database target
+        env:
+          HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+        run: |
+          set -euo pipefail
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: live database target."
+            exit 1
+          fi
+          test "$HISTORY_D1_DATABASE_ID" = "ce896b72-bf03-451b-ac13-0ed3149fc4be"
+          echo "Confirmed: HISTORY_DB target only."
+
+      - name: Run read-only baseline dry run
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=baseline --migration=0001_initial_schema.sql --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" --dry-run=true > artifacts/history-db-baseline-dry-run.log
+
+      - name: Capture and verify JSON result
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const lines = fs.readFileSync('artifacts/history-db-baseline-dry-run.log', 'utf8').split(/\r?\n/);
+          const jsonStart = lines.findIndex((line) => line.trim() === '{');
+          if (jsonStart === -1) {
+            throw new Error('The migration command did not emit a JSON result.');
+          }
+
+          const result = JSON.parse(lines.slice(jsonStart).join('\n'));
+          fs.writeFileSync(
+            'artifacts/history-db-baseline-dry-run.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+
+          if (
+            result.mode !== 'dry_run' ||
+            result.appliedMigration !== '0001_initial_schema.sql' ||
+            result.statementsExecuted !== 0
+          ) {
+            throw new Error('Dry-run result did not match the required baseline safety checks.');
+          }
+
+          console.log(
+            `Verified baseline dry run: mode=${result.mode}, appliedMigration=${result.appliedMigration}, statementsExecuted=${result.statementsExecuted}.`
+          );
+          NODE
+
+      - name: Upload dry-run output for review
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-db-baseline-dry-run
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
