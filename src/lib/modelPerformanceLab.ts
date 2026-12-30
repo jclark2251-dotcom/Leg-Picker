@@ -2,13 +2,21 @@ import type { HistoryPlayerGameLogItem } from '../types';
 import type { ParsedPlayerStatus } from './espnBoxscoreParser';
 
 /**
- * Standalone Stage 1 Model Performance Lab engine.
+ * Standalone Model Performance Lab evaluation engine (Stage 2).
  *
  * Strictly isolated experimental research module:
  * - Does NOT modify or invoke live prediction, odds, betting, settlement, or notification logic.
  * - Does NOT read or write Cloudflare D1 databases.
+ * - Does NOT automatically promote any model to live or preferred status based on an experiment.
  * - Evaluates numerical NBA player points projections chronologically with zero future/target leakage.
  */
+
+/** Identifies the underlying evaluation engine logic for reproducibility across experiments. */
+export const EVALUATION_ENGINE_VERSION = '2.0.0';
+/** Identifies the record validation, deduplication, and eligibility filtering rules. */
+export const ELIGIBILITY_RULES_VERSION = '1.0.0';
+/** Initial benchmark model ID (Season Average v1.0.0). */
+export const BENCHMARK_MODEL_ID = 'season_average';
 
 export const DEFAULT_MIN_PRIOR_GAMES = 5;
 export const DEFAULT_SMALL_SAMPLE_THRESHOLD = 30;
@@ -174,6 +182,10 @@ export interface PointsPredictionModel {
   readonly name: string;
   readonly version: string;
   readonly description: string;
+  /** Optional immutable configuration snapshot for reproducibility and hashing. */
+  readonly config?: Readonly<Record<string, unknown>>;
+  /** Optional deterministic SHA-256 hash of (modelId, version, canonical config). */
+  readonly configHash?: string;
   predict(context: PredictionContext): PointsPredictionOutput | null;
 }
 
@@ -182,6 +194,13 @@ export interface WeightedAverageConfig {
   last5: number;
   last10: number;
   last20: number;
+}
+
+export interface WeightedAverageModelOptions {
+  /** Optional explicit semantic version override for custom weight configurations. */
+  version?: string;
+  /** Optional display name override. */
+  name?: string;
 }
 
 export interface PredictionRecord {
@@ -196,6 +215,10 @@ export interface PredictionRecord {
   timestampMs: number;
   seasonYear: number;
   seasonLabel: string;
+  seasonType: HistoryPlayerGameLogItem['seasonType'] | null;
+  teamId: string | null;
+  oppTeamId: string | null;
+  isHome: boolean | null;
   targetKey: string;
   priorGamesAvailable: number;
   seasonPriorGamesAvailable: number;
@@ -205,8 +228,18 @@ export interface PredictionRecord {
   /** Signed error: predictedPoints - actualPoints (positive = over-prediction, negative = under-prediction). */
   error: number;
   absError: number;
+  /** Predicted-points band key (kept for backward compatibility with Stage 1). */
   pointsBandKey: PointsBandKey;
+  /** Predicted-points band label (kept for backward compatibility with Stage 1). */
   pointsBandLabel: string;
+  /** Explicit predicted-points band key (independent of actual points). */
+  predictedPointsBandKey: PointsBandKey;
+  /** Explicit predicted-points band label (independent of actual points). */
+  predictedPointsBandLabel: string;
+  /** Actual-points band key (independent of predicted points). */
+  actualPointsBandKey: PointsBandKey;
+  /** Actual-points band label (independent of predicted points). */
+  actualPointsBandLabel: string;
   adjustments?: PointsPredictionAdjustment[];
   windowAverages?: SeasonWindowAverages;
   notes?: string[];
@@ -266,19 +299,66 @@ export interface SeasonMetricsRow extends GroupedMetricsRow {
   seasonLabel: string;
 }
 
+export interface BandReconciliationSummary {
+  /** Number of common-sample predictions included in this model's band breakdowns. */
+  commonPredictionCount: number;
+  /** Sum of prediction counts across all predicted-points bands. */
+  predictedBandTotal: number;
+  /** Sum of prediction counts across all actual-points bands. */
+  actualBandTotal: number;
+  /** True when predictedBandTotal equals commonPredictionCount. */
+  predictedBandsReconcile: boolean;
+  /** True when actualBandTotal equals commonPredictionCount. */
+  actualBandsReconcile: boolean;
+}
+
+export interface BaselineDeltaMetrics {
+  baselineModelId: string;
+  baselineModelVersion: string;
+  baselineConfigHash: string;
+  isBaseline: boolean;
+  /** Common-sample prediction count compared against baseline. */
+  commonSampleCount: number;
+  /** candidate.mae - baseline.mae (negative = lower/closer MAE than baseline). */
+  maeDelta: number | null;
+  /** candidate.meanBias - baseline.meanBias. */
+  meanBiasDelta: number | null;
+  /** candidate.within3Pct - baseline.within3Pct (percentage points; positive = higher hit rate within 3 pts). */
+  within3PctDelta: number | null;
+  /** candidate.within5Pct - baseline.within5Pct (percentage points). */
+  within5PctDelta: number | null;
+  /** candidate.within10Pct - baseline.within10Pct (percentage points). */
+  within10PctDelta: number | null;
+}
+
 export interface ModelEvaluationReport {
   modelId: string;
   modelName: string;
   modelVersion: string;
+  /** Deterministic SHA-256 hash of model ID, version, and canonical configuration. */
+  modelConfigHash: string;
+  /** Frozen immutable model configuration snapshot (when provided or resolved). */
+  modelConfig: Readonly<Record<string, unknown>> | null;
+  /** True when this model matches the report's benchmarkModelId. */
+  isBenchmarkModel: boolean;
   description: string;
   commonSampleCount: number;
   totalPredictionCount: number;
   uniquePlayersInCommonSample: number;
   commonSample: AccuracyMetrics;
   allAvailable: AccuracyMetrics;
+  /** Metric deltas relative to the report's designated baseline model on the common sample. */
+  baselineDelta: BaselineDeltaMetrics | null;
   bySeason: SeasonMetricsRow[];
   byPlayer: PlayerMetricsRow[];
+  /** Predicted-points band breakdown (kept for backward compatibility with Stage 1). */
   byPointsBand: GroupedMetricsRow[];
+  /** Explicit predicted-points band breakdown (independent of actual points). */
+  byPredictedPointsBand: GroupedMetricsRow[];
+  /** Actual-points band breakdown (independent of predicted points). */
+  byActualPointsBand: GroupedMetricsRow[];
+  /** Verifies that predicted and actual band totals independently reconcile to commonSampleCount. */
+  bandReconciliation: BandReconciliationSummary;
 }
 
 export interface EvaluationConfig {
@@ -292,6 +372,15 @@ export interface EvaluationConfig {
   groupSmallSampleThreshold?: number;
   /** Minimum MAE difference required before noting a meaningful separation (default: 0.25 pts). */
   meaningfulMaeDiffThreshold?: number;
+}
+
+export interface EvaluationOptions extends EvaluationConfig {
+  /** Baseline model ID used for baselineDelta calculations (default: BENCHMARK_MODEL_ID = 'season_average'). */
+  baselineModelId?: string;
+  /** Optional explicit season years requested for the dataset scope (recorded in dataset fingerprint). */
+  scopeSeasonYears?: readonly number[];
+  /** Optional explicit season types requested for the dataset scope (recorded in dataset fingerprint). */
+  scopeSeasonTypes?: readonly number[];
 }
 
 export interface SkippedTargetRecord {
@@ -313,6 +402,33 @@ export interface PlayerHistorySummary {
   skippedInsufficientHistory: number;
 }
 
+export interface DatasetFingerprint {
+  algorithm: 'sha256';
+  /** Deterministic SHA-256 hash formatted as "sha256:<64 lowercase hex chars>". */
+  hash: string;
+  evaluationEngineVersion: string;
+  eligibilityRulesVersion: string;
+  /** Sorted unique season years defining the dataset scope. */
+  seasonYears: readonly number[];
+  /** Sorted unique numeric season types defining the dataset scope. */
+  seasonTypes: readonly number[];
+  /** True when one or more eligible records lacked a seasonType value. */
+  includesNullSeasonType: boolean;
+  minPriorGames: number;
+  minPriorGamesScope: 'season' | 'overall';
+  /** Number of eligible player-game records hashed into this fingerprint. */
+  eligibleRecordCount: number;
+  /** Optional common target-game count recorded alongside the fingerprint (informational; excluded from key hash if omitted). */
+  commonTargetGamesCount: number | null;
+}
+
+export interface DatasetFingerprintVerification {
+  matches: boolean;
+  expectedHash: string;
+  actualHash: string;
+  message: string;
+}
+
 export interface ComparisonSummary {
   totalInputRecords: number;
   totalEligibleRecords: number;
@@ -321,6 +437,8 @@ export interface ComparisonSummary {
   totalPlayersSeen: number;
   playersWithEvaluations: number;
   insufficientHistoryPlayers: PlayerHistorySummary[];
+  /** Total unique eligible player-game target opportunities that satisfied minPriorGames. */
+  targetGamesCount: number;
   commonTargetGamesCount: number;
   commonUniquePlayersCount: number;
   /** True when the common sample is too small to draw reliable model conclusions. */
@@ -329,6 +447,8 @@ export interface ComparisonSummary {
   topTwoMaeGap: number | null;
   /** Whether a single clear leader can be noted given sample size and MAE gap thresholds. */
   meaningfulDifferenceObserved: boolean;
+  /** Always null: no model is automatically promoted to live/preferred status from an experiment. */
+  autoPromotedModelId: null;
   /** Always populated with a conservative, factual summary note. */
   interpretationNote: string;
 }
@@ -364,10 +484,20 @@ export const EXISTING_LIVE_MODEL_ASSESSMENT: Readonly<LiveModelCompatibilityNote
 
 export interface ModelComparisonReport {
   generatedAt: string;
+  /** Version of the evaluation engine that produced this report. */
+  engineVersion: string;
+  /** Version of the validation/eligibility rules applied to the input records. */
+  eligibilityRulesVersion: string;
+  /** Designated initial benchmark model ID (Season Average v1.0.0). */
+  benchmarkModelId: string;
+  /** Active baseline model ID used for baselineDelta (null if requested baseline was not in the run). */
+  baselineModelId: string | null;
+  /** Deterministic fingerprint proving exact dataset scope, keys, counts, and rules. */
+  datasetFingerprint: Readonly<DatasetFingerprint>;
   config: Required<EvaluationConfig>;
   liveModelAssessment: Readonly<LiveModelCompatibilityNote>;
   summary: ComparisonSummary;
-  /** Sorted by lowest common-sample MAE first (without declaring winners on small/close samples). */
+  /** Sorted by lowest common-sample MAE first (without declaring winners on small/close samples or auto-promoting). */
   models: ModelEvaluationReport[];
   commonTargetKeys: string[];
   skippedInsufficientHistory: SkippedTargetRecord[];
@@ -389,13 +519,278 @@ export function targetKeyOf(playerId: string, eventId: string): string {
   return `${playerId}|${eventId}`;
 }
 
-export function pointsBandOf(predictedPoints: number): PointsBandDefinition {
+/** Maps any non-negative points value (predicted or actual) to its canonical scoring band. */
+export function pointsBandOf(points: number): PointsBandDefinition {
   for (const band of POINTS_BAND_DEFINITIONS) {
-    if (predictedPoints >= band.minInclusive && predictedPoints < band.maxExclusive) {
+    if (points >= band.minInclusive && points < band.maxExclusive) {
       return band;
     }
   }
   return POINTS_BAND_DEFINITIONS[0];
+}
+
+// ============================================================================
+// Pure deterministic hashing, canonicalization & immutability helpers
+// (Zero Node/browser-specific globals: runs identically in Vite, Worker & tsx.)
+// ============================================================================
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function utf8Bytes(input: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < input.length; i++) {
+    let code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code <= 0x7f) {
+      bytes.push(code);
+    } else if (code <= 0x7ff) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code <= 0xffff) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+/** Pure synchronous FIPS 180-4 SHA-256 returning 64 lowercase hex characters. */
+export function sha256Hex(input: string): string {
+  const msg = utf8Bytes(input);
+  const bitLen = msg.length * 8;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(msg);
+  padded[msg.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, highBits, false);
+  view.setUint32(paddedLen - 4, lowBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((x) => x.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+function deepFreeze<T>(value: T): Readonly<T> {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return value;
+}
+
+/** Deterministic JSON serializer with sorted object keys and normalized -0. */
+export function canonicalizeJson(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'null';
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (typeof value === 'boolean' || typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeJson(item)).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(obj[k])}`).join(',')}}`;
+  }
+  return 'null';
+}
+
+/**
+ * Computes a deterministic SHA-256 hash identifying a model's ID, version, and configuration.
+ * Format: "sha256:<64 lowercase hex chars>".
+ */
+export function computeModelConfigHash(
+  model: Pick<PointsPredictionModel, 'id' | 'version'> & {
+    config?: Readonly<Record<string, unknown>> | null;
+  }
+): string {
+  const payload = canonicalizeJson({
+    modelId: model.id,
+    version: model.version,
+    config: model.config ?? {},
+  });
+  return `sha256:${sha256Hex(payload)}`;
+}
+
+function normalizeHashString(value: string | Pick<DatasetFingerprint, 'hash'>): string {
+  return typeof value === 'string' ? value.trim() : value.hash.trim();
+}
+
+export interface DatasetFingerprintInput {
+  eligiblePlayerGameKeys: readonly string[];
+  seasonYears: readonly number[];
+  seasonTypes: readonly number[];
+  includesNullSeasonType?: boolean;
+  minPriorGames: number;
+  minPriorGamesScope: 'season' | 'overall';
+  eligibleRecordCount?: number;
+  commonTargetGamesCount?: number | null;
+  evaluationEngineVersion?: string;
+  eligibilityRulesVersion?: string;
+}
+
+/**
+ * Builds a deterministic SHA-256 dataset fingerprint independent of input ordering.
+ * Includes exact season/season-type scope, sorted eligible player-game keys, record count,
+ * minPriorGames setting, eligibility rules version, and evaluation engine version.
+ */
+export function computeDatasetFingerprint(
+  input: DatasetFingerprintInput
+): Readonly<DatasetFingerprint> {
+  const evaluationEngineVersion = input.evaluationEngineVersion ?? EVALUATION_ENGINE_VERSION;
+  const eligibilityRulesVersion = input.eligibilityRulesVersion ?? ELIGIBILITY_RULES_VERSION;
+  const sortedKeys = Array.from(new Set(input.eligiblePlayerGameKeys)).sort();
+  const sortedSeasonYears = Array.from(new Set(input.seasonYears)).sort((a, b) => a - b);
+  const sortedSeasonTypes = Array.from(new Set(input.seasonTypes)).sort((a, b) => a - b);
+  const includesNullSeasonType = Boolean(input.includesNullSeasonType);
+  const eligibleRecordCount =
+    input.eligibleRecordCount !== undefined ? input.eligibleRecordCount : sortedKeys.length;
+
+  const payload = canonicalizeJson({
+    algorithm: 'sha256',
+    evaluationEngineVersion,
+    eligibilityRulesVersion,
+    seasonYears: sortedSeasonYears,
+    seasonTypes: sortedSeasonTypes,
+    includesNullSeasonType,
+    minPriorGames: input.minPriorGames,
+    minPriorGamesScope: input.minPriorGamesScope,
+    eligibleRecordCount,
+    eligiblePlayerGameKeys: sortedKeys,
+  });
+
+  return deepFreeze({
+    algorithm: 'sha256' as const,
+    hash: `sha256:${sha256Hex(payload)}`,
+    evaluationEngineVersion,
+    eligibilityRulesVersion,
+    seasonYears: sortedSeasonYears,
+    seasonTypes: sortedSeasonTypes,
+    includesNullSeasonType,
+    minPriorGames: input.minPriorGames,
+    minPriorGamesScope: input.minPriorGamesScope,
+    eligibleRecordCount,
+    commonTargetGamesCount:
+      input.commonTargetGamesCount !== undefined ? input.commonTargetGamesCount : null,
+  });
+}
+
+/**
+ * Verifies whether a regenerated dataset matches an original experiment's fingerprint.
+ * Never silently treats a mismatched dataset as identical to the original experiment.
+ */
+export function verifyDatasetFingerprint(
+  expected: string | Pick<DatasetFingerprint, 'hash'>,
+  actual: string | Pick<DatasetFingerprint, 'hash'>
+): DatasetFingerprintVerification {
+  const expectedHash = normalizeHashString(expected);
+  const actualHash = normalizeHashString(actual);
+  const matches = expectedHash.length > 0 && expectedHash === actualHash;
+  return {
+    matches,
+    expectedHash,
+    actualHash,
+    message: matches
+      ? 'Dataset fingerprint matches the original experiment exactly.'
+      : 'Dataset fingerprint mismatch: the current dataset is no longer identical to the original experiment. Do not present regenerated results as the original experiment.',
+  };
 }
 
 function compareEventIds(a: string, b: string): number {
@@ -750,16 +1145,35 @@ export function validateWeightedAverageConfig(config: WeightedAverageConfig): vo
   }
 }
 
+function isDefaultWeightedAverageConfig(config: WeightedAverageConfig): boolean {
+  return (
+    Math.abs(config.seasonToDate - DEFAULT_WEIGHTED_AVERAGE_CONFIG.seasonToDate) <= BOUNDARY_EPSILON &&
+    Math.abs(config.last5 - DEFAULT_WEIGHTED_AVERAGE_CONFIG.last5) <= BOUNDARY_EPSILON &&
+    Math.abs(config.last10 - DEFAULT_WEIGHTED_AVERAGE_CONFIG.last10) <= BOUNDARY_EPSILON &&
+    Math.abs(config.last20 - DEFAULT_WEIGHTED_AVERAGE_CONFIG.last20) <= BOUNDARY_EPSILON
+  );
+}
+
 /**
- * Model 1: Season Average (Claude baseline formula).
+ * Model 1: Season Average (initial benchmark formula, v1.0.0).
  * Averages points across all eligible prior games in the current season.
  */
 export function createSeasonAverageModel(): PointsPredictionModel {
-  return {
-    id: 'season_average',
+  const id = 'season_average';
+  const version = '1.0.0';
+  const config = deepFreeze<Record<string, unknown>>({
+    window: 'season_to_date',
+    sameSeasonOnly: true,
+  });
+  const configHash = computeModelConfigHash({ id, version, config });
+
+  return Object.freeze({
+    id,
     name: 'Season Average',
-    version: '1.0.0',
+    version,
     description: 'Mean points across all eligible prior games in the same season.',
+    config,
+    configHash,
     predict(context: PredictionContext): PointsPredictionOutput | null {
       const seasonAvg = computeMean(context.seasonPriorGames.map((g) => g.pts));
       if (seasonAvg === null) return null;
@@ -770,7 +1184,7 @@ export function createSeasonAverageModel(): PointsPredictionModel {
         seasonPriorGamesUsed: context.seasonPriorGames.length,
       };
     },
-  };
+  });
 }
 
 /**
@@ -778,9 +1192,15 @@ export function createSeasonAverageModel(): PointsPredictionModel {
  * Combines season-to-date, last 5, last 10, and last 20 game averages using configurable weights.
  * When a longer rolling window is not yet available for the season, weights are re-normalized
  * strictly across available windows that carry positive weight.
+ *
+ * Version handling:
+ * - Default equal weights (0.25 each) use version "1.0.0".
+ * - Custom weights default to "1.0.0-custom" unless an explicit version override is supplied.
+ * - configHash always uniquely identifies the exact resolved weights and version.
  */
 export function createWeightedAverageModel(
-  config: Partial<WeightedAverageConfig> = {}
+  config: Partial<WeightedAverageConfig> = {},
+  options: WeightedAverageModelOptions = {}
 ): PointsPredictionModel {
   const resolved: WeightedAverageConfig = {
     seasonToDate: config.seasonToDate ?? DEFAULT_WEIGHTED_AVERAGE_CONFIG.seasonToDate,
@@ -790,11 +1210,34 @@ export function createWeightedAverageModel(
   };
   validateWeightedAverageConfig(resolved);
 
-  return {
-    id: 'weighted_average',
-    name: 'Weighted Average',
-    version: '1.0.0',
+  const id = 'weighted_average';
+  const explicitVersion =
+    typeof options.version === 'string' && options.version.trim()
+      ? options.version.trim()
+      : null;
+  const version =
+    explicitVersion ?? (isDefaultWeightedAverageConfig(resolved) ? '1.0.0' : '1.0.0-custom');
+  const name =
+    typeof options.name === 'string' && options.name.trim()
+      ? options.name.trim()
+      : 'Weighted Average';
+
+  const frozenConfig = deepFreeze<Record<string, unknown>>({
+    seasonToDate: resolved.seasonToDate,
+    last5: resolved.last5,
+    last10: resolved.last10,
+    last20: resolved.last20,
+    renormalization: 'available_positive_windows',
+  });
+  const configHash = computeModelConfigHash({ id, version, config: frozenConfig });
+
+  return Object.freeze({
+    id,
+    name,
+    version,
     description: `Configurable weighted blend (STD=${resolved.seasonToDate}, L5=${resolved.last5}, L10=${resolved.last10}, L20=${resolved.last20}), re-normalized over available same-season windows.`,
+    config: frozenConfig,
+    configHash,
     predict(context: PredictionContext): PointsPredictionOutput | null {
       const windows = computeSeasonWindowAverages(context.seasonPriorGames);
       if (!windows) return null;
@@ -839,21 +1282,32 @@ export function createWeightedAverageModel(
         notes,
       };
     },
-  };
+  });
 }
 
 /**
  * Model 3: Claude Experimental.
- * Uses season-to-date average as the final projection in Stage 1 while recording opponent defense,
+ * Uses season-to-date average as the final projection while recording opponent defense,
  * missing teammate, and expected minutes adjustments separately with applied: false.
  */
 export function createClaudeExperimentalModel(): PointsPredictionModel {
-  return {
-    id: 'claude_experimental',
+  const id = 'claude_experimental';
+  const version = '1.0.0';
+  const config = deepFreeze<Record<string, unknown>>({
+    base: 'season_to_date',
+    adjustmentsApplied: false,
+    adjustmentSlots: ['opponent_defense', 'missing_teammate', 'expected_minutes'],
+  });
+  const configHash = computeModelConfigHash({ id, version, config });
+
+  return Object.freeze({
+    id,
     name: 'Claude Experimental',
-    version: '1.0.0',
+    version,
     description:
       'Season-to-date base projection with separate unapplied adjustment slots (opponent defense, missing teammate, expected minutes).',
+    config,
+    configHash,
     predict(context: PredictionContext): PointsPredictionOutput | null {
       const seasonAvg = computeMean(context.seasonPriorGames.map((g) => g.pts));
       if (seasonAvg === null) return null;
@@ -906,16 +1360,17 @@ export function createClaudeExperimentalModel(): PointsPredictionModel {
         adjustments,
       };
     },
-  };
+  });
 }
 
-/** Creates the default Stage 1 model lineup (Models 1, 2, and 3). */
+/** Creates the default model lineup (Season Average v1.0.0 benchmark, Weighted Average, Claude Experimental). */
 export function createDefaultModels(
-  weightedAverageConfig?: Partial<WeightedAverageConfig>
+  weightedAverageConfig?: Partial<WeightedAverageConfig>,
+  weightedAverageOptions?: WeightedAverageModelOptions
 ): PointsPredictionModel[] {
   return [
     createSeasonAverageModel(),
-    createWeightedAverageModel(weightedAverageConfig),
+    createWeightedAverageModel(weightedAverageConfig, weightedAverageOptions),
     createClaudeExperimentalModel(),
   ];
 }
@@ -1024,15 +1479,17 @@ function groupByPlayer(
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-function groupByPointsBand(
+function groupByBandKey(
   records: readonly PredictionRecord[],
-  groupSmallSampleThreshold: number
+  groupSmallSampleThreshold: number,
+  selectBandKey: (record: PredictionRecord) => PointsBandKey
 ): GroupedMetricsRow[] {
   const map = new Map<PointsBandKey, PredictionRecord[]>();
   for (const r of records) {
-    const list = map.get(r.pointsBandKey);
+    const key = selectBandKey(r);
+    const list = map.get(key);
     if (list) list.push(r);
-    else map.set(r.pointsBandKey, [r]);
+    else map.set(key, [r]);
   }
   return POINTS_BAND_DEFINITIONS.filter((band) => (map.get(band.key)?.length ?? 0) > 0).map(
     (band) => ({
@@ -1041,6 +1498,26 @@ function groupByPointsBand(
       ...computeAccuracyMetrics(map.get(band.key) ?? [], groupSmallSampleThreshold),
     })
   );
+}
+
+function groupByPredictedPointsBand(
+  records: readonly PredictionRecord[],
+  groupSmallSampleThreshold: number
+): GroupedMetricsRow[] {
+  return groupByBandKey(records, groupSmallSampleThreshold, (r) => r.predictedPointsBandKey);
+}
+
+function groupByActualPointsBand(
+  records: readonly PredictionRecord[],
+  groupSmallSampleThreshold: number
+): GroupedMetricsRow[] {
+  return groupByBandKey(records, groupSmallSampleThreshold, (r) => r.actualPointsBandKey);
+}
+
+function sumBandCounts(rows: readonly GroupedMetricsRow[]): number {
+  let total = 0;
+  for (const row of rows) total += row.predictionCount;
+  return total;
 }
 
 function resolveEvaluationConfig(config: EvaluationConfig): Required<EvaluationConfig> {
@@ -1125,10 +1602,20 @@ function buildTargetFeatures(game: EligiblePlayerGame): Readonly<TargetGameFeatu
 export function evaluateModels(
   records: readonly HistoricalPlayerGameInput[],
   models: readonly PointsPredictionModel[] = createDefaultModels(),
-  rawConfig: EvaluationConfig = {}
+  rawConfig: EvaluationOptions = {}
 ): ModelComparisonReport {
   assertUniqueModels(models);
   const config = resolveEvaluationConfig(rawConfig);
+  const requestedBaselineModelId =
+    typeof rawConfig.baselineModelId === 'string' && rawConfig.baselineModelId.trim()
+      ? rawConfig.baselineModelId.trim()
+      : BENCHMARK_MODEL_ID;
+  const explicitScopeSeasonYears = rawConfig.scopeSeasonYears
+    ? Array.from(new Set(rawConfig.scopeSeasonYears)).sort((a, b) => a - b)
+    : null;
+  const explicitScopeSeasonTypes = rawConfig.scopeSeasonTypes
+    ? Array.from(new Set(rawConfig.scopeSeasonTypes)).sort((a, b) => a - b)
+    : null;
   const prepared = prepareHistoricalGames(records);
 
   const allPredictionsByModel = new Map<string, PredictionRecord[]>();
@@ -1140,6 +1627,11 @@ export function evaluateModels(
 
   const skippedInsufficientHistory: SkippedTargetRecord[] = [];
   const playerSummaries: PlayerHistorySummary[] = [];
+  const eligiblePlayerGameKeys: string[] = [];
+  const observedSeasonYears = new Set<number>();
+  const observedSeasonTypes = new Set<number>();
+  let includesNullSeasonType = false;
+  let targetGamesCount = 0;
   const sortedPlayerIds = Array.from(prepared.eligibleByPlayer.keys()).sort();
 
   for (const playerId of sortedPlayerIds) {
@@ -1151,6 +1643,13 @@ export function evaluateModels(
 
     for (const targetGame of games) {
       if (targetGame.playerName) latestName = targetGame.playerName;
+      eligiblePlayerGameKeys.push(targetKeyOf(playerId, targetGame.eventId));
+      observedSeasonYears.add(targetGame.seasonYear);
+      if (typeof targetGame.seasonType === 'number') {
+        observedSeasonTypes.add(targetGame.seasonType);
+      } else {
+        includesNullSeasonType = true;
+      }
 
       const seasonPriorGames = priorGames.filter((g) => g.seasonYear === targetGame.seasonYear);
       const availableForGate =
@@ -1173,6 +1672,7 @@ export function evaluateModels(
       }
 
       evaluableGames++;
+      targetGamesCount++;
 
       const frozenContext: PredictionContext = Object.freeze({
         playerId,
@@ -1183,6 +1683,7 @@ export function evaluateModels(
       });
 
       const key = targetKeyOf(playerId, targetGame.eventId);
+      const actualBand = pointsBandOf(targetGame.pts);
 
       for (const model of models) {
         const output = model.predict(frozenContext);
@@ -1196,7 +1697,7 @@ export function evaluateModels(
         }
         const error = output.predictedPoints - targetGame.pts;
         const absError = Math.abs(error);
-        const band = pointsBandOf(output.predictedPoints);
+        const predictedBand = pointsBandOf(output.predictedPoints);
 
         allPredictionsByModel.get(model.id)?.push({
           modelId: model.id,
@@ -1210,6 +1711,10 @@ export function evaluateModels(
           timestampMs: targetGame.timestampMs,
           seasonYear: targetGame.seasonYear,
           seasonLabel: targetGame.seasonLabel,
+          seasonType: targetGame.seasonType,
+          teamId: targetGame.teamId,
+          oppTeamId: targetGame.oppTeamId,
+          isHome: targetGame.isHome,
           targetKey: key,
           priorGamesAvailable: priorGames.length,
           seasonPriorGamesAvailable: seasonPriorGames.length,
@@ -1218,8 +1723,12 @@ export function evaluateModels(
           actualPoints: targetGame.pts,
           error,
           absError,
-          pointsBandKey: band.key,
-          pointsBandLabel: band.label,
+          pointsBandKey: predictedBand.key,
+          pointsBandLabel: predictedBand.label,
+          predictedPointsBandKey: predictedBand.key,
+          predictedPointsBandLabel: predictedBand.label,
+          actualPointsBandKey: actualBand.key,
+          actualPointsBandLabel: actualBand.label,
           adjustments: output.adjustments,
           windowAverages: output.windowAverages,
           notes: output.notes,
@@ -1250,6 +1759,26 @@ export function evaluateModels(
   }
   const commonTargetKeys = Array.from(commonTargetKeySet).sort();
 
+  const fingerprintSeasonYears = explicitScopeSeasonYears
+    ? [...explicitScopeSeasonYears]
+    : Array.from(observedSeasonYears).sort((a, b) => a - b);
+  const fingerprintSeasonTypes = explicitScopeSeasonTypes
+    ? [...explicitScopeSeasonTypes]
+    : Array.from(observedSeasonTypes).sort((a, b) => a - b);
+
+  const datasetFingerprint = computeDatasetFingerprint({
+    eligiblePlayerGameKeys,
+    seasonYears: fingerprintSeasonYears,
+    seasonTypes: fingerprintSeasonTypes,
+    includesNullSeasonType,
+    minPriorGames: config.minPriorGames,
+    minPriorGamesScope: config.minPriorGamesScope,
+    eligibleRecordCount: prepared.eligibleCount,
+    commonTargetGamesCount: commonTargetKeys.length,
+    evaluationEngineVersion: EVALUATION_ENGINE_VERSION,
+    eligibilityRulesVersion: ELIGIBILITY_RULES_VERSION,
+  });
+
   const commonPredictionsRecord: Record<string, PredictionRecord[]> = {};
   const allPredictionsRecord: Record<string, PredictionRecord[]> = {};
 
@@ -1260,22 +1789,78 @@ export function evaluateModels(
     commonPredictionsRecord[model.id] = commonPreds;
 
     const uniquePlayersInCommon = new Set(commonPreds.map((p) => p.playerId)).size;
+    const byPredictedPointsBand = groupByPredictedPointsBand(
+      commonPreds,
+      config.groupSmallSampleThreshold
+    );
+    const byActualPointsBand = groupByActualPointsBand(
+      commonPreds,
+      config.groupSmallSampleThreshold
+    );
+    const predictedBandTotal = sumBandCounts(byPredictedPointsBand);
+    const actualBandTotal = sumBandCounts(byActualPointsBand);
+    const frozenModelConfig = model.config ? deepFreeze({ ...model.config }) : null;
+    const modelConfigHash =
+      typeof model.configHash === 'string' && model.configHash.trim()
+        ? model.configHash.trim()
+        : computeModelConfigHash({
+            id: model.id,
+            version: model.version,
+            config: frozenModelConfig,
+          });
 
     return {
       modelId: model.id,
       modelName: model.name,
       modelVersion: model.version,
+      modelConfigHash,
+      modelConfig: frozenModelConfig,
+      isBenchmarkModel: model.id === BENCHMARK_MODEL_ID,
       description: model.description,
       commonSampleCount: commonPreds.length,
       totalPredictionCount: allPreds.length,
       uniquePlayersInCommonSample: uniquePlayersInCommon,
       commonSample: computeAccuracyMetrics(commonPreds, config.smallSampleThreshold),
       allAvailable: computeAccuracyMetrics(allPreds, config.smallSampleThreshold),
+      baselineDelta: null,
       bySeason: groupBySeason(commonPreds, config.groupSmallSampleThreshold),
       byPlayer: groupByPlayer(commonPreds, config.groupSmallSampleThreshold),
-      byPointsBand: groupByPointsBand(commonPreds, config.groupSmallSampleThreshold),
+      byPointsBand: byPredictedPointsBand,
+      byPredictedPointsBand,
+      byActualPointsBand,
+      bandReconciliation: {
+        commonPredictionCount: commonPreds.length,
+        predictedBandTotal,
+        actualBandTotal,
+        predictedBandsReconcile: predictedBandTotal === commonPreds.length,
+        actualBandsReconcile: actualBandTotal === commonPreds.length,
+      },
     };
   });
+
+  // Compute baseline deltas strictly on the common sample against the designated baseline model.
+  const baselineReport = modelReports.find((r) => r.modelId === requestedBaselineModelId) ?? null;
+  if (baselineReport) {
+    const baseMetrics = baselineReport.commonSample;
+    const diff = (candidate: number | null, base: number | null): number | null =>
+      candidate === null || base === null ? null : candidate - base;
+
+    for (const report of modelReports) {
+      const m = report.commonSample;
+      report.baselineDelta = {
+        baselineModelId: baselineReport.modelId,
+        baselineModelVersion: baselineReport.modelVersion,
+        baselineConfigHash: baselineReport.modelConfigHash,
+        isBaseline: report.modelId === baselineReport.modelId,
+        commonSampleCount: m.predictionCount,
+        maeDelta: diff(m.mae, baseMetrics.mae),
+        meanBiasDelta: diff(m.meanBias, baseMetrics.meanBias),
+        within3PctDelta: diff(m.within3Pct, baseMetrics.within3Pct),
+        within5PctDelta: diff(m.within5Pct, baseMetrics.within5Pct),
+        within10PctDelta: diff(m.within10Pct, baseMetrics.within10Pct),
+      };
+    }
+  }
 
   // Sort by lowest common-sample MAE first; null MAE last; tie-break by smaller |bias|, then id.
   modelReports.sort((a, b) => {
@@ -1323,7 +1908,7 @@ export function evaluateModels(
   } else if (topTwoMaeGap === null || topTwoMaeGap < config.meaningfulMaeDiffThreshold) {
     interpretationNote = `MAE difference between the top two models (${topTwoMaeGap === null ? 'n/a' : `${topTwoMaeGap.toFixed(3)} pts`}) is below the ${config.meaningfulMaeDiffThreshold.toFixed(2)}-pt meaningful difference threshold. No clear winner should be declared.`;
   } else {
-    interpretationNote = `Across ${commonTargetKeys.length} common games, ${modelReports[0].modelName} (${modelReports[0].modelId} v${modelReports[0].modelVersion}) has a ${topTwoMaeGap.toFixed(3)}-pt lower MAE than ${modelReports[1].modelName}. Confirm across additional seasons and out-of-sample data before making model changes.`;
+    interpretationNote = `Across ${commonTargetKeys.length} common games, ${modelReports[0].modelName} (${modelReports[0].modelId} v${modelReports[0].modelVersion}) has a ${topTwoMaeGap.toFixed(3)}-pt lower MAE than ${modelReports[1].modelName}. No model is automatically promoted; confirm across additional seasons and out-of-sample data before making model changes.`;
   }
 
   const insufficientHistoryPlayers = playerSummaries.filter((p) => p.evaluableGames === 0);
@@ -1331,6 +1916,11 @@ export function evaluateModels(
 
   return {
     generatedAt: new Date().toISOString(),
+    engineVersion: EVALUATION_ENGINE_VERSION,
+    eligibilityRulesVersion: ELIGIBILITY_RULES_VERSION,
+    benchmarkModelId: BENCHMARK_MODEL_ID,
+    baselineModelId: baselineReport ? baselineReport.modelId : null,
+    datasetFingerprint,
     config,
     liveModelAssessment: EXISTING_LIVE_MODEL_ASSESSMENT,
     summary: {
@@ -1341,11 +1931,13 @@ export function evaluateModels(
       totalPlayersSeen: playerSummaries.length,
       playersWithEvaluations,
       insufficientHistoryPlayers,
+      targetGamesCount,
       commonTargetGamesCount: commonTargetKeys.length,
       commonUniquePlayersCount: commonPlayersSet.size,
       commonSampleIsSmall,
       topTwoMaeGap,
       meaningfulDifferenceObserved,
+      autoPromotedModelId: null,
       interpretationNote,
     },
     models: modelReports,

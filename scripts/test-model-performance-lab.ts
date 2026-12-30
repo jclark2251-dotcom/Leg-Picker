@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
+  BENCHMARK_MODEL_ID,
+  ELIGIBILITY_RULES_VERSION,
+  EVALUATION_ENGINE_VERSION,
   EXISTING_LIVE_MODEL_ASSESSMENT,
+  canonicalizeJson,
   computeAccuracyMetrics,
+  computeDatasetFingerprint,
   computeMean,
+  computeModelConfigHash,
   computeSeasonWindowAverages,
   computeTrailingAverage,
   createClaudeExperimentalModel,
@@ -13,7 +20,9 @@ import {
   formatSeasonLabel,
   fromHistoryPlayerGameLog,
   prepareHistoricalGames,
+  sha256Hex,
   targetKeyOf,
+  verifyDatasetFingerprint,
   type HistoricalPlayerGameInput,
   type PointsPredictionModel,
   type PredictionContext,
@@ -689,4 +698,423 @@ runTest('empty accuracy metrics return nulls safely and report uses zero betting
   assert.equal(report.summary.commonTargetGamesCount, 0);
 });
 
-console.log(`\nAll ${passed} Model Performance Lab Stage 1 offline tests passed.`);
+// ============================================================================
+// Stage 2 tests
+// ============================================================================
+
+// 21. Pure SHA-256 matches Node crypto across empty, ASCII, UTF-8, and multi-block strings
+runTest('pure sha256Hex matches Node crypto SHA-256 exactly', () => {
+  const vectors = [
+    '',
+    'abc',
+    'leg-picker-model-lab-stage-2',
+    'player|401704999|🏀|café',
+    'x'.repeat(130),
+  ];
+  for (const v of vectors) {
+    const expected = createHash('sha256').update(v, 'utf8').digest('hex');
+    assert.equal(sha256Hex(v), expected, `SHA-256 mismatch for input length ${v.length}`);
+  }
+  assert.equal(
+    canonicalizeJson({ b: 2, a: 1, negZero: -0, omit: undefined }),
+    '{"a":1,"b":2,"negZero":0}'
+  );
+});
+
+// 22. Evaluation engine version, eligibility version, benchmark model, and zero auto-promotion
+runTest('report exposes engine version, eligibility rules version, benchmark model, and never auto-promotes', () => {
+  const games = Array.from({ length: 35 }, (_, i) =>
+    makeGame({ eventId: String(2100 + i), dayIndex: i + 1, pts: 20 })
+  );
+  const perfectCandidate: PointsPredictionModel = {
+    id: 'perfect_candidate',
+    name: 'Perfect Candidate',
+    version: '2.0.0',
+    description: 'Always predicts 20 for testing.',
+    predict: () => ({
+      predictedPoints: 20,
+      baseProjection: 20,
+      priorGamesUsed: 0,
+      seasonPriorGamesUsed: 0,
+    }),
+  };
+  const worseBenchmark: PointsPredictionModel = {
+    id: 'season_average',
+    name: 'Season Average',
+    version: '1.0.0',
+    description: 'Offset benchmark for testing clear MAE separation.',
+    predict: () => ({
+      predictedPoints: 25,
+      baseProjection: 25,
+      priorGamesUsed: 0,
+      seasonPriorGamesUsed: 0,
+    }),
+  };
+
+  const report = evaluateModels(games, [perfectCandidate, worseBenchmark], {
+    minPriorGames: 0,
+    smallSampleThreshold: 30,
+    meaningfulMaeDiffThreshold: 0.25,
+  });
+
+  assert.equal(report.engineVersion, EVALUATION_ENGINE_VERSION);
+  assert.equal(report.eligibilityRulesVersion, ELIGIBILITY_RULES_VERSION);
+  assert.equal(report.benchmarkModelId, BENCHMARK_MODEL_ID);
+  assert.equal(report.benchmarkModelId, 'season_average');
+  assert.equal(report.summary.autoPromotedModelId, null);
+  assert.equal(report.summary.meaningfulDifferenceObserved, true);
+  assert.ok(report.summary.interpretationNote.includes('No model is automatically promoted'));
+
+  const benchReport = report.models.find((m) => m.modelId === 'season_average');
+  const candReport = report.models.find((m) => m.modelId === 'perfect_candidate');
+  assert.equal(benchReport?.isBenchmarkModel, true);
+  assert.equal(candReport?.isBenchmarkModel, false);
+});
+
+// 23. Model configuration hashing, explicit version handling, and immutability
+runTest('model config hashes are deterministic, change with weights, version custom configs, and freeze configs', () => {
+  const seasonModel = createSeasonAverageModel();
+  const defaultWeighted = createWeightedAverageModel();
+  const customWeightedA = createWeightedAverageModel({
+    seasonToDate: 0.1,
+    last5: 0.5,
+    last10: 0.2,
+    last20: 0.2,
+  });
+  const customWeightedB = createWeightedAverageModel(
+    {
+      seasonToDate: 0.1,
+      last5: 0.4,
+      last10: 0.3,
+      last20: 0.2,
+    },
+    { version: '1.2.0', name: 'Weighted Recency' }
+  );
+  const claudeModel = createClaudeExperimentalModel();
+
+  assert.equal(seasonModel.version, '1.0.0');
+  assert.equal(defaultWeighted.version, '1.0.0');
+  assert.equal(customWeightedA.version, '1.0.0-custom');
+  assert.equal(customWeightedB.version, '1.2.0');
+  assert.equal(customWeightedB.name, 'Weighted Recency');
+  assert.equal(claudeModel.version, '1.0.0');
+
+  assert.match(seasonModel.configHash ?? '', /^sha256:[0-9a-f]{64}$/);
+  assert.equal(
+    defaultWeighted.configHash,
+    createWeightedAverageModel({ seasonToDate: 0.25, last5: 0.25, last10: 0.25, last20: 0.25 }).configHash
+  );
+  assert.notEqual(defaultWeighted.configHash, customWeightedA.configHash);
+  assert.notEqual(customWeightedA.configHash, customWeightedB.configHash);
+
+  // Explicit key-order independence on computeModelConfigHash
+  const hash1 = computeModelConfigHash({ id: 'm', version: '1.0.0', config: { a: 1, b: 2 } });
+  const hash2 = computeModelConfigHash({ id: 'm', version: '1.0.0', config: { b: 2, a: 1 } });
+  assert.equal(hash1, hash2);
+
+  // Immutability check
+  assert.equal(Object.isFrozen(seasonModel), true);
+  assert.equal(Object.isFrozen(seasonModel.config), true);
+  assert.equal(Object.isFrozen(customWeightedA), true);
+  assert.equal(Object.isFrozen(customWeightedA.config), true);
+  assert.equal(Object.isFrozen(claudeModel), true);
+  assert.equal(Object.isFrozen(claudeModel.config), true);
+  assert.equal(Object.isFrozen(claudeModel.config?.adjustmentSlots), true);
+});
+
+// 24. Dataset fingerprint determinism, sensitivity, and verification helper
+runTest('dataset fingerprint is order-independent, detects single-key or rule changes, and verifies matches', () => {
+  const ordered = [10, 12, 14, 16, 18, 20, 22].map((pts, i) =>
+    makeGame({ eventId: String(2200 + i), dayIndex: i + 1, pts, seasonType: 2 })
+  );
+  const shuffled = [ordered[5], ordered[2], ordered[0], ordered[6], ordered[1], ordered[4], ordered[3]];
+
+  const rOrdered = evaluateModels(ordered, createDefaultModels(), { minPriorGames: 5 });
+  const rShuffled = evaluateModels(shuffled, createDefaultModels(), { minPriorGames: 5 });
+
+  assert.equal(rOrdered.datasetFingerprint.algorithm, 'sha256');
+  assert.match(rOrdered.datasetFingerprint.hash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(rOrdered.datasetFingerprint.hash, rShuffled.datasetFingerprint.hash);
+  assert.equal(rOrdered.datasetFingerprint.eligibleRecordCount, 7);
+  assert.deepEqual(rOrdered.datasetFingerprint.seasonYears, [2025]);
+  assert.deepEqual(rOrdered.datasetFingerprint.seasonTypes, [2]);
+  assert.equal(rOrdered.datasetFingerprint.evaluationEngineVersion, EVALUATION_ENGINE_VERSION);
+  assert.equal(rOrdered.datasetFingerprint.eligibilityRulesVersion, ELIGIBILITY_RULES_VERSION);
+  assert.equal(Object.isFrozen(rOrdered.datasetFingerprint), true);
+  assert.equal(Object.isFrozen(rOrdered.datasetFingerprint.seasonYears), true);
+
+  // Change 1 eligible player-game key -> fingerprint MUST change
+  const oneKeyChanged = ordered.map((g, i) => (i === 6 ? { ...g, eventId: '2299' } : g));
+  const rKeyChanged = evaluateModels(oneKeyChanged, createDefaultModels(), { minPriorGames: 5 });
+  assert.notEqual(rOrdered.datasetFingerprint.hash, rKeyChanged.datasetFingerprint.hash);
+
+  // Change minPriorGames -> fingerprint MUST change
+  const rMinChanged = evaluateModels(ordered, createDefaultModels(), { minPriorGames: 3 });
+  assert.notEqual(rOrdered.datasetFingerprint.hash, rMinChanged.datasetFingerprint.hash);
+
+  // Change season scope -> fingerprint MUST change
+  const rScopeChanged = evaluateModels(ordered, createDefaultModels(), {
+    minPriorGames: 5,
+    scopeSeasonTypes: [2, 3],
+  });
+  assert.notEqual(rOrdered.datasetFingerprint.hash, rScopeChanged.datasetFingerprint.hash);
+
+  // Change engine or eligibility rules version -> fingerprint MUST change
+  const baseFp = computeDatasetFingerprint({
+    eligiblePlayerGameKeys: ['p1|100', 'p1|101'],
+    seasonYears: [2025],
+    seasonTypes: [2],
+    minPriorGames: 5,
+    minPriorGamesScope: 'season',
+  });
+  const diffEngineFp = computeDatasetFingerprint({
+    eligiblePlayerGameKeys: ['p1|100', 'p1|101'],
+    seasonYears: [2025],
+    seasonTypes: [2],
+    minPriorGames: 5,
+    minPriorGamesScope: 'season',
+    evaluationEngineVersion: '2.1.0',
+  });
+  const diffRulesFp = computeDatasetFingerprint({
+    eligiblePlayerGameKeys: ['p1|100', 'p1|101'],
+    seasonYears: [2025],
+    seasonTypes: [2],
+    minPriorGames: 5,
+    minPriorGamesScope: 'season',
+    eligibilityRulesVersion: '1.1.0',
+  });
+  assert.notEqual(baseFp.hash, diffEngineFp.hash);
+  assert.notEqual(baseFp.hash, diffRulesFp.hash);
+
+  // Verification helper
+  const okCheck = verifyDatasetFingerprint(rOrdered.datasetFingerprint, rShuffled.datasetFingerprint);
+  assert.equal(okCheck.matches, true);
+  const badCheck = verifyDatasetFingerprint(rOrdered.datasetFingerprint, rKeyChanged.datasetFingerprint);
+  assert.equal(badCheck.matches, false);
+  assert.ok(badCheck.message.toLowerCase().includes('no longer identical'));
+});
+
+// 25. Actual-points bands and predicted-points bands are completely independent and reconcile to commonSampleCount
+runTest('predicted-points and actual-points bands are independent and reconcile to commonSampleCount (not targetGamesCount)', () => {
+  // Model always predicts 17 pts (band: 15_to_19_9) across games where actual pts span under_10, 10_to_14_9, 25_plus.
+  // Also Model B abstains on event 2304 so targetGamesCount (4) !== commonSampleCount (3).
+  const modelConst17: PointsPredictionModel = {
+    id: 'const_17',
+    name: 'Const 17',
+    version: '1.0.0',
+    description: 'Always predicts 17 pts.',
+    predict: () => ({
+      predictedPoints: 17,
+      baseProjection: 17,
+      priorGamesUsed: 0,
+      seasonPriorGamesUsed: 0,
+    }),
+  };
+  const modelAbstain: PointsPredictionModel = {
+    id: 'abstainer',
+    name: 'Abstainer',
+    version: '1.0.0',
+    description: 'Abstains on event 2304.',
+    predict: (ctx) =>
+      ctx.targetGame.eventId === '2304'
+        ? null
+        : {
+            predictedPoints: 12,
+            baseProjection: 12,
+            priorGamesUsed: 0,
+            seasonPriorGamesUsed: 0,
+          },
+  };
+
+  const games = [
+    makeGame({ eventId: '2301', dayIndex: 1, pts: 6 }),  // actual: under_10
+    makeGame({ eventId: '2302', dayIndex: 2, pts: 13 }), // actual: 10_to_14_9
+    makeGame({ eventId: '2303', dayIndex: 3, pts: 31 }), // actual: 25_plus
+    makeGame({ eventId: '2304', dayIndex: 4, pts: 22 }), // abstained by modelAbstain
+  ];
+
+  const report = evaluateModels(games, [modelConst17, modelAbstain], { minPriorGames: 0 });
+  assert.equal(report.summary.targetGamesCount, 4);
+  assert.equal(report.summary.commonTargetGamesCount, 3);
+
+  const c17 = report.models.find((m) => m.modelId === 'const_17')!;
+  // Predicted band has ALL 3 common predictions in 15_to_19_9
+  assert.deepEqual(
+    c17.byPredictedPointsBand.map((b) => [b.key, b.predictionCount]),
+    [['15_to_19_9', 3]]
+  );
+  // Backward-compatible byPointsBand matches predicted band
+  assert.deepEqual(c17.byPointsBand, c17.byPredictedPointsBand);
+  // Actual band splits them into 3 distinct bands matching actual scores (6, 13, 31)
+  assert.deepEqual(
+    c17.byActualPointsBand.map((b) => [b.key, b.predictionCount]),
+    [
+      ['under_10', 1],
+      ['10_to_14_9', 1],
+      ['25_plus', 1],
+    ]
+  );
+  // Reconciliation checks against commonPredictionCount (3), NOT targetGamesCount (4)
+  assert.equal(c17.bandReconciliation.commonPredictionCount, 3);
+  assert.equal(c17.bandReconciliation.predictedBandTotal, 3);
+  assert.equal(c17.bandReconciliation.actualBandTotal, 3);
+  assert.equal(c17.bandReconciliation.predictedBandsReconcile, true);
+  assert.equal(c17.bandReconciliation.actualBandsReconcile, true);
+  assert.notEqual(c17.bandReconciliation.predictedBandTotal, report.summary.targetGamesCount);
+
+  // Prediction record fields explicitly keep both bands distinct
+  for (const pred of report.commonPredictionsByModel.const_17) {
+    assert.equal(pred.predictedPointsBandKey, '15_to_19_9');
+    assert.equal(pred.pointsBandKey, '15_to_19_9');
+    assert.notEqual(pred.actualPointsBandKey, pred.predictedPointsBandKey);
+  }
+});
+
+// 26. Baseline-delta metrics match hand calculations and respect explicit baselineModelId
+runTest('baseline-delta metrics calculate exact candidate-minus-baseline differences', () => {
+  // Actuals: [20, 20]
+  // Baseline ('season_average' stub): predicts 14 on both -> err = -6, |err| = 6 -> MAE=6, bias=-6, w3=0, w5=0, w10=100
+  // Candidate: predicts 18 on game 1 (err=-2, |err|=2), 24 on game 2 (err=+4, |err|=4)
+  //   -> MAE=3, bias=+1, w3=50, w5=100, w10=100
+  // Expected candidate - baseline:
+  //   maeDelta = -3, meanBiasDelta = +7, within3PctDelta = +50, within5PctDelta = +100, within10PctDelta = 0
+  const baseStub: PointsPredictionModel = {
+    id: 'season_average',
+    name: 'Season Average',
+    version: '1.0.0',
+    description: 'Stub baseline.',
+    predict: () => ({
+      predictedPoints: 14,
+      baseProjection: 14,
+      priorGamesUsed: 0,
+      seasonPriorGamesUsed: 0,
+    }),
+  };
+  const candidate: PointsPredictionModel = {
+    id: 'cand_x',
+    name: 'Candidate X',
+    version: '2.0.0',
+    description: 'Stub candidate.',
+    predict: (ctx) => ({
+      predictedPoints: ctx.targetGame.eventId === '2401' ? 18 : 24,
+      baseProjection: 20,
+      priorGamesUsed: 0,
+      seasonPriorGamesUsed: 0,
+    }),
+  };
+
+  const games = [
+    makeGame({ eventId: '2401', dayIndex: 1, pts: 20 }),
+    makeGame({ eventId: '2402', dayIndex: 2, pts: 20 }),
+  ];
+
+  const report = evaluateModels(games, [candidate, baseStub], { minPriorGames: 0 });
+  assert.equal(report.baselineModelId, 'season_average');
+
+  const baseDelta = report.models.find((m) => m.modelId === 'season_average')!.baselineDelta!;
+  assert.equal(baseDelta.isBaseline, true);
+  approxEqual(baseDelta.maeDelta, 0);
+  approxEqual(baseDelta.meanBiasDelta, 0);
+  approxEqual(baseDelta.within3PctDelta, 0);
+  approxEqual(baseDelta.within5PctDelta, 0);
+  approxEqual(baseDelta.within10PctDelta, 0);
+
+  const candDelta = report.models.find((m) => m.modelId === 'cand_x')!.baselineDelta!;
+  assert.equal(candDelta.isBaseline, false);
+  assert.equal(candDelta.baselineModelId, 'season_average');
+  approxEqual(candDelta.maeDelta, -3);
+  approxEqual(candDelta.meanBiasDelta, 7);
+  approxEqual(candDelta.within3PctDelta, 50);
+  approxEqual(candDelta.within5PctDelta, 100);
+  approxEqual(candDelta.within10PctDelta, 0);
+
+  // When requested baseline is absent, baselineModelId and baselineDelta stay null
+  const noBaseReport = evaluateModels(games, [candidate], {
+    minPriorGames: 0,
+    baselineModelId: 'missing_model',
+  });
+  assert.equal(noBaseReport.baselineModelId, null);
+  assert.equal(noBaseReport.models[0].baselineDelta, null);
+});
+
+// 27. PredictionRecord carries seasonType, teamId, oppTeamId, and isHome cleanly
+runTest('PredictionRecord includes seasonType, teamId, oppTeamId, and isHome when available', () => {
+  const games = [
+    ...Array.from({ length: 5 }, (_, i) =>
+      makeGame({ eventId: String(2500 + i), dayIndex: i + 1, pts: 15, seasonType: 2, teamId: '13', oppTeamId: '2', isHome: true })
+    ),
+    makeGame({
+      eventId: '2599',
+      dayIndex: 10,
+      pts: 22,
+      seasonType: 2,
+      teamId: '13',
+      oppTeamId: '10',
+      isHome: false,
+    }),
+  ];
+
+  const report = evaluateModels(games, [createSeasonAverageModel()], { minPriorGames: 5 });
+  const pred = report.commonPredictionsByModel.season_average[0];
+  assert.equal(pred.seasonType, 2);
+  assert.equal(pred.teamId, '13');
+  assert.equal(pred.oppTeamId, '10');
+  assert.equal(pred.isHome, false);
+
+  // Omitted optional context fields resolve to null
+  const minimalGames: HistoricalPlayerGameInput[] = games.map((g, idx) =>
+    idx === 5
+      ? {
+          playerId: g.playerId,
+          eventId: '2600',
+          gameDateUtc: g.gameDateUtc,
+          seasonYear: g.seasonYear,
+          gameCompleted: true,
+          playerStatus: 'played',
+          statsComplete: true,
+          min: 30,
+          pts: 20,
+        }
+      : g
+  );
+  const minimalReport = evaluateModels(minimalGames, [createSeasonAverageModel()], { minPriorGames: 5 });
+  const minPred = minimalReport.commonPredictionsByModel.season_average[0];
+  assert.equal(minPred.seasonType, null);
+  assert.equal(minPred.teamId, null);
+  assert.equal(minPred.oppTeamId, null);
+  assert.equal(minPred.isHome, null);
+  assert.equal(minimalReport.datasetFingerprint.includesNullSeasonType, true);
+});
+
+// 28. Original model configurations produce identical predictions and zero future leakage
+runTest('original default model outputs match Stage 1 values identically with zero future leakage', () => {
+  const baseGames = [10, 12, 14, 16, 18, 20, 22, 24].map((pts, i) =>
+    makeGame({ eventId: String(2700 + i), dayIndex: i + 1, pts })
+  );
+  const withFuture = [
+    ...baseGames,
+    makeGame({ eventId: '2799', dayIndex: 20, pts: 95 }),
+    makeGame({ eventId: '2800', dayIndex: 21, pts: 1 }),
+  ];
+
+  const r1 = evaluateModels(baseGames, createDefaultModels(), { minPriorGames: 5 });
+  const r2 = evaluateModels(withFuture, createDefaultModels(), { minPriorGames: 5 });
+
+  // Target game 2705 has prior [10,12,14,16,18] => STD=14, L5=14 -> all 3 models predict exactly 14
+  for (const modelId of ['season_average', 'weighted_average', 'claude_experimental']) {
+    const p1 = r1.commonPredictionsByModel[modelId].find((p) => p.eventId === '2705')!;
+    const p2 = r2.commonPredictionsByModel[modelId].find((p) => p.eventId === '2705')!;
+    approxEqual(p1.predictedPoints, 14);
+    approxEqual(p2.predictedPoints, 14);
+  }
+  // Target game 2707 has prior [10,12,14,16,18,20,22] (7 games) => STD=16, L5=(14+16+18+20+22)/5=18
+  // Default weighted average (STD=0.25, L5=0.25 re-normalized) => (16+18)/2 = 17
+  const wPred = r1.commonPredictionsByModel.weighted_average.find((p) => p.eventId === '2707')!;
+  approxEqual(wPred.predictedPoints, 17);
+  const sPred = r1.commonPredictionsByModel.season_average.find((p) => p.eventId === '2707')!;
+  approxEqual(sPred.predictedPoints, 16);
+  const cPred = r1.commonPredictionsByModel.claude_experimental.find((p) => p.eventId === '2707')!;
+  approxEqual(cPred.predictedPoints, 16);
+});
+
+console.log(`\nAll ${passed} Model Performance Lab Stage 2 offline tests passed.`);
