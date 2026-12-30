@@ -1,0 +1,242 @@
+name: Record History DB Initial Schema Baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm the history database"
+        required: true
+        type: string
+      confirm_baseline:
+        description: "Type I_CONFIRM_RECORD_HISTORY_BASELINE to authorize recording the verified baseline"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-db-record-baseline
+  cancel-in-progress: false
+
+jobs:
+  record-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify explicit confirmations
+        env:
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          CONFIRM_BASELINE: ${{ inputs.confirm_baseline }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_TARGET" != "HISTORY_DB" ]; then
+            echo "BLOCKED: confirm_target must equal HISTORY_DB."
+            exit 1
+          fi
+          if [ "$CONFIRM_BASELINE" != "I_CONFIRM_RECORD_HISTORY_BASELINE" ]; then
+            echo "BLOCKED: exact baseline confirmation is required."
+            exit 1
+          fi
+
+      - name: Verify database UUID
+        env:
+          HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+        run: |
+          set -euo pipefail
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: live push database target."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "BLOCKED: unexpected database UUID."
+            exit 1
+          fi
+
+      - name: Inspect and verify exact pre-baseline state
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=inspect --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" > artifacts/history-db-pre-baseline.log
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const expectedChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const expectedInitialObjects = [
+            'table:hist_teams',
+            'table:hist_games',
+            'table:hist_players',
+            'table:hist_player_game_stats',
+            'table:hist_team_game_stats',
+            'table:hist_game_queue',
+            'table:hist_collection_runs',
+            'table:hist_daily_usage',
+            'index:idx_hist_games_season_date',
+            'index:idx_hist_pgs_player_date',
+            'index:idx_hist_tgs_team_date',
+            'index:idx_hist_queue_state_retry',
+          ];
+          const raw = fs.readFileSync('artifacts/history-db-pre-baseline.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The inspect command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-pre-baseline.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+          const report = result.report;
+          if (
+            result.mode !== 'inspect' ||
+            result.appliedMigration !== null ||
+            result.statementsExecuted !== 0 ||
+            !report ||
+            report.overallStatus !== 'inconsistent' ||
+            report.histSchemaIntact !== true
+          ) {
+            throw new Error('The inspect output did not match the exact expected pre-baseline state.');
+          }
+          if (!Array.isArray(report.unexpectedObjects) || report.unexpectedObjects.length !== 0) {
+            throw new Error('Unexpected schema objects exist; refusing to record a baseline.');
+          }
+          const migrations = new Map(
+            (Array.isArray(report.migrations) ? report.migrations : []).map((migration) => [
+              migration.name,
+              migration,
+            ])
+          );
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'unknown_state' ||
+            initial.fileChecksumSha256 !== expectedChecksum ||
+            initial.expectedChecksumSha256 !== expectedChecksum ||
+            initial.recordedChecksumSha256 !== null ||
+            initial.recordedStatus !== null ||
+            !Array.isArray(initial.missingObjects) ||
+            initial.missingObjects.length !== 0 ||
+            !Array.isArray(initial.presentObjects) ||
+            JSON.stringify([...initial.presentObjects].sort()) !==
+              JSON.stringify([...expectedInitialObjects].sort())
+          ) {
+            throw new Error('Migration 0001 is not in the exact verified unknown_state baseline condition.');
+          }
+          for (const name of [
+            '0002_model_lab_experiments.sql',
+            '0003_model_lab_write_safety.sql',
+          ]) {
+            const migration = migrations.get(name);
+            if (
+              !migration ||
+              migration.status !== 'missing_prerequisite' ||
+              migration.recordedChecksumSha256 !== null ||
+              migration.recordedStatus !== null
+            ) {
+              throw new Error(`${name} is not in the expected unapplied pre-baseline state.`);
+            }
+          }
+          console.log(
+            'Verified pre-baseline state: 0001 unknown_state with the exact checksum and all 12 original objects; no unexpected objects; 0002/0003 unrecorded and unapplied.'
+          );
+          NODE
+
+      - name: Record verified 0001 baseline only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=baseline --migration=0001_initial_schema.sql --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" --dry-run=false --confirm-write=I_CONFIRM_MIGRATE_HISTORY_DB > artifacts/history-db-baseline-recording.log
+
+      - name: Verify baseline recording result
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const expectedChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const raw = fs.readFileSync('artifacts/history-db-baseline-recording.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The baseline command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-baseline-recording.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+          const report = result.report;
+          if (
+            result.mode !== 'baseline' ||
+            result.appliedMigration !== '0001_initial_schema.sql' ||
+            result.statementsExecuted !== 1 ||
+            !report ||
+            report.overallStatus !== 'pending_migrations' ||
+            report.trackingTablePresent !== true ||
+            report.histSchemaIntact !== true ||
+            !Array.isArray(report.unexpectedObjects) ||
+            report.unexpectedObjects.length !== 0
+          ) {
+            throw new Error('The baseline operation did not pass its required post-write verification.');
+          }
+          const migrations = new Map(
+            (Array.isArray(report.migrations) ? report.migrations : []).map((migration) => [
+              migration.name,
+              migration,
+            ])
+          );
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'applied' ||
+            initial.recordedStatus !== 'baseline_verified' ||
+            initial.recordedChecksumSha256 !== expectedChecksum ||
+            initial.fileChecksumSha256 !== expectedChecksum ||
+            !Array.isArray(initial.missingObjects) ||
+            initial.missingObjects.length !== 0
+          ) {
+            throw new Error('The tracking row for 0001 is missing or does not have the exact expected checksum.');
+          }
+          const second = migrations.get('0002_model_lab_experiments.sql');
+          const third = migrations.get('0003_model_lab_write_safety.sql');
+          if (
+            !second ||
+            second.status !== 'pending' ||
+            second.recordedStatus !== null ||
+            !third ||
+            third.status !== 'missing_prerequisite' ||
+            third.recordedStatus !== null
+          ) {
+            throw new Error('A migration beyond the 0001 baseline appears applied or recorded.');
+          }
+          console.log(
+            'Verified baseline record: mode=baseline, migration=0001_initial_schema.sql, tracking row/checksum present, schema intact; 0002/0003 remain unapplied.'
+          );
+          NODE
+
+      - name: Upload baseline result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-db-record-baseline
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
