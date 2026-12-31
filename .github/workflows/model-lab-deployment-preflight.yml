@@ -225,7 +225,7 @@ jobs:
             assert(!/\$\{\{\s*secrets\./i.test(workflow), 'Workflow must not reference GitHub secrets.');
             assert(
               !/\bwrangler\s+(?:deploy|d1\s+execute)\b/i.test(workflow),
-              'Workflow must not invoke Wrangler deploy or D1 execute commands.'
+              'A prohibited remote mutation command was found.'
             );
             assert(!/\bHISTORY_DAILY_WRITE_CAP\s*[:=]/.test(workflow), 'Workflow must not set HISTORY_DAILY_WRITE_CAP.');
             return 'Manual dispatch only; read-only GitHub permissions; no secrets or remote mutation commands.';
