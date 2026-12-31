@@ -1,0 +1,386 @@
+name: Apply History DB Model Lab Migration 0003
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm the history database"
+        required: true
+        type: string
+      confirm_migration:
+        description: "Type I_CONFIRM_APPLY_HISTORY_MIGRATION_0003 to authorize migration 0003"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-db-apply-migration-0003
+  cancel-in-progress: false
+
+jobs:
+  apply-migration-0003:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify explicit confirmations and database target
+        env:
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          CONFIRM_MIGRATION: ${{ inputs.confirm_migration }}
+          HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_TARGET" != "HISTORY_DB" ]; then
+            echo "BLOCKED: confirm_target must equal HISTORY_DB."
+            exit 1
+          fi
+          if [ "$CONFIRM_MIGRATION" != "I_CONFIRM_APPLY_HISTORY_MIGRATION_0003" ]; then
+            echo "BLOCKED: exact migration confirmation is required."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: live push database target."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "BLOCKED: unexpected database UUID."
+            exit 1
+          fi
+
+      - name: Inspect and verify exact pre-apply state
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=inspect --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" > artifacts/history-db-0003-preflight.log 2>&1
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const initialChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const secondChecksum =
+            'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d';
+          const thirdChecksum =
+            'sha256:2890b5f8931d30e8ba97a455c9c21af168abb8fe2c91d60deadc3fa7a38833e6';
+          const raw = fs.readFileSync('artifacts/history-db-0003-preflight.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The inspect command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-0003-preflight.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+
+          const report = result.report;
+          if (
+            result.mode !== 'inspect' ||
+            result.statementsExecuted !== 0 ||
+            !report ||
+            report.trackingTablePresent !== true ||
+            report.histSchemaIntact !== true ||
+            !Array.isArray(report.unexpectedObjects) ||
+            report.unexpectedObjects.length !== 0 ||
+            report.overallStatus !== 'pending_migrations' ||
+            !Array.isArray(report.migrations)
+          ) {
+            throw new Error('Preflight inspection did not pass the required read-only schema checks.');
+          }
+
+          const migrations = new Map(report.migrations.map((migration) => [migration.name, migration]));
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'applied' ||
+            initial.recordedStatus !== 'baseline_verified' ||
+            initial.fileChecksumSha256 !== initialChecksum ||
+            initial.expectedChecksumSha256 !== initialChecksum ||
+            initial.recordedChecksumSha256 !== initialChecksum
+          ) {
+            throw new Error('Migration 0001 is not recorded as the exact verified baseline.');
+          }
+
+          const second = migrations.get('0002_model_lab_experiments.sql');
+          if (
+            !second ||
+            second.status !== 'applied' ||
+            second.recordedStatus !== 'applied' ||
+            second.fileChecksumSha256 !== secondChecksum ||
+            second.expectedChecksumSha256 !== secondChecksum ||
+            second.recordedChecksumSha256 !== secondChecksum
+          ) {
+            throw new Error('Migration 0002 is not recorded applied with the exact checksum.');
+          }
+
+          const third = migrations.get('0003_model_lab_write_safety.sql');
+          const expectedMissingObjects = [
+            'table:mlab_daily_write_ledger',
+            'index:idx_mlab_experiments_dedupe_sig',
+            'trigger:trg_mlab_experiments_lock_safety_cols',
+            'column:mlab_experiments.request_hash',
+            'column:mlab_experiments.dedupe_signature',
+            'column:mlab_experiments.revision',
+          ];
+          if (
+            !third ||
+            third.status !== 'pending' ||
+            third.safeToApply !== true ||
+            third.fileChecksumSha256 !== thirdChecksum ||
+            third.expectedChecksumSha256 !== thirdChecksum ||
+            third.recordedStatus !== null ||
+            third.recordedChecksumSha256 !== null ||
+            !Array.isArray(third.missingObjects) ||
+            expectedMissingObjects.some((name) => !third.missingObjects.includes(name)) ||
+            !Array.isArray(third.presentObjects) ||
+            third.presentObjects.length !== 0 ||
+            !Array.isArray(third.reasons) ||
+            third.reasons.some((reason) => /prerequisite/i.test(reason))
+          ) {
+            throw new Error('Migration 0003 is not wholly absent, pending, safe, and checksum-verified.');
+          }
+
+          console.log('Verified read-only preflight; only migration 0003 is eligible to apply.');
+          NODE
+
+      - name: Apply migration 0003 only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --yes tsx@4.21.0 scripts/history-migrate.ts --action=apply --migration=0003_model_lab_write_safety.sql --database-id=ce896b72-bf03-451b-ac13-0ed3149fc4be --account-id="$CLOUDFLARE_ACCOUNT_ID" --dry-run=false --confirm-write=I_CONFIRM_MIGRATE_HISTORY_DB > artifacts/history-db-0003-apply.log 2>&1
+
+      - name: Verify migration 0003 apply result
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const initialChecksum =
+            'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b';
+          const secondChecksum =
+            'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d';
+          const thirdChecksum =
+            'sha256:2890b5f8931d30e8ba97a455c9c21af168abb8fe2c91d60deadc3fa7a38833e6';
+          const raw = fs.readFileSync('artifacts/history-db-0003-apply.log', 'utf8');
+          const jsonStart = raw.indexOf('{');
+          if (jsonStart === -1) {
+            throw new Error('The apply command did not emit a JSON result.');
+          }
+          const result = JSON.parse(raw.slice(jsonStart));
+          fs.writeFileSync(
+            'artifacts/history-db-0003-apply.json',
+            `${JSON.stringify(result, null, 2)}\n`
+          );
+
+          const report = result.report;
+          if (
+            result.mode !== 'apply' ||
+            result.appliedMigration !== '0003_model_lab_write_safety.sql' ||
+            result.statementsPlanned !== result.statementsExecuted ||
+            result.statementsExecuted !== 6 ||
+            !report ||
+            report.trackingTablePresent !== true ||
+            report.histSchemaIntact !== true ||
+            !Array.isArray(report.unexpectedObjects) ||
+            report.unexpectedObjects.length !== 0 ||
+            report.overallStatus !== 'ok' ||
+            !Array.isArray(report.migrations)
+          ) {
+            throw new Error('Migration 0003 apply result did not pass the required post-write checks.');
+          }
+
+          const migrations = new Map(report.migrations.map((migration) => [migration.name, migration]));
+          const initial = migrations.get('0001_initial_schema.sql');
+          if (
+            !initial ||
+            initial.status !== 'applied' ||
+            initial.recordedStatus !== 'baseline_verified' ||
+            initial.recordedChecksumSha256 !== initialChecksum
+          ) {
+            throw new Error('Migration 0001 baseline changed or no longer has its exact checksum.');
+          }
+
+          const second = migrations.get('0002_model_lab_experiments.sql');
+          const secondTriggers = [
+            'trg_mlab_model_versions_no_update',
+            'trg_mlab_model_versions_no_delete',
+            'trg_mlab_experiments_no_status_reopen',
+            'trg_mlab_experiments_lock_completed_metrics',
+            'trg_mlab_experiments_no_delete_completed',
+            'trg_mlab_breakdowns_no_update_completed',
+            'trg_mlab_breakdowns_no_delete_completed',
+          ];
+          if (
+            !second ||
+            second.status !== 'applied' ||
+            second.recordedStatus !== 'applied' ||
+            second.fileChecksumSha256 !== secondChecksum ||
+            second.expectedChecksumSha256 !== secondChecksum ||
+            second.recordedChecksumSha256 !== secondChecksum ||
+            !Array.isArray(second.presentObjects) ||
+            secondTriggers.some((name) => !second.presentObjects.includes(`trigger:${name}`))
+          ) {
+            throw new Error('Migration 0002 is no longer recorded with its exact checksum and seven triggers.');
+          }
+
+          const third = migrations.get('0003_model_lab_write_safety.sql');
+          const thirdObjects = [
+            'table:mlab_daily_write_ledger',
+            'index:idx_mlab_experiments_dedupe_sig',
+            'trigger:trg_mlab_experiments_lock_safety_cols',
+            'column:mlab_experiments.request_hash',
+            'column:mlab_experiments.dedupe_signature',
+            'column:mlab_experiments.revision',
+          ];
+          if (
+            !third ||
+            third.status !== 'applied' ||
+            third.recordedStatus !== 'applied' ||
+            third.fileChecksumSha256 !== thirdChecksum ||
+            third.expectedChecksumSha256 !== thirdChecksum ||
+            third.recordedChecksumSha256 !== thirdChecksum ||
+            !Array.isArray(third.missingObjects) ||
+            third.missingObjects.length !== 0 ||
+            !Array.isArray(third.presentObjects) ||
+            thirdObjects.some((name) => !third.presentObjects.includes(name))
+          ) {
+            throw new Error('Migration 0003 is not recorded applied with all exact expected objects.');
+          }
+
+          const modelLabTriggerNames = [
+            ...secondTriggers,
+            'trg_mlab_experiments_lock_safety_cols',
+          ];
+          const presentModelLabTriggers = report.migrations.flatMap((migration) =>
+            Array.isArray(migration.presentObjects) ? migration.presentObjects : []
+          ).filter((objectName) => objectName.startsWith('trigger:trg_mlab_'));
+          if (
+            new Set(modelLabTriggerNames).size !== 8 ||
+            presentModelLabTriggers.length !== 8 ||
+            modelLabTriggerNames.some((name) => !presentModelLabTriggers.includes(`trigger:${name}`))
+          ) {
+            throw new Error('Expected exactly eight present Model Lab triggers, including all seven from migration 0002.');
+          }
+          console.log('Verified migration records, six statements, expected objects, and all eight Model Lab triggers.');
+          NODE
+
+          if [ "$HISTORY_D1_DATABASE_ID" = "99dc6e92-c0f8-457c-8422-e392b93c21d4" ]; then
+            echo "BLOCKED: live push database target."
+            exit 1
+          fi
+          if [ "$HISTORY_D1_DATABASE_ID" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "BLOCKED: unexpected database UUID."
+            exit 1
+          fi
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          node <<'NODE' > artifacts/history-db-0003-schema-verification.log 2>&1
+          const fs = require('node:fs');
+
+          async function main() {
+            const databaseId = process.env.HISTORY_D1_DATABASE_ID;
+            if (
+              databaseId === '99dc6e92-c0f8-457c-8422-e392b93c21d4' ||
+              databaseId !== 'ce896b72-bf03-451b-ac13-0ed3149fc4be'
+            ) {
+              throw new Error('Blocked unknown or live database UUID.');
+            }
+            const endpoint =
+              `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(process.env.CLOUDFLARE_ACCOUNT_ID)}` +
+              `/d1/database/${encodeURIComponent(databaseId)}/query`;
+            const response = await fetch(endpoint, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                sql: `SELECT type, name, sql
+                  FROM sqlite_master
+                  WHERE name IN ('mlab_daily_write_ledger', 'idx_mlab_experiments_dedupe_sig')`,
+                params: [],
+              }),
+            });
+            if (!response.ok) {
+              throw new Error(`Read-only schema query failed with HTTP ${response.status}.`);
+            }
+            const payload = await response.json();
+            if (payload.success !== true || !Array.isArray(payload.result) || !payload.result[0]) {
+              throw new Error('Read-only schema query returned an invalid D1 response.');
+            }
+            const rows = payload.result[0].results;
+            if (!Array.isArray(rows)) {
+              throw new Error('Read-only schema query did not return schema rows.');
+            }
+            const objects = new Map(rows.map((row) => [row.name, row]));
+            const ledger = objects.get('mlab_daily_write_ledger');
+            const index = objects.get('idx_mlab_experiments_dedupe_sig');
+            const ledgerSql = typeof ledger?.sql === 'string' ? ledger.sql : '';
+            const indexSql = typeof index?.sql === 'string' ? index.sql : '';
+            if (
+              ledger?.type !== 'table' ||
+              !/\bWITHOUT\s+ROWID\b/i.test(ledgerSql)
+            ) {
+              throw new Error('Ledger table is missing or is not WITHOUT ROWID.');
+            }
+            if (
+              index?.type !== 'index' ||
+              !/\bCREATE\s+UNIQUE\s+INDEX\b/i.test(indexSql) ||
+              !/\bWHERE\s+(?:"dedupe_signature"|`dedupe_signature`|\[dedupe_signature\]|dedupe_signature)\s+IS\s+NOT\s+NULL\b/i.test(indexSql)
+            ) {
+              throw new Error('Dedupe index is not unique and partial for non-null dedupe_signature values.');
+            }
+            const verified = {
+              ledger: { name: ledger.name, withoutRowid: true },
+              index: {
+                name: index.name,
+                unique: true,
+                partial: true,
+                predicate: 'dedupe_signature IS NOT NULL',
+              },
+            };
+            fs.writeFileSync(
+              'artifacts/history-db-0003-schema-verification.json',
+              `${JSON.stringify(verified, null, 2)}\n`
+            );
+            console.log('Verified unique partial dedupe index and WITHOUT ROWID ledger table.');
+          }
+
+          main().catch((error) => {
+            console.error(error instanceof Error ? error.message : 'Schema verification failed.');
+            process.exitCode = 1;
+          });
+          NODE
+
+      - name: Upload preflight and apply output
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-db-apply-migration-0003
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
