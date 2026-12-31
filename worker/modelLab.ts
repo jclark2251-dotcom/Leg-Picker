@@ -1,6 +1,7 @@
 import {
   DEFAULT_MIN_PRIOR_GAMES,
   EXISTING_LIVE_MODEL_ASSESSMENT,
+  createDefaultModels,
   evaluateModels,
   type ComparisonSummary,
   type EvaluationConfig,
@@ -10,8 +11,10 @@ import {
   type LiveModelCompatibilityNote,
   type ModelComparisonReport,
   type ModelEvaluationReport,
+  type PointsPredictionModel,
   type PredictionRecord,
 } from '../src/lib/modelPerformanceLab';
+import { createAllExpectedMinutesModels } from '../src/lib/modelLabExpectedMinutes';
 import type { ParsedPlayerStatus } from '../src/lib/espnBoxscoreParser';
 import { getExpectedFirebaseProjectId, verifyFirebaseIdToken } from './firestore';
 import {
@@ -496,8 +499,17 @@ function summarizeSeasonTypeReport(
 }
 
 /**
+ * Returns the full read-only evaluation lineup:
+ * - Existing immutable baseline models (Season Average v1.0.0, Weighted Average v1.0.0, Claude Experimental v1.0.0)
+ * - Eight isolated expected-minutes experimental model variants
+ */
+export function createEvaluationModels(): PointsPredictionModel[] {
+  return [...createDefaultModels(), ...createAllExpectedMinutesModels()];
+}
+
+/**
  * Fetches historical player-game rows read-only from HISTORY_DB and evaluates them
- * using the Stage 1 evaluateModels() engine with strict season-type separation.
+ * using the Stage 1/2 evaluateModels() engine with strict season-type separation.
  */
 export async function evaluateHistoricalModelsFromDb(
   historyDb: WorkerD1Database,
@@ -540,11 +552,13 @@ export async function evaluateHistoricalModelsFromDb(
     meaningfulMaeDiffThreshold: options.meaningfulMaeDiffThreshold,
   };
 
+  const evaluationModels = createEvaluationModels();
+
   const evaluateBucket = (st: HistorySeasonType): SeasonTypeEvaluationReport | null => {
     const rows = buckets[st];
     if (rows.length === 0) return null;
-    // Reuse Stage 1 engine directly with default model lineup (no duplicated logic).
-    const report = evaluateModels(rows, undefined, evalConfig);
+    // Reuse Stage 1/2 engine directly with default lineup + eight expected-minutes experimental variants.
+    const report = evaluateModels(rows, evaluationModels, evalConfig);
     return summarizeSeasonTypeReport(st, rows.length, report, includeRawPredictions);
   };
 

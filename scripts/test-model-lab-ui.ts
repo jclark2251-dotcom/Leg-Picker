@@ -9,6 +9,7 @@ import {
   formatNullablePct,
   formatNullablePoints,
   formatNullableSignedBias,
+  formatNullableSignedPctDelta,
   formatSeasonOptionLabel,
   formatSeasonTypeOptionLabel,
   getSeasonTypeReport,
@@ -553,6 +554,11 @@ async function main(): Promise<void> {
     assert.equal(formatNullablePct(62.54), '62.5%');
     assert.equal(formatNullablePct(0), '0.0%');
 
+    assert.equal(formatNullableSignedPctDelta(null), '—');
+    assert.equal(formatNullableSignedPctDelta(2.5), '+2.5 pp');
+    assert.equal(formatNullableSignedPctDelta(-1.25), '-1.3 pp');
+    assert.equal(formatNullableSignedPctDelta(-0.001), '0.0 pp');
+
     assert.equal(formatExclusionReasonLabel('player_dnp'), 'Did not play (DNP)');
   });
 
@@ -619,6 +625,11 @@ async function main(): Promise<void> {
     assert.ok(src.includes('opponent-defence'));
     assert.ok(src.includes('missing-teammate'));
     assert.ok(src.includes('expected-minutes'));
+    // Stage 5B: baseline delta vs Season Average and scalable breakdown selector
+    assert.ok(src.includes('vs Season Average'));
+    assert.ok(src.includes('formatNullableSignedPctDelta'));
+    assert.ok(src.includes('Choose model for player breakdown'));
+    assert.ok(src.includes('Choose model for points-range breakdown'));
   });
 
   console.log(`\nAll ${passed} Model Performance Lab Stage 3 UI/API tests passed.`);

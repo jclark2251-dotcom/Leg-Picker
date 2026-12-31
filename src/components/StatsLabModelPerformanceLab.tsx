@@ -17,6 +17,7 @@ import {
   formatNullablePct,
   formatNullablePoints,
   formatNullableSignedBias,
+  formatNullableSignedPctDelta,
   formatSeasonOptionLabel,
   formatSeasonTypeOptionLabel,
   getSeasonTypeReport,
@@ -364,7 +365,7 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
             <strong className="font-semibold text-slate-900 dark:text-white">
               Run Model Comparison
             </strong>{' '}
-            to evaluate Season Average, Weighted Average, and Claude Experimental on the same completed historical games.
+            to evaluate Season Average, Weighted Average, Claude Experimental v1.0.0, and the eight expected-minutes experimental models on the same completed historical games.
           </p>
         </section>
       )}
@@ -575,7 +576,7 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
                 Model comparison
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Common sample ({activeReport.summary.commonTargetGamesCount.toLocaleString()} shared games). Lower MAE is better. Positive signed bias overpredicts; negative signed bias underpredicts.
+                Common sample ({activeReport.summary.commonTargetGamesCount.toLocaleString()} shared games across {activeReport.models.length} models). Lower MAE is better. Positive signed bias overpredicts; negative signed bias underpredicts.
               </p>
             </div>
 
@@ -592,6 +593,7 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
                     <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
                       v{model.modelVersion} · {model.commonSample.predictionCount.toLocaleString()}{' '}
                       {model.commonSample.predictionCount === 1 ? 'prediction' : 'predictions'}
+                      {model.isBenchmarkModel ? ' · Benchmark' : ''}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -628,6 +630,100 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
                     </div>
                   </div>
                 </div>
+
+                {model.baselineDelta && (
+                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      {model.baselineDelta.isBaseline
+                        ? 'Baseline benchmark (Season Average)'
+                        : 'vs Season Average'}
+                    </div>
+                    {!model.baselineDelta.isBaseline && (
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono-num">
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            MAE Δ
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              typeof model.baselineDelta.maeDelta === 'number' &&
+                              model.baselineDelta.maeDelta < -1e-9
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : typeof model.baselineDelta.maeDelta === 'number' &&
+                                    model.baselineDelta.maeDelta > 1e-9
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatNullableSignedBias(model.baselineDelta.maeDelta)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            Bias Δ
+                          </span>
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            {formatNullableSignedBias(model.baselineDelta.meanBiasDelta)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            W3 Δ
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              typeof model.baselineDelta.within3PctDelta === 'number' &&
+                              model.baselineDelta.within3PctDelta > 1e-9
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : typeof model.baselineDelta.within3PctDelta === 'number' &&
+                                    model.baselineDelta.within3PctDelta < -1e-9
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatNullableSignedPctDelta(model.baselineDelta.within3PctDelta)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            W5 Δ
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              typeof model.baselineDelta.within5PctDelta === 'number' &&
+                              model.baselineDelta.within5PctDelta > 1e-9
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : typeof model.baselineDelta.within5PctDelta === 'number' &&
+                                    model.baselineDelta.within5PctDelta < -1e-9
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatNullableSignedPctDelta(model.baselineDelta.within5PctDelta)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            W10 Δ
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              typeof model.baselineDelta.within10PctDelta === 'number' &&
+                              model.baselineDelta.within10PctDelta > 1e-9
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : typeof model.baselineDelta.within10PctDelta === 'number' &&
+                                    model.baselineDelta.within10PctDelta < -1e-9
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatNullableSignedPctDelta(model.baselineDelta.within10PctDelta)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {model.commonSample.smallSample && model.commonSample.smallSampleWarning && (
                   <p className="text-xs text-amber-700 dark:text-amber-400">
@@ -666,26 +762,23 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
             {playersOpen && activeBreakdownModel && (
               <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
                 {activeReport.models.length > 1 && (
-                  <div
-                    className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14]"
-                    role="group"
-                    aria-label="Choose model for player breakdown"
-                  >
-                    {activeReport.models.map((m) => (
-                      <button
-                        key={m.modelId}
-                        type="button"
-                        onClick={() => setSelectedBreakdownModelId(m.modelId)}
-                        className={`min-h-[44px] px-2 rounded-lg text-[11px] font-bold leading-tight transition-colors ${
-                          m.modelId === activeBreakdownModel.modelId
-                            ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {m.modelName}
-                      </button>
-                    ))}
-                  </div>
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Model
+                    </span>
+                    <select
+                      aria-label="Choose model for player breakdown"
+                      value={activeBreakdownModel.modelId}
+                      onChange={(e) => setSelectedBreakdownModelId(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#f4f5f8] dark:bg-[#0b0e14] text-sm font-medium text-slate-900 dark:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ff5a1f]/40 focus:border-[#ff5a1f]"
+                    >
+                      {activeReport.models.map((m) => (
+                        <option key={m.modelId} value={m.modelId}>
+                          {m.modelName} (v{m.modelVersion})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 )}
 
                 {activeBreakdownModel.byPlayer.length === 0 ? (
@@ -765,26 +858,23 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
             {bandsOpen && activeBreakdownModel && (
               <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
                 {activeReport.models.length > 1 && (
-                  <div
-                    className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#f4f5f8] dark:bg-[#0b0e14]"
-                    role="group"
-                    aria-label="Choose model for points-range breakdown"
-                  >
-                    {activeReport.models.map((m) => (
-                      <button
-                        key={m.modelId}
-                        type="button"
-                        onClick={() => setSelectedBreakdownModelId(m.modelId)}
-                        className={`min-h-[44px] px-2 rounded-lg text-[11px] font-bold leading-tight transition-colors ${
-                          m.modelId === activeBreakdownModel.modelId
-                            ? 'bg-white dark:bg-[#141922] text-slate-900 dark:text-white shadow-xs'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {m.modelName}
-                      </button>
-                    ))}
-                  </div>
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Model
+                    </span>
+                    <select
+                      aria-label="Choose model for points-range breakdown"
+                      value={activeBreakdownModel.modelId}
+                      onChange={(e) => setSelectedBreakdownModelId(e.target.value)}
+                      className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#f4f5f8] dark:bg-[#0b0e14] text-sm font-medium text-slate-900 dark:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#ff5a1f]/40 focus:border-[#ff5a1f]"
+                    >
+                      {activeReport.models.map((m) => (
+                        <option key={m.modelId} value={m.modelId}>
+                          {m.modelName} (v{m.modelVersion})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 )}
 
                 {activeBreakdownModel.byPointsBand.length === 0 ? (
@@ -846,7 +936,7 @@ export const StatsLabModelPerformanceLab: React.FC<StatsLabModelPerformanceLabPr
             About Claude Experimental
           </h3>
           <p>
-            Claude Experimental currently outputs the season-average baseline. Proposed opponent-defence, missing-teammate, and expected-minutes adjustments are recorded as experimental ideas only—they are not currently applied and have not been tested yet.
+            Claude Experimental v1.0.0 keeps the unadjusted season-average baseline; its proposed opponent-defence, missing-teammate, and expected-minutes adjustment slots are not currently applied. The eight separate Claude Exp: Minutes variants evaluate expected-minutes adjustments read-only using historical data only and never affect the live prediction engine or auto-promote any model.
           </p>
         </div>
       </section>

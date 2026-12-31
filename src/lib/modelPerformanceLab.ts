@@ -146,7 +146,7 @@ export interface PointsPredictionAdjustment {
   label: string;
   value: number | null;
   applied: boolean;
-  status: 'not_applied' | 'unavailable';
+  status: 'not_applied' | 'unavailable' | 'applied';
   note: string;
 }
 

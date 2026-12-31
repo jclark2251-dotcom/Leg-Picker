@@ -17,6 +17,7 @@ import {
   mapHistoricalRowToInput,
 } from '../worker/modelLab';
 import { evaluateModels } from '../src/lib/modelPerformanceLab';
+import { EXPECTED_MINUTES_MODEL_IDS } from '../src/lib/modelLabExpectedMinutes';
 
 interface NodeSqliteStatement {
   all(...params: unknown[]): Array<Record<string, unknown>>;
@@ -671,7 +672,12 @@ async function main(): Promise<void> {
         includeRawPredictions: true,
       });
 
-      for (const modelId of ['season_average', 'weighted_average', 'claude_experimental']) {
+      for (const modelId of [
+        'season_average',
+        'weighted_average',
+        'claude_experimental',
+        ...EXPECTED_MINUTES_MODEL_IDS,
+      ]) {
         const bPreds = before.bySeasonType.regular!.commonPredictionsByModel![modelId];
         const aPreds = after
           .bySeasonType.regular!.commonPredictionsByModel![modelId]
@@ -812,13 +818,57 @@ async function main(): Promise<void> {
       const okBody = JSON.parse(text) as {
         dataVolume: { retrievedRecords: number; completeDataset: boolean };
         bySeasonType: {
-          regular: { commonPredictionsByModel?: unknown; models: Array<{ modelId: string }> } | null;
+          regular: {
+            summary: { commonTargetGamesCount: number; autoPromotedModelId: string | null };
+            commonPredictionsByModel?: unknown;
+            models: Array<{
+              modelId: string;
+              isBenchmarkModel: boolean;
+              commonSampleCount: number;
+              commonSample: { mae: number | null; meanBias: number | null };
+              baselineDelta: {
+                baselineModelId: string;
+                isBaseline: boolean;
+                commonSampleCount: number;
+                maeDelta: number | null;
+              } | null;
+            }>;
+          } | null;
         };
       };
       assert.equal(okBody.dataVolume.retrievedRecords, 6);
       assert.equal(okBody.dataVolume.completeDataset, true);
       assert.equal(okBody.bySeasonType.regular?.commonPredictionsByModel, undefined);
-      assert.equal(okBody.bySeasonType.regular?.models.length, 3);
+      const regModels = okBody.bySeasonType.regular!.models;
+      assert.equal(regModels.length, 11);
+      assert.equal(okBody.bySeasonType.regular!.summary.autoPromotedModelId, null);
+
+      const expectedModelIds = [
+        'season_average',
+        'weighted_average',
+        'claude_experimental',
+        ...EXPECTED_MINUTES_MODEL_IDS,
+      ];
+      for (const expectedId of expectedModelIds) {
+        const found = regModels.find((m) => m.modelId === expectedId);
+        assert.ok(found, `Expected model "${expectedId}" in GET /api/model-lab/evaluation`);
+        assert.equal(
+          found.commonSampleCount,
+          okBody.bySeasonType.regular!.summary.commonTargetGamesCount
+        );
+        assert.equal(found.baselineDelta?.baselineModelId, 'season_average');
+        assert.equal(
+          found.baselineDelta?.commonSampleCount,
+          okBody.bySeasonType.regular!.summary.commonTargetGamesCount
+        );
+      }
+
+      const seasonAvgModel = regModels.find((m) => m.modelId === 'season_average')!;
+      const stdCheckModel = regModels.find((m) => m.modelId === 'claude_exp_minutes_std')!;
+      assert.equal(seasonAvgModel.isBenchmarkModel, true);
+      assert.equal(seasonAvgModel.baselineDelta?.isBaseline, true);
+      assert.ok(Math.abs((stdCheckModel.commonSample.mae ?? 0) - (seasonAvgModel.commonSample.mae ?? 0)) <= 1e-9);
+      assert.ok(Math.abs((stdCheckModel.baselineDelta?.maeDelta ?? 99)) <= 1e-9);
     } finally {
       rawDb.close();
     }

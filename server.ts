@@ -1962,36 +1962,68 @@ function recordOddsSnapshot(
   return capture;
 }
 
-function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallback: string } {
-  const fallback = (process.env.ODDS_API_KEY || '').trim();
-  const raw = (process.env.ODDS_API_KEYS || '').trim();
+function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallbackKeys: string[] } {
   const byPrincipal = new Map<string, string>();
-  if (!raw) return { byPrincipal, fallback };
+  const fallbackKeysSet = new Set<string>();
 
-  if (raw.startsWith('{')) {
-    try {
-      const obj = JSON.parse(raw) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(obj)) {
-        if (typeof v === 'string' && v.trim()) {
-          byPrincipal.set(k.trim().toLowerCase(), v.trim());
+  const rawFallback = (process.env.ODDS_API_KEY || '').trim();
+  if (rawFallback) {
+    for (const part of rawFallback.split(/[\s,;]+/)) {
+      const trimmed = part.trim();
+      if (trimmed && ODDS_API_KEY_RE.test(trimmed)) {
+        fallbackKeysSet.add(trimmed);
+      }
+    }
+  }
+
+  const raw = (process.env.ODDS_API_KEYS || '').trim();
+  if (raw) {
+    if (raw.startsWith('[')) {
+      try {
+        const arr = JSON.parse(raw) as unknown[];
+        for (const item of arr) {
+          if (typeof item === 'string' && item.trim() && ODDS_API_KEY_RE.test(item.trim())) {
+            fallbackKeysSet.add(item.trim());
+          }
+        }
+      } catch {
+        // fall through
+      }
+    } else if (raw.startsWith('{')) {
+      try {
+        const obj = JSON.parse(raw) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'string' && v.trim()) {
+            const val = v.trim();
+            if (ODDS_API_KEY_RE.test(val)) {
+              byPrincipal.set(k.trim().toLowerCase(), val);
+            }
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    if (byPrincipal.size === 0 && !raw.startsWith('[')) {
+      for (const part of raw.split(/[\n,;]+/)) {
+        const trimmedPart = part.trim();
+        if (!trimmedPart) continue;
+        const idx = trimmedPart.indexOf('=');
+        if (idx > 0) {
+          const principal = trimmedPart.slice(0, idx).trim().toLowerCase();
+          const key = trimmedPart.slice(idx + 1).trim();
+          if (principal && key && ODDS_API_KEY_RE.test(key)) {
+            byPrincipal.set(principal, key);
+          }
+        } else if (ODDS_API_KEY_RE.test(trimmedPart)) {
+          fallbackKeysSet.add(trimmedPart);
         }
       }
-      return { byPrincipal, fallback };
-    } catch {
-      // fall through to delimited parser
     }
   }
 
-  for (const part of raw.split(/[\n,;]+/)) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const principal = part.slice(0, idx).trim().toLowerCase();
-    const key = part.slice(idx + 1).trim();
-    if (principal && key) {
-      byPrincipal.set(principal, key);
-    }
-  }
-  return { byPrincipal, fallback };
+  return { byPrincipal, fallbackKeys: Array.from(fallbackKeysSet) };
 }
 
 const ODDS_API_KEY_RE = /^[a-zA-Z0-9_\-]{16,128}$/;
@@ -2000,17 +2032,20 @@ function hashKeyId(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
 }
 
-async function resolveUserOddsKey(
-  req: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
-  options: { skipFirestore?: boolean } = {}
-): Promise<{
+interface ResolvedOddsKeyInfo {
   apiKey: string;
   keyId: string;
   keyScope: 'personal' | 'shared' | 'none';
   keyLast4: string | null;
   status: OddsKeyResolutionStatus;
   errorMessage?: string | null;
-}> {
+}
+
+async function resolveAllUserOddsKeys(
+  req: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
+  options: { skipFirestore?: boolean } = {}
+): Promise<ResolvedOddsKeyInfo[]> {
+  const candidates: ResolvedOddsKeyInfo[] = [];
   let personalLookupConfirmedEmpty = false;
 
   if (!options.skipFirestore && req.uid) {
@@ -2027,107 +2062,107 @@ async function resolveUserOddsKey(
         if (rawUserKey) {
           if (ODDS_API_KEY_RE.test(rawUserKey)) {
             inMemoryPersonalOddsKeys.set(req.uid, rawUserKey);
-            return {
+            candidates.push({
               apiKey: rawUserKey,
               keyId: hashKeyId(rawUserKey),
               keyScope: 'personal',
               keyLast4: rawUserKey.slice(-4),
               status: 'ok',
               errorMessage: null,
-            };
+            });
+          } else {
+            candidates.push({
+              apiKey: '',
+              keyId: 'none',
+              keyScope: 'none',
+              keyLast4: null,
+              status: 'personal_key_missing',
+              errorMessage: 'personal_key_missing: Saved personal Odds API key in profile has an invalid format',
+            });
           }
-          return {
-            apiKey: '',
-            keyId: 'none',
-            keyScope: 'none',
-            keyLast4: null,
-            status: 'personal_key_missing',
-            errorMessage: 'personal_key_missing: Saved personal Odds API key in profile has an invalid format',
-          };
+        } else {
+          inMemoryPersonalOddsKeys.delete(req.uid);
+          personalLookupConfirmedEmpty = true;
         }
-        inMemoryPersonalOddsKeys.delete(req.uid);
-        personalLookupConfirmedEmpty = true;
       } catch (err) {
         if (err instanceof FirestoreHttpError && (err.status === 401 || err.status === 403)) {
-          return {
+          candidates.push({
             apiKey: '',
             keyId: 'none',
             keyScope: 'none',
             keyLast4: null,
             status: 'delegated_auth_stale',
             errorMessage: 'delegated_auth_stale: Firebase auth token expired or rejected during Firestore key lookup',
-          };
+          });
         }
-        const msg =
-          err instanceof Error ? err.message.slice(0, 120) : 'Firestore profile lookup failed';
-        return {
-          apiKey: '',
-          keyId: 'none',
-          keyScope: 'none',
-          keyLast4: null,
-          status: 'firestore_key_lookup_failed',
-          errorMessage: `firestore_key_lookup_failed: ${msg}`,
-        };
       }
     } else {
       const cachedPersonal = inMemoryPersonalOddsKeys.get(req.uid) || '';
       if (cachedPersonal && ODDS_API_KEY_RE.test(cachedPersonal)) {
-        return {
+        candidates.push({
           apiKey: cachedPersonal,
           keyId: hashKeyId(cachedPersonal),
           keyScope: 'personal',
           keyLast4: cachedPersonal.slice(-4),
           status: 'ok',
           errorMessage: null,
-        };
+        });
       }
-      return {
-        apiKey: '',
-        keyId: 'none',
-        keyScope: 'none',
-        keyLast4: null,
-        status: 'delegated_auth_stale',
-        errorMessage: 'delegated_auth_stale: No personal key or auth token available in server memory — reopen app while signed in',
-      };
     }
   }
 
-  if (req.uid && !options.skipFirestore && !personalLookupConfirmedEmpty) {
-    return {
-      apiKey: '',
-      keyId: 'none',
-      keyScope: 'none',
-      keyLast4: null,
-      status: 'firestore_key_lookup_failed',
-      errorMessage: 'firestore_key_lookup_failed: Personal Odds API key lookup did not complete',
-    };
-  }
-
-  const { byPrincipal, fallback } = parseConfiguredOddsKeys();
+  const { byPrincipal, fallbackKeys } = parseConfiguredOddsKeys();
   const email = (req.email || '').trim().toLowerCase();
   const uid = (req.uid || '').trim().toLowerCase();
   const personal = (email && byPrincipal.get(email)) || (uid && byPrincipal.get(uid)) || '';
   if (personal && ODDS_API_KEY_RE.test(personal)) {
-    return {
-      apiKey: personal,
-      keyId: hashKeyId(personal),
-      keyScope: 'personal',
-      keyLast4: personal.slice(-4),
-      status: 'ok',
-      errorMessage: null,
-    };
+    if (!candidates.some((c) => c.apiKey === personal)) {
+      candidates.push({
+        apiKey: personal,
+        keyId: hashKeyId(personal),
+        keyScope: 'personal',
+        keyLast4: personal.slice(-4),
+        status: 'ok',
+        errorMessage: null,
+      });
+    }
   }
-  if (fallback && ODDS_API_KEY_RE.test(fallback)) {
-    return {
-      apiKey: fallback,
-      keyId: hashKeyId(fallback),
-      keyScope: 'shared',
+
+  for (const fbKey of fallbackKeys) {
+    if (fbKey && ODDS_API_KEY_RE.test(fbKey)) {
+      if (!candidates.some((c) => c.apiKey === fbKey)) {
+        candidates.push({
+          apiKey: fbKey,
+          keyId: hashKeyId(fbKey),
+          keyScope: 'shared',
+          keyLast4: null,
+          status: 'ok',
+          errorMessage: null,
+        });
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    candidates.push({
+      apiKey: '',
+      keyId: 'none',
+      keyScope: 'none',
       keyLast4: null,
-      status: 'ok',
-      errorMessage: null,
-    };
+      status: 'personal_key_missing',
+      errorMessage: 'personal_key_missing: No personal Odds API key saved and no shared server key configured',
+    });
   }
-  return {
+
+  return candidates;
+}
+
+async function resolveUserOddsKey(
+  req: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
+  options: { skipFirestore?: boolean } = {}
+): Promise<ResolvedOddsKeyInfo> {
+  const all = await resolveAllUserOddsKeys(req, options);
+  return all[0] || {
     apiKey: '',
     keyId: 'none',
     keyScope: 'none',
@@ -2351,11 +2386,13 @@ async function fetchOddsServer(
   updatedAt: number;
   capture?: OddsSnapshotCapture | null;
 }> {
-  const resolved = await resolveUserOddsKey(userPrincipal);
-  const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
-    status: resolved.status,
-    errorMessage: resolved.errorMessage,
-  });
+  const allKeys = await resolveAllUserOddsKeys(userPrincipal);
+  const activeKeys = allKeys.filter((k) => k.apiKey && k.keyScope !== 'none');
+
+  if (activeKeys.length === 0) {
+    const first = allKeys[0];
+    throw new Error(first?.errorMessage || 'ODDS_API_KEY is not configured on the server');
+  }
 
   const now = Date.now();
   const normHome = normalizeTeamName(home);
@@ -2373,7 +2410,7 @@ async function fetchOddsServer(
     : requestedMarkets.filter((m) => !existing || now - (existing.marketUpdatedAt[m] || 0) >= ODDS_TTL_MS);
   const cachedMarketsCount = requestedMarkets.length - missingMarkets.length;
 
-  // Always serve the 10-minute shared cache first even if this user's own key is exhausted or unset
+  // Always serve the 10-minute shared cache first even if keys are exhausted or unset
   if (missingMarkets.length === 0 && existing) {
     recordOddsCached(requestedMarkets.length);
     let capture: OddsSnapshotCapture | null = null;
@@ -2391,123 +2428,138 @@ async function fetchOddsServer(
         }
       );
     }
+    const primaryQuota = getQuotaForKey(activeKeys[0].keyId, activeKeys[0].keyScope, activeKeys[0].keyLast4);
     return {
       bookmakers: existing.bookmakers,
       cached: true,
       creditsUsed: 0,
       creditsSaved: requestedMarkets.length,
-      quota: userQuota,
+      quota: primaryQuota,
       updatedAt: existing.updatedAt,
       capture,
     };
   }
 
-  if (!resolved.apiKey || resolved.keyScope === 'none') {
-    throw new Error(resolved.errorMessage || 'ODDS_API_KEY is not configured on the server');
-  }
+  let lastError: Error | null = null;
+  let lastQuota: OddsQuotaInfo = getQuotaForKey(activeKeys[0].keyId, activeKeys[0].keyScope, activeKeys[0].keyLast4);
 
-  // Protect this user's monthly key quota independently from other users
-  if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
-    if (existing && existing.bookmakers.length) {
-      return {
-        bookmakers: existing.bookmakers,
-        cached: true,
-        stale: true,
-        creditsUsed: 0,
-        creditsSaved: requestedMarkets.length,
-        quota: userQuota,
-        warning: `Only ${userQuota.remaining} credits left on your key — showing earlier cached prices.`,
-        updatedAt: existing.updatedAt,
-      };
+  for (let i = 0; i < activeKeys.length; i++) {
+    const resolved = activeKeys[i];
+    const userQuota = getQuotaForKey(resolved.keyId, resolved.keyScope, resolved.keyLast4, {
+      status: resolved.status,
+      errorMessage: resolved.errorMessage,
+    });
+    lastQuota = userQuota;
+
+    if (userQuota.remaining !== null && userQuota.remaining < missingMarkets.length) {
+      lastError = new Error(
+        `Your Odds API monthly quota is exhausted (${userQuota.remaining} credits left; need ${missingMarkets.length}).`
+      );
+      continue; // try next key in pool
     }
-    throw new Error(
-      `Your Odds API monthly quota is exhausted (${userQuota.remaining} credits left; need ${missingMarkets.length}). Type Sportsbet odds manually.`
-    );
-  }
 
-  // /events endpoint costs 0 credits on The Odds API
-  let events: OddsEventItem[];
-  if (cacheState.oddsEvents && now - cacheState.oddsEvents.updatedAt < ODDS_TTL_MS) {
-    events = cacheState.oddsEvents.events;
-  } else {
-    const eventsRes = await fetchOddsApiJson<OddsEventItem[]>(
-      `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
-      0,
-      resolved.keyId,
-      resolved.keyScope,
-      resolved.keyLast4,
-      userPrincipal.uid
-    );
-    events = eventsRes.data;
-    cacheState.oddsEvents = { events, updatedAt: Date.now() };
-    scheduleSaveCache();
-  }
-
-  const matched = events.find((e) => {
-    const h = normalizeTeamName(e.home_team);
-    const a = normalizeTeamName(e.away_team);
-    return (h === normHome && a === normAway) || (h === normAway && a === normHome);
-  });
-  if (!matched) {
-    throw new Error('this game is not in the odds feed yet');
-  }
-
-  // Only request the uncached markets needed for this game's candidate legs (1 credit per market)
-  const oddsRes = await fetchOddsApiJson<{ bookmakers?: CachedBookmaker[] }>(
-    `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
-    missingMarkets.length,
-    resolved.keyId,
-    resolved.keyScope,
-    resolved.keyLast4,
-    userPrincipal.uid
-  );
-
-  const mergedBookmakers = mergeBookmakerMarkets(
-    existing?.bookmakers || [],
-    oddsRes.data.bookmakers || [],
-    missingMarkets
-  );
-  const updatedAt = Date.now();
-  const nextMarketTimes = { ...(existing?.marketUpdatedAt || {}) };
-  for (const m of missingMarkets) {
-    nextMarketTimes[m] = updatedAt;
-  }
-
-  cacheState.oddsBookmakers[pairKey] = {
-    bookmakers: mergedBookmakers,
-    marketUpdatedAt: nextMarketTimes,
-    updatedAt,
-  };
-  let capture: OddsSnapshotCapture | null = null;
-  if (resolvedMeta?.eid) {
-    capture = recordOddsSnapshot(
-      resolvedMeta.eid,
-      mergedBookmakers,
-      snapshotMeta?.kind || 'manual',
-      {
-        game: resolvedMeta.game,
-        start: resolvedMeta.start,
-        top3Legs: snapshotMeta?.top3Legs,
-        markets: requestedMarkets,
-        creditsUsed: oddsRes.cost,
+    try {
+      let events: OddsEventItem[];
+      if (cacheState.oddsEvents && now - cacheState.oddsEvents.updatedAt < ODDS_TTL_MS) {
+        events = cacheState.oddsEvents.events;
+      } else {
+        const eventsRes = await fetchOddsApiJson<OddsEventItem[]>(
+          `${ODDS_API_BASE}/events?apiKey=${encodeURIComponent(resolved.apiKey)}`,
+          0,
+          resolved.keyId,
+          resolved.keyScope as 'personal' | 'shared',
+          resolved.keyLast4,
+          userPrincipal.uid
+        );
+        events = eventsRes.data;
+        cacheState.oddsEvents = { events, updatedAt: Date.now() };
+        scheduleSaveCache();
       }
-    );
-  }
-  scheduleSaveCache();
 
-  if (cachedMarketsCount > 0) {
-    recordOddsCached(cachedMarketsCount);
+      const matched = events.find((e) => {
+        const h = normalizeTeamName(e.home_team);
+        const a = normalizeTeamName(e.away_team);
+        return (h === normHome && a === normAway) || (h === normAway && a === normHome);
+      });
+      if (!matched) {
+        throw new Error('this game is not in the odds feed yet');
+      }
+
+      const oddsRes = await fetchOddsApiJson<{ bookmakers?: CachedBookmaker[] }>(
+        `${ODDS_API_BASE}/events/${encodeURIComponent(matched.id)}/odds?regions=au&markets=${missingMarkets.join(',')}&oddsFormat=decimal&apiKey=${encodeURIComponent(resolved.apiKey)}`,
+        missingMarkets.length,
+        resolved.keyId,
+        resolved.keyScope as 'personal' | 'shared',
+        resolved.keyLast4,
+        userPrincipal.uid
+      );
+
+      const mergedBookmakers = mergeBookmakerMarkets(
+        existing?.bookmakers || [],
+        oddsRes.data.bookmakers || [],
+        missingMarkets
+      );
+      const updatedAt = Date.now();
+      const nextMarketTimes = { ...(existing?.marketUpdatedAt || {}) };
+      for (const m of missingMarkets) {
+        nextMarketTimes[m] = updatedAt;
+      }
+
+      cacheState.oddsBookmakers[pairKey] = {
+        bookmakers: mergedBookmakers,
+        marketUpdatedAt: nextMarketTimes,
+        updatedAt,
+      };
+      let capture: OddsSnapshotCapture | null = null;
+      if (resolvedMeta?.eid) {
+        capture = recordOddsSnapshot(
+          resolvedMeta.eid,
+          mergedBookmakers,
+          snapshotMeta?.kind || 'manual',
+          {
+            game: resolvedMeta.game,
+            start: resolvedMeta.start,
+            top3Legs: snapshotMeta?.top3Legs,
+            markets: requestedMarkets,
+            creditsUsed: oddsRes.cost,
+          }
+        );
+      }
+      scheduleSaveCache();
+
+      if (cachedMarketsCount > 0) {
+        recordOddsCached(cachedMarketsCount);
+      }
+
+      return {
+        bookmakers: mergedBookmakers,
+        cached: false,
+        creditsUsed: oddsRes.cost,
+        creditsSaved: cachedMarketsCount,
+        quota: oddsRes.quota,
+        updatedAt,
+        capture,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? (err.message ? err : new Error(String(err))) : new Error('Odds API error');
+      continue;
+    }
   }
 
-  return {
-    bookmakers: mergedBookmakers,
-    cached: false,
-    creditsUsed: oddsRes.cost,
-    creditsSaved: cachedMarketsCount,
-    quota: oddsRes.quota,
-    updatedAt,
-    capture,
-  };
+  if (existing && existing.bookmakers.length) {
+    return {
+      bookmakers: existing.bookmakers,
+      cached: true,
+      stale: true,
+      creditsUsed: 0,
+      creditsSaved: requestedMarkets.length,
+      quota: lastQuota,
+      warning: 'All configured Odds API keys have exhausted their quota or failed — showing earlier cached prices.',
+      updatedAt: existing.updatedAt,
+    };
+  }
+
+  throw lastError || new Error('All configured Odds API keys are exhausted or unavailable. Type Sportsbet odds manually.');
 }
 
 function findTeamsForEid(eid: string): { home: string; away: string; start?: string; game?: string } | null {

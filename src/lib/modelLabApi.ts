@@ -291,6 +291,16 @@ export function formatNullablePct(val: number | null | undefined, decimals = 1):
   return `${val.toFixed(decimals)}%`;
 }
 
+export function formatNullableSignedPctDelta(
+  val: number | null | undefined,
+  decimals = 1
+): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+  const rounded = Number(val.toFixed(decimals));
+  if (Object.is(rounded, -0) || rounded === 0) return `0.${'0'.repeat(decimals)} pp`;
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(decimals)} pp`;
+}
+
 export interface InsightLeader {
   label: string;
   valueFormatted: string;
