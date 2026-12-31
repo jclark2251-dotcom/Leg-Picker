@@ -1,0 +1,135 @@
+name: Model Lab and Odds Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-lab-odds-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: bun
+        uses: oven-sh/setup-bun@v2
+        continue-on-error: true
+        with:
+          bun-version: latest
+
+      - name: Install locked dependencies
+        id: dependencies
+        run: |
+          mkdir -p artifacts
+          if bun install --frozen-lockfile > artifacts/dependency-install.log 2>&1; then
+            cat artifacts/dependency-install.log
+          else
+            cat artifacts/dependency-install.log
+            exit 1
+          fi
+
+      - name: Run validation test suites and checks
+        id: validation
+        env:
+          NODE_ENV: test
+        run: |
+          mkdir -p artifacts
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { spawnSync } = require('node:child_process');
+
+          const tests = [
+            'scripts/test-model-lab-expected-minutes.ts',
+            'scripts/test-model-performance-lab.ts',
+            'scripts/test-model-lab-db.ts',
+            'scripts/test-model-lab-ui.ts',
+            'scripts/test-model-lab-api.ts',
+            'scripts/test-model-lab-write-safety.ts',
+            'scripts/test-model-lab-migration.ts',
+            'scripts/test-migration-safeguards.ts',
+            'scripts/test-history-import.ts',
+            'scripts/test-collector-shared-ledger.ts',
+            'scripts/test-worker-closing-odds.ts',
+            'scripts/test-espn-boxscore-parser.ts',
+            'scripts/test-quota-and-diagnostics.ts',
+            'scripts/test-stats-lab-overview.ts',
+            'scripts/test-stats-lab-players.ts',
+            'scripts/test-stats-lab-games.ts',
+            'scripts/test-odds-key-rotation.ts'
+          ];
+
+          const results = [];
+          for (const testScript of tests) {
+            const name = testScript.split('/').pop().replace('.ts', '');
+            console.log(`Running ${testScript}...`);
+            const res = spawnSync('npx', ['tsx', testScript], {
+              encoding: 'utf8',
+              env: { ...process.env, NODE_ENV: 'test' },
+              maxBuffer: 32 * 1024 * 1024,
+            });
+            const output = `${res.stdout || ''}${res.stderr || ''}`;
+            fs.writeFileSync(`artifacts/${name}.log`, output || '(no output)\n');
+            const passed = res.status === 0;
+            results.push({ name, status: passed ? 'passed' : 'failed', exitCode: res.status });
+            if (passed) {
+              console.log(`PASS: ${name}`);
+            } else {
+              console.error(`FAIL: ${name} (exit code ${res.status})`);
+              console.error(output);
+            }
+          }
+
+          // Run TypeScript lint
+          console.log('Running TypeScript lint (tsc --noEmit)...');
+          const lintRes = spawnSync('npm', ['run', 'lint'], {
+            encoding: 'utf8',
+            maxBuffer: 32 * 1024 * 1024,
+          });
+          fs.writeFileSync('artifacts/typescript-lint.log', `${lintRes.stdout || ''}${lintRes.stderr || ''}`);
+          const lintPassed = lintRes.status === 0;
+          results.push({ name: 'typescript_lint', status: lintPassed ? 'passed' : 'failed', exitCode: lintRes.status });
+
+          // Run Production build
+          console.log('Running production build (vite build)...');
+          const buildRes = spawnSync('npm', ['run', 'build'], {
+            encoding: 'utf8',
+            maxBuffer: 32 * 1024 * 1024,
+          });
+          fs.writeFileSync('artifacts/production-build.log', `${buildRes.stdout || ''}${buildRes.stderr || ''}`);
+          const buildPassed = buildRes.status === 0;
+          results.push({ name: 'production_build', status: buildPassed ? 'passed' : 'failed', exitCode: buildRes.status });
+
+          const passedCount = results.filter(r => r.status === 'passed').length;
+          const report = {
+            workflow: 'model-lab-odds-validation',
+            generatedAt: new Date().toISOString(),
+            overallStatus: results.every(r => r.status === 'passed') ? 'passed' : 'failed',
+            summary: { passed: passedCount, failed: results.length - passedCount, total: results.length },
+            results,
+          };
+          fs.writeFileSync('artifacts/validation-report.json', `${JSON.stringify(report, null, 2)}\n`);
+          console.log(JSON.stringify(report, null, 2));
+
+          if (report.overallStatus !== 'passed') {
+            process.exit(1);
+          }
+          NODE
+
+      - name: Upload validation report and test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-lab-odds-validation-report
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7

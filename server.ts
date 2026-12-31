@@ -1962,7 +1962,7 @@ function recordOddsSnapshot(
   return capture;
 }
 
-function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallbackKeys: string[] } {
+export function parseConfiguredOddsKeys(): { byPrincipal: Map<string, string>; fallbackKeys: string[] } {
   const byPrincipal = new Map<string, string>();
   const fallbackKeysSet = new Set<string>();
 
@@ -2041,7 +2041,7 @@ interface ResolvedOddsKeyInfo {
   errorMessage?: string | null;
 }
 
-async function resolveAllUserOddsKeys(
+export async function resolveAllUserOddsKeys(
   req: Pick<AuthedRequest, 'uid' | 'email' | 'idToken'>,
   options: { skipFirestore?: boolean } = {}
 ): Promise<ResolvedOddsKeyInfo[]> {
@@ -4181,4 +4181,6 @@ async function startServer(): Promise<void> {
   });
 }
 
-void startServer();
+if (process.env.NODE_ENV !== 'test') {
+  void startServer();
+}
