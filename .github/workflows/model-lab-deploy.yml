@@ -1,0 +1,99 @@
+name: Deploy Model Performance Lab API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-lab-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify main branch and Worker configuration
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$REF" != "refs/heads/main" || "$DEFAULT_BRANCH" != "main" ]]; then
+            echo "Deployment is allowed only from workflow_dispatch on the main branch."
+            exit 1
+          fi
+
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const config = JSON.parse(fs.readFileSync('wrangler.jsonc', 'utf8'));
+          const expectEqual = (label, actual, expected) => {
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+              throw new Error(`${label} does not match the approved deployment configuration.`);
+            }
+          };
+
+          if (config.name !== 'leg-picker') {
+            throw new Error(`Refusing to deploy unexpected Worker: ${JSON.stringify(config.name)}.`);
+          }
+          if (config.main !== 'worker/index.ts') {
+            throw new Error('Refusing to deploy an unexpected Worker entry point.');
+          }
+
+          expectEqual('D1 bindings', config.d1_databases, [
+            {
+              binding: 'DB',
+              database_name: 'leg-picker-push',
+              database_id: '99dc6e92-c0f8-457c-8422-e392b93c21d4',
+            },
+            {
+              binding: 'HISTORY_DB',
+              database_name: 'leg-picker-history',
+              database_id: 'ce896b72-bf03-451b-ac13-0ed3149fc4be',
+            },
+          ]);
+          expectEqual('Cron schedule', config.triggers?.crons, ['*/2 * * * *']);
+          expectEqual('Durable Object binding', config.durable_objects?.bindings, [
+            { name: 'PUSH_TEST_SCHEDULER', class_name: 'PushTestScheduler' },
+          ]);
+          expectEqual('Durable Object migrations', config.migrations, [
+            { tag: 'v1', new_sqlite_classes: ['PushTestScheduler'] },
+          ]);
+          if (Object.hasOwn(config.vars ?? {}, 'HISTORY_DAILY_WRITE_CAP')) {
+            throw new Error('Refusing to deploy with HISTORY_DAILY_WRITE_CAP configured.');
+          }
+
+          console.log('Deployment safety checks passed for Worker leg-picker on main.');
+          NODE
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run lint
+        run: bun run lint
+
+      - name: Build application
+        run: bun run build
+
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4'
+          command: deploy --config wrangler.jsonc
