@@ -1,0 +1,125 @@
+name: Stage 6 Real Historical Data Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm read-only evaluation of leg-picker-history"
+        required: true
+        type: string
+      season_years:
+        description: "Comma-separated ending season years (default: 2025,2026,2027)"
+        required: false
+        type: string
+        default: "2025,2026,2027"
+      min_prior_games:
+        description: "Minimum prior same-season games required (0-50, default: 5)"
+        required: false
+        type: string
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage6-real-data-evaluation
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: Read-only Stage 6 evaluation
+    if: ${{ github.event.inputs.confirm_target == 'HISTORY_DB' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify target database allowlist and inputs
+        env:
+          INPUT_SEASON_YEARS: ${{ inputs.season_years }}
+          INPUT_MIN_PRIOR_GAMES: ${{ inputs.min_prior_games }}
+        run: |
+          set -euo pipefail
+          test "$HISTORY_D1_DATABASE_ID" = "ce896b72-bf03-451b-ac13-0ed3149fc4be"
+          node <<'NODE'
+          const yearsRaw = (process.env.INPUT_SEASON_YEARS || '2025,2026,2027').trim();
+          const years = yearsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+          if (years.length === 0 || !years.every((y) => /^\d{4}$/.test(y) && Number(y) >= 2000 && Number(y) <= 2100)) {
+            throw new Error('Invalid season_years input. Expected comma-separated 4-digit years (2000-2100).');
+          }
+          const minPriorRaw = (process.env.INPUT_MIN_PRIOR_GAMES || '5').trim();
+          if (!/^\d+$/.test(minPriorRaw) || Number(minPriorRaw) < 0 || Number(minPriorRaw) > 50) {
+            throw new Error('Invalid min_prior_games input. Expected integer between 0 and 50.');
+          }
+          console.log(`Validated target=leg-picker-history (read-only), season_years=${years.join(',')}, min_prior_games=${minPriorRaw}.`);
+          NODE
+
+      - name: Export historical data read-only from leg-picker-history
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INPUT_SEASON_YEARS: ${{ inputs.season_years }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Missing required GitHub secrets for read-only D1 HTTP query."
+            exit 1
+          fi
+          mkdir -p artifacts
+          EXPORT_FILE="$RUNNER_TEMP/stage6-history-export.json"
+          SEASON_YEARS="${INPUT_SEASON_YEARS:-2025,2026,2027}"
+          npx --yes tsx@4.21.0 scripts/stage6-export-history.ts \
+            --database-id="$HISTORY_D1_DATABASE_ID" \
+            --season-years="$SEASON_YEARS" \
+            --page-size=2000 \
+            --max-player-games=250000 \
+            --max-team-games=25000 \
+            --max-pages=300 \
+            --output="$EXPORT_FILE" \
+            --diagnostics-output=artifacts/export-diagnostics.json
+
+      - name: Run Stage 6 evaluation on exported data
+        env:
+          INPUT_MIN_PRIOR_GAMES: ${{ inputs.min_prior_games }}
+        run: |
+          set -euo pipefail
+          EXPORT_FILE="$RUNNER_TEMP/stage6-history-export.json"
+          MIN_PRIOR_GAMES="${INPUT_MIN_PRIOR_GAMES:-5}"
+          npx --yes tsx@4.21.0 scripts/run-stage6-evaluation.ts \
+            --input="$EXPORT_FILE" \
+            --min-prior-games="$MIN_PRIOR_GAMES" \
+            --report-json=artifacts/stage6-evaluation-report.json \
+            --report-md=artifacts/stage6-evaluation-report.md > /dev/null
+          if [ -f artifacts/stage6-evaluation-report.md ]; then
+            cat artifacts/stage6-evaluation-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Remove temporary raw export
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/stage6-history-export.json"
+          echo "Temporary raw export removed."
+
+      - name: Upload evaluation report artifact (no raw player data)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage6-real-data-evaluation-report
+          path: |
+            artifacts/stage6-evaluation-report.json
+            artifacts/stage6-evaluation-report.md
+            artifacts/export-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7

@@ -30,7 +30,14 @@ import {
  *     predictedPoints = baseProjection * (1 + beta * (rdf - 1))
  */
 
+/**
+ * Conservative modern-NBA benchmark used ONLY when fewer than
+ * DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD strictly prior completed team-games exist
+ * for the requested (seasonYear, seasonType) scope.
+ * Always flagged via `leagueAvgUsedFallback: true` and recorded in `notes`.
+ */
 export const DEFAULT_LEAGUE_AVG_FALLBACK = 112.0;
+export const DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD = 10;
 export const DEFAULT_SHRINKAGE_PRIOR_GAMES = 10;
 export const DEFAULT_VENUE_SHRINKAGE_PRIOR_GAMES = 5;
 export const DEFAULT_MIN_OPP_GAMES_THRESHOLD = 3;
@@ -48,11 +55,25 @@ export const OPPONENT_DEFENSE_MODEL_IDS = Object.freeze([
 
 export type OpponentDefenseWindow = 'std' | 'last5' | 'last10' | 'last20';
 
+export interface HistoricalTeamGameScoreInput {
+  readonly eventId: string;
+  readonly gameDateUtc: string;
+  readonly gameTimestampMs?: number | null;
+  readonly seasonYear: number;
+  readonly seasonType: number | null;
+  readonly homeTeamId: string;
+  readonly awayTeamId: string;
+  readonly homeScore: number | null;
+  readonly awayScore: number | null;
+  readonly completed: boolean | null;
+}
+
 export interface TeamGameDefenseRecord {
   readonly eventId: string;
   readonly timestampMs: number;
   readonly gameDateUtc: string;
   readonly seasonYear: number;
+  readonly seasonType: number | null;
   readonly teamId: string;
   readonly oppTeamId: string;
   readonly isHome: boolean;
@@ -63,10 +84,13 @@ export interface TeamGameDefenseRecord {
 export interface OpponentDefenseEstimate {
   readonly oppTeamId: string;
   readonly seasonYear: number;
+  readonly seasonType: number | null;
   readonly window: OpponentDefenseWindow;
   readonly gamesSampled: number;
   readonly rawPapg: number;
   readonly leagueAvgPapg: number;
+  readonly leagueGamesSampled: number;
+  readonly leagueAvgUsedFallback: boolean;
   readonly shrunkPapg: number;
   readonly relativeDefensiveFactor: number;
   readonly venueGamesSampled: number;
@@ -83,18 +107,39 @@ export interface OpponentDefenseContext {
   readonly oppTeamId: string;
   readonly targetTimestampMs: number;
   readonly seasonYear: number;
+  readonly seasonType: number | null;
   readonly isPlayerHome: boolean | null;
   readonly seasonToDate: OpponentDefenseEstimate | null;
   readonly last5: OpponentDefenseEstimate | null;
   readonly last10: OpponentDefenseEstimate | null;
   readonly last20: OpponentDefenseEstimate | null;
   readonly leagueAvgSeasonToDate: number;
+  readonly leagueAvgUsedFallback: boolean;
   readonly priorTeamGamesCount: number;
 }
 
 export interface TeamDefenseRegistry {
-  readonly teamGamesBySeasonAndTeam: ReadonlyMap<string, readonly TeamGameDefenseRecord[]>;
-  readonly allGamesBySeason: ReadonlyMap<number, readonly TeamGameDefenseRecord[]>;
+  /** Keyed by `${seasonYear}:${seasonType ?? 'null'}:${teamId}` for strict season-type isolation. */
+  readonly teamGamesBySeasonTypeAndTeam: ReadonlyMap<string, readonly TeamGameDefenseRecord[]>;
+  /** Keyed by `${seasonYear}:${seasonType ?? 'null'}` for strict season-type isolation. */
+  readonly allGamesBySeasonType: ReadonlyMap<string, readonly TeamGameDefenseRecord[]>;
+  /** Number of candidate team-game entries excluded because reliable opponent scores were missing. */
+  readonly excludedMissingScoreCount: number;
+  /** Identifies whether registry was built from full-league hist_games or player-game records. */
+  readonly source: 'hist_games' | 'player_games';
+}
+
+export function seasonTypeScopeKey(seasonYear: number, seasonType: number | null | undefined): string {
+  const st = typeof seasonType === 'number' && Number.isInteger(seasonType) ? String(seasonType) : 'null';
+  return `${seasonYear}:${st}`;
+}
+
+export function teamSeasonTypeKey(
+  seasonYear: number,
+  seasonType: number | null | undefined,
+  teamId: string
+): string {
+  return `${seasonTypeScopeKey(seasonYear, seasonType)}:${teamId.trim()}`;
 }
 
 export interface DampedOpponentProjection {
@@ -147,11 +192,156 @@ function validateBeta(beta: number): void {
   }
 }
 
+function finalizeRegistry(
+  teamGamesList: readonly TeamGameDefenseRecord[],
+  excludedMissingScoreCount: number,
+  source: 'hist_games' | 'player_games'
+): TeamDefenseRegistry {
+  const teamMap = new Map<string, TeamGameDefenseRecord[]>();
+  const seasonMap = new Map<string, TeamGameDefenseRecord[]>();
+
+  for (let i = 0; i < teamGamesList.length; i++) {
+    const g = teamGamesList[i];
+    const teamKey = teamSeasonTypeKey(g.seasonYear, g.seasonType, g.teamId);
+    const list = teamMap.get(teamKey);
+    if (list) list.push(g);
+    else teamMap.set(teamKey, [g]);
+
+    const sKey = seasonTypeScopeKey(g.seasonYear, g.seasonType);
+    const sList = seasonMap.get(sKey);
+    if (sList) sList.push(g);
+    else seasonMap.set(sKey, [g]);
+  }
+
+  const sortChronological = (a: TeamGameDefenseRecord, b: TeamGameDefenseRecord) =>
+    a.timestampMs - b.timestampMs || a.eventId.localeCompare(b.eventId);
+
+  const frozenTeamMap = new Map<string, readonly TeamGameDefenseRecord[]>();
+  for (const [key, list] of teamMap.entries()) {
+    list.sort(sortChronological);
+    frozenTeamMap.set(key, Object.freeze([...list]));
+  }
+
+  const frozenSeasonMap = new Map<string, readonly TeamGameDefenseRecord[]>();
+  for (const [key, list] of seasonMap.entries()) {
+    list.sort(sortChronological);
+    frozenSeasonMap.set(key, Object.freeze([...list]));
+  }
+
+  return Object.freeze({
+    teamGamesBySeasonTypeAndTeam: frozenTeamMap,
+    allGamesBySeasonType: frozenSeasonMap,
+    excludedMissingScoreCount,
+    source,
+  });
+}
+
+function normalizeSeasonType(val: unknown): number | null {
+  return typeof val === 'number' && Number.isInteger(val) ? val : null;
+}
+
 /**
- * Builds an immutable, chronological TeamDefenseRegistry from player games or historical inputs.
- * Aggregates game results by eventId:
- * - If homeScore and awayScore (or teamScore and oppScore) are present, uses them.
- * - Otherwise, sums player points scored per teamId in each eventId.
+ * Builds an immutable, season-type-isolated TeamDefenseRegistry directly from
+ * completed game-level rows (`hist_games`). Emits symmetric home/away records.
+ * Games missing valid final scores or completion confirmation are excluded.
+ */
+export function buildTeamDefenseRegistryFromGames(
+  games: readonly HistoricalTeamGameScoreInput[]
+): TeamDefenseRegistry {
+  const seenEvents = new Set<string>();
+  const teamGamesList: TeamGameDefenseRecord[] = [];
+  let excludedMissingScoreCount = 0;
+
+  for (let i = 0; i < games.length; i++) {
+    const g = games[i];
+    const eventId = typeof g.eventId === 'string' && g.eventId.trim() ? g.eventId.trim() : null;
+    const homeTeamId =
+      typeof g.homeTeamId === 'string' && g.homeTeamId.trim() ? g.homeTeamId.trim() : null;
+    const awayTeamId =
+      typeof g.awayTeamId === 'string' && g.awayTeamId.trim() ? g.awayTeamId.trim() : null;
+    const seasonYear =
+      typeof g.seasonYear === 'number' && Number.isInteger(g.seasonYear) ? g.seasonYear : null;
+
+    if (!eventId || !homeTeamId || !awayTeamId || homeTeamId === awayTeamId || seasonYear === null) {
+      excludedMissingScoreCount++;
+      continue;
+    }
+    if (seenEvents.has(eventId)) {
+      continue;
+    }
+    if (g.completed !== true) {
+      excludedMissingScoreCount++;
+      continue;
+    }
+    if (
+      typeof g.homeScore !== 'number' ||
+      !Number.isFinite(g.homeScore) ||
+      g.homeScore < 0 ||
+      typeof g.awayScore !== 'number' ||
+      !Number.isFinite(g.awayScore) ||
+      g.awayScore < 0
+    ) {
+      excludedMissingScoreCount++;
+      continue;
+    }
+
+    const rawMs =
+      typeof g.gameTimestampMs === 'number' && Number.isFinite(g.gameTimestampMs)
+        ? g.gameTimestampMs
+        : Date.parse(g.gameDateUtc || '');
+    if (!Number.isFinite(rawMs)) {
+      excludedMissingScoreCount++;
+      continue;
+    }
+
+    const seasonType = normalizeSeasonType(g.seasonType);
+    const gameDateUtc = g.gameDateUtc || new Date(rawMs).toISOString();
+    seenEvents.add(eventId);
+
+    // Home team allowed awayScore
+    teamGamesList.push(
+      Object.freeze({
+        eventId,
+        timestampMs: rawMs,
+        gameDateUtc,
+        seasonYear,
+        seasonType,
+        teamId: homeTeamId,
+        oppTeamId: awayTeamId,
+        isHome: true,
+        pointsScored: g.homeScore,
+        pointsAllowed: g.awayScore,
+      })
+    );
+    // Away team allowed homeScore
+    teamGamesList.push(
+      Object.freeze({
+        eventId,
+        timestampMs: rawMs,
+        gameDateUtc,
+        seasonYear,
+        seasonType,
+        teamId: awayTeamId,
+        oppTeamId: homeTeamId,
+        isHome: false,
+        pointsScored: g.awayScore,
+        pointsAllowed: g.homeScore,
+      })
+    );
+  }
+
+  return finalizeRegistry(teamGamesList, excludedMissingScoreCount, 'hist_games');
+}
+
+/**
+ * Builds an immutable, chronological, season-type-isolated TeamDefenseRegistry
+ * from player games or historical inputs.
+ *
+ * Score resolution rules (NEVER fabricates pointsAllowed from pointsScored):
+ * 1. Explicit valid `teamScore` + `oppScore` (both finite >= 0).
+ * 2. Explicit valid `homeScore` + `awayScore` (both finite >= 0) with known boolean `isHome`.
+ * 3. Cross-referenced opponent team boxscore sum ONLY when opponent team rows exist in the same event.
+ * 4. Otherwise the team-game entry is EXCLUDED and counted in `excludedMissingScoreCount`.
  */
 export function buildTeamDefenseRegistry(
   records: readonly (EligiblePlayerGame | HistoricalPlayerGameInput)[]
@@ -161,9 +351,10 @@ export function buildTeamDefenseRegistry(
     timestampMs: number;
     gameDateUtc: string;
     seasonYear: number;
+    seasonType: number | null;
     teamId: string;
     oppTeamId: string;
-    isHome: boolean;
+    isHome: boolean | null;
     directScore: number | null;
     directOppScore: number | null;
     ptsSum: number;
@@ -194,26 +385,40 @@ export function buildTeamDefenseRegistry(
       continue;
     }
 
-    const isHome = typeof r.isHome === 'boolean' ? r.isHome : true;
-    const pts = typeof r.pts === 'number' && Number.isFinite(r.pts) ? r.pts : 0;
+    const seasonType = normalizeSeasonType(r.seasonType);
+    const isHome = typeof r.isHome === 'boolean' ? r.isHome : null;
+    const pts = typeof r.pts === 'number' && Number.isFinite(r.pts) && r.pts >= 0 ? r.pts : 0;
 
-    // Check direct scores if provided
+    // Resolve explicit game-level scores only when both sides are valid finite non-negative numbers.
     let directScore: number | null = null;
     let directOppScore: number | null = null;
-    if ('teamScore' in r && typeof r.teamScore === 'number' && Number.isFinite(r.teamScore)) {
-      directScore = r.teamScore;
-    }
-    if ('oppScore' in r && typeof r.oppScore === 'number' && Number.isFinite(r.oppScore)) {
-      directOppScore = r.oppScore;
-    }
-    if (directScore === null && 'homeScore' in r && typeof r.homeScore === 'number' && Number.isFinite(r.homeScore)) {
-      if ('awayScore' in r && typeof r.awayScore === 'number' && Number.isFinite(r.awayScore)) {
-        directScore = isHome ? r.homeScore : r.awayScore;
-        directOppScore = isHome ? r.awayScore : r.homeScore;
+    const teamScoreRaw =
+      'teamScore' in r && typeof r.teamScore === 'number' && Number.isFinite(r.teamScore) && r.teamScore >= 0
+        ? r.teamScore
+        : null;
+    const oppScoreRaw =
+      'oppScore' in r && typeof r.oppScore === 'number' && Number.isFinite(r.oppScore) && r.oppScore >= 0
+        ? r.oppScore
+        : null;
+    if (teamScoreRaw !== null && oppScoreRaw !== null) {
+      directScore = teamScoreRaw;
+      directOppScore = oppScoreRaw;
+    } else if (isHome !== null) {
+      const homeScoreRaw =
+        'homeScore' in r && typeof r.homeScore === 'number' && Number.isFinite(r.homeScore) && r.homeScore >= 0
+          ? r.homeScore
+          : null;
+      const awayScoreRaw =
+        'awayScore' in r && typeof r.awayScore === 'number' && Number.isFinite(r.awayScore) && r.awayScore >= 0
+          ? r.awayScore
+          : null;
+      if (homeScoreRaw !== null && awayScoreRaw !== null) {
+        directScore = isHome ? homeScoreRaw : awayScoreRaw;
+        directOppScore = isHome ? awayScoreRaw : homeScoreRaw;
       }
     }
 
-    const key = `${eventId}:${teamId}`;
+    const key = `${seasonTypeScopeKey(seasonYear, seasonType)}:${eventId}:${teamId}`;
     const existing = byEventAndTeam.get(key);
     if (!existing) {
       byEventAndTeam.set(key, {
@@ -221,6 +426,7 @@ export function buildTeamDefenseRegistry(
         timestampMs,
         gameDateUtc: r.gameDateUtc || new Date(timestampMs).toISOString(),
         seasonYear,
+        seasonType,
         teamId,
         oppTeamId,
         isHome,
@@ -230,25 +436,53 @@ export function buildTeamDefenseRegistry(
       });
     } else {
       existing.ptsSum += pts;
-      if (existing.directScore === null && directScore !== null) {
+      if (existing.isHome === null && isHome !== null) {
+        existing.isHome = isHome;
+      }
+      if (existing.directScore === null && directScore !== null && directOppScore !== null) {
         existing.directScore = directScore;
         existing.directOppScore = directOppScore;
       }
     }
   }
 
-  // Cross-reference opponents to determine pointsAllowed
+  // Cross-reference opponents within the SAME (seasonYear, seasonType, eventId).
+  // Never fabricate pointsAllowed from pointsScored or from league average fallback.
   const teamGamesList: TeamGameDefenseRecord[] = [];
-  for (const [key, item] of byEventAndTeam.entries()) {
-    const oppKey = `${item.eventId}:${item.oppTeamId}`;
+  let excludedMissingScoreCount = 0;
+
+  for (const item of byEventAndTeam.values()) {
+    const oppKey = `${seasonTypeScopeKey(item.seasonYear, item.seasonType)}:${item.eventId}:${item.oppTeamId}`;
     const oppItem = byEventAndTeam.get(oppKey);
 
-    const pointsScored = item.directScore !== null ? item.directScore : item.ptsSum;
-    let pointsAllowed = item.directOppScore !== null ? item.directOppScore : oppItem ? oppItem.ptsSum : null;
+    const hasDirectPair =
+      item.directScore !== null &&
+      item.directOppScore !== null &&
+      Number.isFinite(item.directScore) &&
+      Number.isFinite(item.directOppScore) &&
+      item.directScore >= 0 &&
+      item.directOppScore >= 0;
 
-    if (pointsAllowed === null || !Number.isFinite(pointsAllowed) || pointsAllowed < 0) {
-      // If opponent stats aren't present in records, default pointsAllowed to pointsScored (even game)
-      pointsAllowed = pointsScored > 0 ? pointsScored : DEFAULT_LEAGUE_AVG_FALLBACK;
+    let pointsScored: number | null = null;
+    let pointsAllowed: number | null = null;
+
+    if (hasDirectPair) {
+      pointsScored = item.directScore!;
+      pointsAllowed = item.directOppScore!;
+    } else if (oppItem && Number.isFinite(oppItem.ptsSum) && oppItem.ptsSum >= 0) {
+      pointsScored = item.ptsSum;
+      pointsAllowed = oppItem.ptsSum;
+    }
+
+    if (
+      pointsAllowed === null ||
+      pointsScored === null ||
+      !Number.isFinite(pointsAllowed) ||
+      pointsAllowed < 0 ||
+      item.isHome === null
+    ) {
+      excludedMissingScoreCount++;
+      continue;
     }
 
     teamGamesList.push(
@@ -257,6 +491,7 @@ export function buildTeamDefenseRegistry(
         timestampMs: item.timestampMs,
         gameDateUtc: item.gameDateUtc,
         seasonYear: item.seasonYear,
+        seasonType: item.seasonType,
         teamId: item.teamId,
         oppTeamId: item.oppTeamId,
         isHome: item.isHome,
@@ -266,51 +501,12 @@ export function buildTeamDefenseRegistry(
     );
   }
 
-  // Group by (seasonYear:teamId) and sort chronologically (oldest -> newest)
-  const teamMap = new Map<string, TeamGameDefenseRecord[]>();
-  const seasonMap = new Map<number, TeamGameDefenseRecord[]>();
-
-  for (const g of teamGamesList) {
-    const teamKey = `${g.seasonYear}:${g.teamId}`;
-    const list = teamMap.get(teamKey);
-    if (list) {
-      list.push(g);
-    } else {
-      teamMap.set(teamKey, [g]);
-    }
-
-    const sList = seasonMap.get(g.seasonYear);
-    if (sList) {
-      sList.push(g);
-    } else {
-      seasonMap.set(g.seasonYear, [g]);
-    }
-  }
-
-  const sortChronological = (a: TeamGameDefenseRecord, b: TeamGameDefenseRecord) =>
-    a.timestampMs - b.timestampMs || a.eventId.localeCompare(b.eventId);
-
-  const frozenTeamMap = new Map<string, readonly TeamGameDefenseRecord[]>();
-  for (const [key, list] of teamMap.entries()) {
-    list.sort(sortChronological);
-    frozenTeamMap.set(key, Object.freeze([...list]));
-  }
-
-  const frozenSeasonMap = new Map<number, readonly TeamGameDefenseRecord[]>();
-  for (const [year, list] of seasonMap.entries()) {
-    list.sort(sortChronological);
-    frozenSeasonMap.set(year, Object.freeze([...list]));
-  }
-
-  return Object.freeze({
-    teamGamesBySeasonAndTeam: frozenTeamMap,
-    allGamesBySeason: frozenSeasonMap,
-  });
+  return finalizeRegistry(teamGamesList, excludedMissingScoreCount, 'player_games');
 }
 
 /**
  * Estimates opponent defensive strength for a target matchup strictly using games completed
- * before targetTimestampMs.
+ * before targetTimestampMs within the SAME (seasonYear, seasonType) scope.
  */
 export function estimateOpponentDefense(
   registry: TeamDefenseRegistry,
@@ -318,29 +514,36 @@ export function estimateOpponentDefense(
   targetTimestampMs: number,
   seasonYear: number,
   options: {
+    seasonType?: number | null;
     window?: OpponentDefenseWindow;
     isPlayerHome?: boolean | null;
     minGamesThreshold?: number;
     shrinkagePriorGames?: number;
     venueShrinkagePriorGames?: number;
     minVenueGamesThreshold?: number;
+    minLeagueGamesThreshold?: number;
   } = {}
 ): OpponentDefenseEstimate {
   const window = options.window ?? 'std';
+  const seasonType = normalizeSeasonType(options.seasonType);
   const minGamesThreshold = options.minGamesThreshold ?? DEFAULT_MIN_OPP_GAMES_THRESHOLD;
   const shrinkagePriorGames = options.shrinkagePriorGames ?? DEFAULT_SHRINKAGE_PRIOR_GAMES;
   const venueShrinkagePriorGames = options.venueShrinkagePriorGames ?? DEFAULT_VENUE_SHRINKAGE_PRIOR_GAMES;
   const minVenueGamesThreshold = options.minVenueGamesThreshold ?? DEFAULT_MIN_VENUE_GAMES_THRESHOLD;
+  const minLeagueGamesThreshold = options.minLeagueGamesThreshold ?? DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD;
   const isPlayerHome = options.isPlayerHome ?? null;
 
   if (!oppTeamId || !oppTeamId.trim()) {
     return Object.freeze({
       oppTeamId: '',
       seasonYear,
+      seasonType,
       window,
       gamesSampled: 0,
       rawPapg: DEFAULT_LEAGUE_AVG_FALLBACK,
       leagueAvgPapg: DEFAULT_LEAGUE_AVG_FALLBACK,
+      leagueGamesSampled: 0,
+      leagueAvgUsedFallback: true,
       shrunkPapg: DEFAULT_LEAGUE_AVG_FALLBACK,
       relativeDefensiveFactor: 1.0,
       venueGamesSampled: 0,
@@ -354,8 +557,9 @@ export function estimateOpponentDefense(
     });
   }
 
-  // Calculate league average season-to-date strictly before targetTimestampMs
-  const allSeasonGames = registry.allGamesBySeason.get(seasonYear) ?? [];
+  // Calculate league average strictly within (seasonYear, seasonType) and before targetTimestampMs
+  const scopeKey = seasonTypeScopeKey(seasonYear, seasonType);
+  const allSeasonGames = registry.allGamesBySeasonType.get(scopeKey) ?? [];
   let leaguePtsAllowedSum = 0;
   let leagueGamesCount = 0;
   for (let i = 0; i < allSeasonGames.length; i++) {
@@ -366,14 +570,14 @@ export function estimateOpponentDefense(
     }
   }
 
-  const leagueAvgPapg =
-    leagueGamesCount >= 10
-      ? leaguePtsAllowedSum / leagueGamesCount
-      : DEFAULT_LEAGUE_AVG_FALLBACK;
+  const leagueAvgUsedFallback = leagueGamesCount < minLeagueGamesThreshold;
+  const leagueAvgPapg = leagueAvgUsedFallback
+    ? DEFAULT_LEAGUE_AVG_FALLBACK
+    : leaguePtsAllowedSum / leagueGamesCount;
 
-  // Retrieve prior completed games for opponent team strictly before targetTimestampMs
-  const teamKey = `${seasonYear}:${oppTeamId.trim()}`;
-  const oppGames = registry.teamGamesBySeasonAndTeam.get(teamKey) ?? [];
+  // Retrieve prior completed games for opponent strictly within (seasonYear, seasonType)
+  const teamKey = teamSeasonTypeKey(seasonYear, seasonType, oppTeamId);
+  const oppGames = registry.teamGamesBySeasonTypeAndTeam.get(teamKey) ?? [];
   const priorOppGames: TeamGameDefenseRecord[] = [];
   for (let i = 0; i < oppGames.length; i++) {
     const g = oppGames[i];
@@ -383,18 +587,26 @@ export function estimateOpponentDefense(
   }
 
   const notes: string[] = [];
+  if (leagueAvgUsedFallback) {
+    notes.push(
+      `League average fallback (${DEFAULT_LEAGUE_AVG_FALLBACK.toFixed(1)}) used because only ${leagueGamesCount} prior team-game(s) exist for season ${seasonYear} type ${seasonType ?? 'null'} (< ${minLeagueGamesThreshold} minimum).`
+    );
+  }
 
   if (priorOppGames.length < minGamesThreshold) {
     notes.push(
-      `Insufficient prior games for opponent ${oppTeamId} (${priorOppGames.length} < ${minGamesThreshold}); shrunk to league average (${leagueAvgPapg.toFixed(1)}).`
+      `Insufficient prior games for opponent ${oppTeamId} (${priorOppGames.length} < ${minGamesThreshold}); no defensive adjustment applied (league benchmark=${leagueAvgPapg.toFixed(1)}${leagueAvgUsedFallback ? ' fallback' : ''}).`
     );
     return Object.freeze({
       oppTeamId: oppTeamId.trim(),
       seasonYear,
+      seasonType,
       window,
       gamesSampled: priorOppGames.length,
       rawPapg: leagueAvgPapg,
       leagueAvgPapg,
+      leagueGamesSampled: leagueGamesCount,
+      leagueAvgUsedFallback,
       shrunkPapg: leagueAvgPapg,
       relativeDefensiveFactor: 1.0,
       venueGamesSampled: 0,
@@ -403,12 +615,12 @@ export function estimateOpponentDefense(
       venueRelativeFactor: null,
       effectiveRdf: 1.0,
       usedFallback: true,
-      status: 'insufficient_sample',
+      status: priorOppGames.length === 0 ? 'unavailable' : 'insufficient_sample',
       notes: Object.freeze(notes),
     });
   }
 
-  // Slice window (STD = all, last5 = last 5, last10 = last 10, last20 = last 20)
+  // Slice window (STD = all prior games, last5/last10/last20 = trailing N prior games)
   let windowGames: TeamGameDefenseRecord[];
   if (window === 'std') {
     windowGames = priorOppGames;
@@ -430,7 +642,7 @@ export function estimateOpponentDefense(
     (windowGames.length + shrinkagePriorGames);
   const relativeDefensiveFactor = shrunkPapg / leagueAvgPapg;
 
-  // Venue-specific calculations:
+  // Venue-specific calculations STRICTLY scoped to `windowGames` (NOT full-season priorOppGames):
   // Target player isHome === true => Opponent is AWAY (opp.isHome === false)
   // Target player isHome === false => Opponent is HOME (opp.isHome === true)
   let venueGamesSampled = 0;
@@ -441,7 +653,7 @@ export function estimateOpponentDefense(
 
   if (isPlayerHome !== null && typeof isPlayerHome === 'boolean') {
     const oppExpectedHome = !isPlayerHome;
-    const venueGames = priorOppGames.filter((g) => g.isHome === oppExpectedHome);
+    const venueGames = windowGames.filter((g) => g.isHome === oppExpectedHome);
     venueGamesSampled = venueGames.length;
 
     if (venueGamesSampled >= minVenueGamesThreshold) {
@@ -450,33 +662,36 @@ export function estimateOpponentDefense(
         vSum += venueGames[i].pointsAllowed;
       }
       venueRawPapg = vSum / venueGamesSampled;
-      // Shrink venue average towards overall opponent shrunkPapg
+      // Shrink venue average towards overall window shrunkPapg
       venueShrunkPapg =
         (venueGamesSampled * venueRawPapg + venueShrinkagePriorGames * shrunkPapg) /
         (venueGamesSampled + venueShrinkagePriorGames);
       venueRelativeFactor = venueShrunkPapg / leagueAvgPapg;
       effectiveRdf = venueRelativeFactor;
       notes.push(
-        `Applied venue-specific defense (${oppExpectedHome ? 'home' : 'road'}, N=${venueGamesSampled}, raw=${venueRawPapg.toFixed(1)}, shrunk=${venueShrunkPapg.toFixed(1)}).`
+        `Applied venue-specific defense within ${window} window (${oppExpectedHome ? 'home' : 'road'}, N=${venueGamesSampled}, raw=${venueRawPapg.toFixed(1)}, shrunk=${venueShrunkPapg.toFixed(1)}).`
       );
     } else {
       notes.push(
-        `Venue sample too small (${venueGamesSampled} < ${minVenueGamesThreshold}); using overall defense.`
+        `Venue sample within ${window} window too small (${venueGamesSampled} < ${minVenueGamesThreshold}); using overall ${window} defense.`
       );
     }
   }
 
   notes.push(
-    `Opponent ${oppTeamId} defense (${window}, N=${windowGames.length}): rawPAPG=${rawPapg.toFixed(1)}, leagueAvg=${leagueAvgPapg.toFixed(1)}, shrunkPAPG=${shrunkPapg.toFixed(1)}, effectiveRDF=${effectiveRdf.toFixed(4)}.`
+    `Opponent ${oppTeamId} defense (season=${seasonYear}, type=${seasonType ?? 'null'}, window=${window}, N=${windowGames.length}): rawPAPG=${rawPapg.toFixed(1)}, leagueAvg=${leagueAvgPapg.toFixed(1)}${leagueAvgUsedFallback ? ' (fallback)' : ''}, shrunkPAPG=${shrunkPapg.toFixed(1)}, effectiveRDF=${effectiveRdf.toFixed(4)}.`
   );
 
   return Object.freeze({
     oppTeamId: oppTeamId.trim(),
     seasonYear,
+    seasonType,
     window,
     gamesSampled: windowGames.length,
     rawPapg,
     leagueAvgPapg,
+    leagueGamesSampled: leagueGamesCount,
+    leagueAvgUsedFallback,
     shrunkPapg,
     relativeDefensiveFactor,
     venueGamesSampled,
@@ -484,41 +699,48 @@ export function estimateOpponentDefense(
     venueShrunkPapg,
     venueRelativeFactor,
     effectiveRdf,
-    usedFallback: false,
+    usedFallback: leagueAvgUsedFallback,
     status: 'applied',
     notes: Object.freeze(notes),
   });
 }
 
 /**
- * Builds full OpponentDefenseContext for a target game containing all windows.
+ * Builds full OpponentDefenseContext for a target game containing all windows,
+ * strictly isolated to (seasonYear, seasonType).
  */
 export function buildOpponentDefenseContext(
   registry: TeamDefenseRegistry,
   oppTeamId: string | null | undefined,
   targetTimestampMs: number,
   seasonYear: number,
-  isPlayerHome: boolean | null
+  isPlayerHome: boolean | null,
+  seasonType: number | null = null
 ): OpponentDefenseContext {
+  const normalizedSeasonType = normalizeSeasonType(seasonType);
   const std = estimateOpponentDefense(registry, oppTeamId, targetTimestampMs, seasonYear, {
+    seasonType: normalizedSeasonType,
     window: 'std',
     isPlayerHome,
   });
   const last5 = estimateOpponentDefense(registry, oppTeamId, targetTimestampMs, seasonYear, {
+    seasonType: normalizedSeasonType,
     window: 'last5',
     isPlayerHome,
   });
   const last10 = estimateOpponentDefense(registry, oppTeamId, targetTimestampMs, seasonYear, {
+    seasonType: normalizedSeasonType,
     window: 'last10',
     isPlayerHome,
   });
   const last20 = estimateOpponentDefense(registry, oppTeamId, targetTimestampMs, seasonYear, {
+    seasonType: normalizedSeasonType,
     window: 'last20',
     isPlayerHome,
   });
 
-  const teamKey = oppTeamId ? `${seasonYear}:${oppTeamId.trim()}` : '';
-  const oppGames = oppTeamId ? registry.teamGamesBySeasonAndTeam.get(teamKey) ?? [] : [];
+  const teamKey = oppTeamId ? teamSeasonTypeKey(seasonYear, normalizedSeasonType, oppTeamId) : '';
+  const oppGames = oppTeamId ? registry.teamGamesBySeasonTypeAndTeam.get(teamKey) ?? [] : [];
   let count = 0;
   for (let i = 0; i < oppGames.length; i++) {
     if (oppGames[i].timestampMs < targetTimestampMs) count++;
@@ -528,12 +750,14 @@ export function buildOpponentDefenseContext(
     oppTeamId: oppTeamId ? oppTeamId.trim() : '',
     targetTimestampMs,
     seasonYear,
+    seasonType: normalizedSeasonType,
     isPlayerHome,
     seasonToDate: std,
     last5,
     last10,
     last20,
     leagueAvgSeasonToDate: std.leagueAvgPapg,
+    leagueAvgUsedFallback: std.leagueAvgUsedFallback,
     priorTeamGamesCount: count,
   });
 }

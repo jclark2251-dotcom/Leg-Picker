@@ -10,9 +10,12 @@ import type {
 import {
   HISTORICAL_PLAYER_GAMES_COUNT_SQL,
   HISTORICAL_PLAYER_GAMES_PAGE_SQL,
+  HISTORICAL_TEAM_GAMES_COUNT_SQL,
+  HISTORICAL_TEAM_GAMES_PAGE_SQL,
   ModelLabDataLimitError,
   evaluateHistoricalModelsFromDb,
   fetchHistoricalPlayerGamesReadOnly,
+  fetchHistoricalTeamGamesReadOnly,
   handleModelLabApiRequest,
   mapHistoricalRowToInput,
 } from '../worker/modelLab';
@@ -245,7 +248,12 @@ async function runTest(name: string, fn: () => Promise<void> | void): Promise<vo
 async function main(): Promise<void> {
   // 1. Static SQL read-only verification
   await runTest('SQL query constants are strictly parameterized SELECT queries', () => {
-    for (const sql of [HISTORICAL_PLAYER_GAMES_COUNT_SQL, HISTORICAL_PLAYER_GAMES_PAGE_SQL]) {
+    for (const sql of [
+      HISTORICAL_PLAYER_GAMES_COUNT_SQL,
+      HISTORICAL_PLAYER_GAMES_PAGE_SQL,
+      HISTORICAL_TEAM_GAMES_COUNT_SQL,
+      HISTORICAL_TEAM_GAMES_PAGE_SQL,
+    ]) {
       assert.ok(/^SELECT\b/i.test(sql.trim()));
       assert.ok(!WRITE_SQL_RE.test(sql));
       assert.ok(sql.includes('?1'));
@@ -253,6 +261,7 @@ async function main(): Promise<void> {
     assert.ok(HISTORICAL_PLAYER_GAMES_PAGE_SQL.includes('hist_player_game_stats'));
     assert.ok(HISTORICAL_PLAYER_GAMES_PAGE_SQL.includes('hist_games'));
     assert.ok(HISTORICAL_PLAYER_GAMES_PAGE_SQL.includes('hist_players'));
+    assert.ok(HISTORICAL_TEAM_GAMES_PAGE_SQL.includes('hist_games'));
   });
 
   // 2. Historical row mapping (strict null preservation, no zero coercion)
@@ -871,6 +880,129 @@ async function main(): Promise<void> {
       assert.equal(seasonAvgModel.baselineDelta?.isBaseline, true);
       assert.ok(Math.abs((stdCheckModel.commonSample.mae ?? 0) - (seasonAvgModel.commonSample.mae ?? 0)) <= 1e-9);
       assert.ok(Math.abs((stdCheckModel.baselineDelta?.maeDelta ?? 99)) <= 1e-9);
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  // 9. Stage 6 player-filtered DB evaluation uses full-league hist_games scores
+  await runTest('player-filtered evaluation loads full-league hist_games scores instead of biased player rows', async () => {
+    const { db, rawDb } = await createRealSchemaReadOnlyHistoryD1();
+    try {
+      rawDb
+        .prepare(`INSERT INTO hist_teams (team_id, abbr, display_name, slug, updated_at) VALUES (?, ?, ?, ?, ?)`)
+        .run('99', 'OTH', 'Other Team', 'other-team', 1700000000000);
+      seedPlayer(rawDb, '707', 'Filtered Player');
+
+      // Seed 10 league-wide games where BOS (team 2) allows 128 pts/game (weak defense) — no player stats for player 707!
+      for (let i = 1; i <= 10; i++) {
+        const eid = `lg_${i}`;
+        const dateUtc = `2025-01-${String(i).padStart(2, '0')}T00:00:00Z`;
+        rawDb
+          .prepare(
+            `INSERT INTO hist_games (
+              event_id, game_date_utc, game_day_us, season_year, season_type,
+              home_team_id, away_team_id, home_score, away_score, margin, winner_team_id,
+              status_name, status_state, completed, collected_at, updated_at
+            ) VALUES (?, ?, ?, 2025, 2, '2', '99', 100, 128, 28, '99', 'STATUS_FINAL', 'post', 1, 1700000000000, 1700000000000)`
+          )
+          .run(eid, dateUtc, dateUtc.slice(0, 10));
+      }
+
+      // Seed 6 player 707 games vs team 2 starting AFTER those 10 league games, with tight 98-98 scores
+      for (let i = 1; i <= 6; i++) {
+        const eid = `pf_${i}`;
+        const dateUtc = `2025-01-${String(12 + i).padStart(2, '0')}T00:00:00Z`;
+        rawDb
+          .prepare(
+            `INSERT INTO hist_games (
+              event_id, game_date_utc, game_day_us, season_year, season_type,
+              home_team_id, away_team_id, home_score, away_score, margin, winner_team_id,
+              status_name, status_state, completed, collected_at, updated_at
+            ) VALUES (?, ?, ?, 2025, 2, '13', '2', 98, 98, 0, NULL, 'STATUS_FINAL', 'post', 1, 1700000000000, 1700000000000)`
+          )
+          .run(eid, dateUtc, dateUtc.slice(0, 10));
+        seedPlayerStat(rawDb, {
+          eventId: eid,
+          playerId: '707',
+          dateUtc,
+          seasonYear: 2025,
+          seasonType: 2,
+          pts: 20,
+          min: 30,
+        });
+      }
+
+      const teamGames = await fetchHistoricalTeamGamesReadOnly(db, { seasonYear: 2025, seasonType: 2 });
+      assert.equal(teamGames.retrievedRecords, 16);
+
+      const evaluation = await evaluateHistoricalModelsFromDb(db, {
+        seasonYear: 2025,
+        seasonType: 2,
+        playerId: '707',
+        minPriorGames: 5,
+        includeRawPredictions: true,
+      });
+
+      assert.equal(evaluation.opponentDefenseSource, 'hist_games');
+      const oppPred = evaluation.bySeasonType.regular!.commonPredictionsByModel!['claude_exp_opp_std'][0];
+      const oppAdj = oppPred.adjustments?.find((a) => a.id === 'opponent_defense');
+      assert.ok(oppAdj);
+      assert.equal(oppAdj.applied, true);
+      // Must reflect full-league hist_games (10 games allowing 128 + 5 allowing 98 => shrunk PAPG=114.3, league=108.7),
+      // NOT just player 707's 5 prior rows (which would yield PAPG=98.0 and league=98.0).
+      assert.ok(
+        oppAdj.note.includes('PAPG=114.3') && oppAdj.note.includes('league=108.7'),
+        `Expected full-league PAPG=114.3 and league=108.7 in opponent defense note, got: ${oppAdj.note}`
+      );
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  // 10. Stage 6 player-filtered DB evaluation marks opp-defense unavailable when hist_games lacks valid scores
+  await runTest('player-filtered evaluation reports opponent defense unavailable when hist_games has no valid scores', async () => {
+    const { db, rawDb } = await createRealSchemaReadOnlyHistoryD1();
+    try {
+      seedPlayer(rawDb, '808', 'No Scores Player');
+      for (let i = 1; i <= 6; i++) {
+        const eid = `ns_${i}`;
+        const dateUtc = `2025-02-0${i}T00:00:00Z`;
+        rawDb
+          .prepare(
+            `INSERT INTO hist_games (
+              event_id, game_date_utc, game_day_us, season_year, season_type,
+              home_team_id, away_team_id, home_score, away_score, margin, winner_team_id,
+              status_name, status_state, completed, collected_at, updated_at
+            ) VALUES (?, ?, ?, 2025, 2, '13', '2', NULL, NULL, NULL, NULL, 'STATUS_FINAL', 'post', 1, 1700000000000, 1700000000000)`
+          )
+          .run(eid, dateUtc, dateUtc.slice(0, 10));
+        seedPlayerStat(rawDb, {
+          eventId: eid,
+          playerId: '808',
+          dateUtc,
+          seasonYear: 2025,
+          seasonType: 2,
+          pts: 22,
+          min: 30,
+        });
+      }
+
+      const evaluation = await evaluateHistoricalModelsFromDb(db, {
+        seasonYear: 2025,
+        seasonType: 2,
+        playerId: '808',
+        minPriorGames: 5,
+        includeRawPredictions: true,
+      });
+
+      assert.equal(evaluation.opponentDefenseSource, 'unavailable');
+      const oppPred = evaluation.bySeasonType.regular!.commonPredictionsByModel!['claude_exp_opp_std'][0];
+      assert.equal(oppPred.predictedPoints, 22);
+      const oppAdj = oppPred.adjustments?.find((a) => a.id === 'opponent_defense');
+      assert.ok(oppAdj);
+      assert.equal(oppAdj.applied, false);
+      assert.equal(oppAdj.status, 'unavailable');
     } finally {
       rawDb.close();
     }

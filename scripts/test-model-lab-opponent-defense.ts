@@ -14,11 +14,13 @@ import {
 import {
   DEFAULT_DEFENSE_DAMPING_BETA,
   DEFAULT_LEAGUE_AVG_FALLBACK,
+  DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD,
   DEFAULT_MIN_OPP_GAMES_THRESHOLD,
   DEFAULT_SHRINKAGE_PRIOR_GAMES,
   OPPONENT_DEFENSE_MODEL_IDS,
   buildOpponentDefenseContext,
   buildTeamDefenseRegistry,
+  buildTeamDefenseRegistryFromGames,
   computeDampedOpponentProjection,
   createAllOpponentDefenseModels,
   createCombinedMinutesOpponentL10Model,
@@ -29,6 +31,7 @@ import {
   createOpponentDefenseStdFullModel,
   createOpponentDefenseStdModel,
   estimateOpponentDefense,
+  type HistoricalTeamGameScoreInput,
 } from '../src/lib/modelLabOpponentDefense';
 
 const EPS = 1e-9;
@@ -151,7 +154,7 @@ runTest('buildTeamDefenseRegistry aggregates team scores and allowed points corr
   ];
 
   const registry = buildTeamDefenseRegistry(games);
-  const lalGames = registry.teamGamesBySeasonAndTeam.get('2026:13');
+  const lalGames = registry.teamGamesBySeasonTypeAndTeam.get('2026:2:13');
   assert.ok(lalGames);
   assert.equal(lalGames.length, 2);
 
@@ -161,7 +164,7 @@ runTest('buildTeamDefenseRegistry aggregates team scores and allowed points corr
   assert.equal(lalGames[0].pointsAllowed, 100);
 
   // Game 1 for BOS: scored 100, allowed 110
-  const bosGames = registry.teamGamesBySeasonAndTeam.get('2026:2');
+  const bosGames = registry.teamGamesBySeasonTypeAndTeam.get('2026:2:2');
   assert.ok(bosGames);
   assert.equal(bosGames.length, 1);
   assert.equal(bosGames[0].pointsScored, 100);
@@ -321,15 +324,25 @@ runTest('Future games never leak into past predictions (Zero Future Leakage)', (
 // ============================================================================
 
 runTest('Small-sample opponent history (< 3 games) gracefully falls back to unadjusted projection', () => {
-  // Opponent '2' has only 1 prior game
-  const games: HistoricalPlayerGameInput[] = [];
+  // Opponent '999' has only 1 prior game (< 3 threshold)
+  const games: HistoricalPlayerGameInput[] = [
+    makePlayerGame(0, {
+      playerId: 'other_opp999',
+      eventId: 'opp999_g_0',
+      teamId: '999',
+      oppTeamId: '10',
+      pts: 18,
+      teamScore: 102,
+      oppScore: 108,
+    }),
+  ];
   for (let i = 0; i < 6; i++) {
     games.push(
       makePlayerGame(i, {
         playerId: 'p1',
         eventId: `p1_g_${i}`,
         teamId: '13',
-        oppTeamId: i === 5 ? '999' : '10', // target game against unknown/new opponent 999
+        oppTeamId: i === 5 ? '999' : '10', // target game against small-sample opponent 999
         pts: 20,
         teamScore: 100,
         oppScore: 100,
@@ -339,7 +352,8 @@ runTest('Small-sample opponent history (< 3 games) gracefully falls back to unad
 
   const model = createOpponentDefenseStdModel();
   const report = evaluateModels(games, [model], { minPriorGames: 5 });
-  const pred = report.commonPredictionsByModel['claude_exp_opp_std'][0];
+  const pred = report.commonPredictionsByModel['claude_exp_opp_std'].find((p) => p.eventId === 'p1_g_5')!;
+  assert.ok(pred);
 
   assert.equal(pred.predictedPoints, 20); // exactly base projection
   const adj = pred.adjustments?.find((a) => a.id === 'opponent_defense');
@@ -414,6 +428,7 @@ runTest('Venue-specific defense applies when opponent has sufficient venue sampl
 
   // Case A: Target player is AWAY (isPlayerHome = false) => Opponent '2' is HOME (opp isHome = true)
   const estHome = estimateOpponentDefense(registry, '2', targetTs, 2026, {
+    seasonType: 2,
     window: 'std',
     isPlayerHome: false,
   });
@@ -422,6 +437,7 @@ runTest('Venue-specific defense applies when opponent has sufficient venue sampl
 
   // Case B: Target player is HOME (isPlayerHome = true) => Opponent '2' is AWAY (opp isHome = false)
   const estRoad = estimateOpponentDefense(registry, '2', targetTs, 2026, {
+    seasonType: 2,
     window: 'std',
     isPlayerHome: true,
   });
@@ -640,6 +656,387 @@ runTest('All 17 models share identical common target games and reconcile scoring
 
     const keys = report.commonPredictionsByModel[mReport.modelId].map((p) => p.targetKey).sort();
     assert.deepEqual(keys, report.commonTargetKeys);
+  }
+});
+
+// ============================================================================
+// 10. Stage 6 Correction Regression Tests
+// ============================================================================
+
+runTest('Independent season datasets produce genuinely distinct per-season metrics', () => {
+  const models = [
+    ...createDefaultModels(),
+    ...createAllExpectedMinutesModels(),
+    ...createAllOpponentDefenseModels(),
+  ];
+
+  const makeSeason = (seasonYear: number, basePts: number, spread: number) => {
+    const out: HistoricalPlayerGameInput[] = [];
+    for (let i = 0; i < 12; i++) {
+      out.push(
+        makePlayerGame(i, {
+          playerId: 'p_multi',
+          eventId: `ms_${seasonYear}_${i}`,
+          seasonYear,
+          seasonType: 2,
+          gameTimestampMs: Date.UTC(seasonYear - 1, 9, 25 + i * 2, 23, 0, 0),
+          min: 28 + (i % 5),
+          pts: basePts + (i % 2 === 0 ? spread : -spread),
+          teamScore: 100 + seasonYear % 10 + i,
+          oppScore: 105 + (i % 4) * spread,
+        })
+      );
+    }
+    return out;
+  };
+
+  const r2025 = evaluateModels(makeSeason(2025, 14, 1), models, { minPriorGames: 5 });
+  const r2026 = evaluateModels(makeSeason(2026, 22, 4), models, { minPriorGames: 5 });
+  const r2027 = evaluateModels(makeSeason(2027, 30, 8), models, { minPriorGames: 5 });
+
+  const mae2025 = r2025.models.find((m) => m.modelId === BENCHMARK_MODEL_ID)!.commonSample.mae!;
+  const mae2026 = r2026.models.find((m) => m.modelId === BENCHMARK_MODEL_ID)!.commonSample.mae!;
+  const mae2027 = r2027.models.find((m) => m.modelId === BENCHMARK_MODEL_ID)!.commonSample.mae!;
+
+  assert.notEqual(mae2025, mae2026);
+  assert.notEqual(mae2026, mae2027);
+  assert.ok(mae2025 < mae2026 && mae2026 < mae2027);
+});
+
+runTest('seasonType isolation keeps Regular (2), Playoffs (3), and Play-In (5) separate in defense registry', () => {
+  const baseMs = Date.UTC(2025, 9, 20, 23, 0, 0);
+  const teamGames: HistoricalTeamGameScoreInput[] = [];
+
+  // Regular season (2): opp '2' allows 95 pts (elite)
+  for (let i = 0; i < 6; i++) {
+    teamGames.push({
+      eventId: `reg_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 110,
+      awayScore: 95,
+      completed: true,
+    });
+  }
+  // Playoffs (3): opp '2' allows 130 pts (porous)
+  for (let i = 0; i < 6; i++) {
+    teamGames.push({
+      eventId: `po_${i}`,
+      gameDateUtc: new Date(baseMs + (20 + i) * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + (20 + i) * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 3,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 100,
+      awayScore: 130,
+      completed: true,
+    });
+  }
+  // Play-In (5): only 1 game (should NOT inherit Regular or Playoffs)
+  teamGames.push({
+    eventId: 'pi_0',
+    gameDateUtc: new Date(baseMs + 40 * 86_400_000).toISOString(),
+    gameTimestampMs: baseMs + 40 * 86_400_000,
+    seasonYear: 2026,
+    seasonType: 5,
+    homeTeamId: '2',
+    awayTeamId: '13',
+    homeScore: 105,
+    awayScore: 108,
+    completed: true,
+  });
+
+  const registry = buildTeamDefenseRegistryFromGames(teamGames);
+  const targetTs = baseMs + 50 * 86_400_000;
+
+  const estReg = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 2, window: 'std' });
+  const estPo = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 3, window: 'std' });
+  const estPi = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 5, window: 'std' });
+
+  approxEqual(estReg.rawPapg, 95);
+  assert.equal(estReg.gamesSampled, 6);
+  approxEqual(estPo.rawPapg, 130);
+  assert.equal(estPo.gamesSampled, 6);
+  assert.equal(estPi.gamesSampled, 1);
+  assert.equal(estPi.status, 'insufficient_sample');
+  assert.equal(estPi.effectiveRdf, 1.0);
+});
+
+runTest('Missing opponent scores are excluded without fabricating pointsAllowed = pointsScored', () => {
+  const games: HistoricalPlayerGameInput[] = [
+    // Only one team present, no teamScore/oppScore/homeScore/awayScore -> must be excluded
+    makePlayerGame(0, { eventId: 'missing_1', teamId: '13', oppTeamId: '2', pts: 28, min: 34 }),
+    makePlayerGame(1, { eventId: 'missing_2', teamId: '13', oppTeamId: '2', pts: 24, min: 32 }),
+    // Valid explicit score pair -> must be included
+    makePlayerGame(2, {
+      eventId: 'valid_1',
+      teamId: '13',
+      oppTeamId: '2',
+      pts: 25,
+      teamScore: 112,
+      oppScore: 104,
+    }),
+  ];
+
+  const registry = buildTeamDefenseRegistry(games);
+  assert.equal(registry.excludedMissingScoreCount, 2);
+  const lalGames = registry.teamGamesBySeasonTypeAndTeam.get('2026:2:13');
+  assert.ok(lalGames);
+  assert.equal(lalGames.length, 1);
+  assert.equal(lalGames[0].eventId, 'valid_1');
+  assert.equal(lalGames[0].pointsScored, 112);
+  assert.equal(lalGames[0].pointsAllowed, 104);
+});
+
+runTest('venueGames strictly respects trailing last5, last10, and last20 windows', () => {
+  const baseMs = Date.UTC(2025, 9, 20, 23, 0, 0);
+  const teamGames: HistoricalTeamGameScoreInput[] = [];
+
+  // Games 0..9: Opponent '2' at HOME allows 180 pts (extreme old blowouts outside last5/last10)
+  for (let i = 0; i < 10; i++) {
+    teamGames.push({
+      eventId: `old_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 100,
+      awayScore: 180,
+      completed: true,
+    });
+  }
+
+  // Games 10..29 (20 recent games): Opponent '2' at HOME allows 100 pts (elite)
+  for (let i = 10; i < 30; i++) {
+    teamGames.push({
+      eventId: `recent_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 110,
+      awayScore: 100,
+      completed: true,
+    });
+  }
+
+  const registry = buildTeamDefenseRegistryFromGames(teamGames);
+  const targetTs = baseMs + 35 * 86_400_000;
+
+  // Player is away -> opponent '2' is home
+  const estL5 = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 2, window: 'last5', isPlayerHome: false });
+  const estL10 = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 2, window: 'last10', isPlayerHome: false });
+  const estL20 = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 2, window: 'last20', isPlayerHome: false });
+  const estStd = estimateOpponentDefense(registry, '2', targetTs, 2026, { seasonType: 2, window: 'std', isPlayerHome: false });
+
+  assert.equal(estL5.venueGamesSampled, 5);
+  approxEqual(estL5.venueRawPapg, 100);
+  assert.equal(estL10.venueGamesSampled, 10);
+  approxEqual(estL10.venueRawPapg, 100);
+  assert.equal(estL20.venueGamesSampled, 20);
+  approxEqual(estL20.venueRawPapg, 100);
+  // Full-season std still includes the 10 old 180-pt games
+  assert.equal(estStd.venueGamesSampled, 30);
+  assert.ok((estStd.venueRawPapg ?? 0) > 120);
+});
+
+runTest('leagueAvgUsedFallback flags small league samples and clears at >= threshold', () => {
+  const baseMs = Date.UTC(2025, 9, 20, 23, 0, 0);
+  const fewGames: HistoricalTeamGameScoreInput[] = [];
+  for (let i = 0; i < 4; i++) {
+    // 4 games => 8 team-game entries (< DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD = 10)
+    fewGames.push({
+      eventId: `few_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 100,
+      awayScore: 100,
+      completed: true,
+    });
+  }
+  const smallReg = buildTeamDefenseRegistryFromGames(fewGames);
+  const estSmall = estimateOpponentDefense(smallReg, '2', baseMs + 10 * 86_400_000, 2026, {
+    seasonType: 2,
+    window: 'std',
+  });
+  assert.equal(estSmall.leagueAvgUsedFallback, true);
+  assert.equal(estSmall.leagueAvgPapg, DEFAULT_LEAGUE_AVG_FALLBACK);
+  assert.ok(estSmall.leagueGamesSampled < DEFAULT_MIN_LEAGUE_GAMES_THRESHOLD);
+  assert.ok(estSmall.notes.some((n) => n.toLowerCase().includes('fallback')));
+
+  const enoughGames: HistoricalTeamGameScoreInput[] = [...fewGames];
+  for (let i = 4; i < 8; i++) {
+    // 8 games => 16 team-game entries (>= 10)
+    enoughGames.push({
+      eventId: `enough_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '13',
+      homeScore: 104,
+      awayScore: 104,
+      completed: true,
+    });
+  }
+  const bigReg = buildTeamDefenseRegistryFromGames(enoughGames);
+  const estBig = estimateOpponentDefense(bigReg, '2', baseMs + 10 * 86_400_000, 2026, {
+    seasonType: 2,
+    window: 'std',
+  });
+  assert.equal(estBig.leagueAvgUsedFallback, false);
+  assert.equal(estBig.leagueGamesSampled, 16);
+  approxEqual(estBig.leagueAvgPapg, 102);
+});
+
+runTest('Separate teamDefenseRegistry supplies defense without adding feeder rows to common sample', () => {
+  const baseMs = Date.UTC(2025, 9, 20, 23, 0, 0);
+  const teamGames: HistoricalTeamGameScoreInput[] = [];
+  for (let i = 0; i < 10; i++) {
+    teamGames.push({
+      eventId: `tg_${i}`,
+      gameDateUtc: new Date(baseMs + i * 86_400_000).toISOString(),
+      gameTimestampMs: baseMs + i * 86_400_000,
+      seasonYear: 2026,
+      seasonType: 2,
+      homeTeamId: '2',
+      awayTeamId: '99',
+      homeScore: 105,
+      awayScore: 122,
+      completed: true,
+    });
+  }
+  const registry = buildTeamDefenseRegistryFromGames(teamGames);
+
+  const playerGames: HistoricalPlayerGameInput[] = [];
+  for (let i = 0; i < 8; i++) {
+    playerGames.push(
+      makePlayerGame(i, {
+        playerId: 'only_real_player',
+        eventId: `real_g_${i}`,
+        gameTimestampMs: baseMs + (12 + i) * 86_400_000,
+        teamId: '13',
+        oppTeamId: '2',
+        isHome: true,
+        pts: 20,
+      })
+    );
+  }
+
+  const report = evaluateModels(playerGames, [createSeasonAverageModel(), createOpponentDefenseStdModel()], {
+    minPriorGames: 5,
+    teamDefenseRegistry: registry,
+  });
+
+  // 8 player games - 5 skipped = 3 common targets, ZERO feeder rows
+  assert.equal(report.commonTargetKeys.length, 3);
+  for (const key of report.commonTargetKeys) {
+    assert.ok(key.startsWith('only_real_player|'), `Unexpected key in common sample: ${key}`);
+  }
+  const oppPred = report.commonPredictionsByModel['claude_exp_opp_std'][0];
+  assert.equal(oppPred.adjustments?.find((a) => a.id === 'opponent_defense')?.applied, true);
+});
+
+runTest('TargetGameFeatures omits target-game final scores (teamScore/oppScore/homeScore/awayScore)', () => {
+  const seenKeys: string[] = [];
+  const spyModel = {
+    id: 'spy_target_features',
+    name: 'Spy Model',
+    version: '1.0.0',
+    description: 'Inspects frozen targetGame keys',
+    configHash: 'sha256:spy',
+    predict(ctx: Parameters<ReturnType<typeof createSeasonAverageModel>['predict']>[0]) {
+      seenKeys.push(...Object.keys(ctx.targetGame));
+      return { predictedPoints: 20, baseProjection: 20, priorGamesUsed: ctx.priorGames.length, seasonPriorGamesUsed: ctx.seasonPriorGames.length };
+    },
+  };
+
+  const games: HistoricalPlayerGameInput[] = [];
+  for (let i = 0; i < 6; i++) {
+    games.push(
+      makePlayerGame(i, {
+        playerId: 'p_spy',
+        eventId: `spy_${i}`,
+        pts: 20,
+        teamScore: 111,
+        oppScore: 109,
+        homeScore: 111,
+        awayScore: 109,
+      })
+    );
+  }
+  evaluateModels(games, [spyModel], { minPriorGames: 5 });
+
+  assert.ok(seenKeys.length > 0);
+  for (const forbidden of ['teamScore', 'oppScore', 'homeScore', 'awayScore', 'pts', 'min']) {
+    assert.equal(
+      seenKeys.includes(forbidden),
+      false,
+      `Forbidden target-game field "${forbidden}" leaked onto TargetGameFeatures`
+    );
+  }
+});
+
+runTest('Passing teamDefenseRegistry: null cleanly marks all 6 opp-defense models unavailable while keeping Stage 5 unchanged', () => {
+  const games: HistoricalPlayerGameInput[] = [];
+  for (let i = 0; i < 10; i++) {
+    games.push(
+      makePlayerGame(i, {
+        playerId: 'p_null_reg',
+        eventId: `null_reg_${i}`,
+        teamId: '13',
+        oppTeamId: '2',
+        pts: 18 + (i % 6),
+        min: 30,
+        teamScore: 105,
+        oppScore: 120,
+      })
+    );
+  }
+
+  const stage5 = [...createDefaultModels(), ...createAllExpectedMinutesModels()];
+  const oppModels = createAllOpponentDefenseModels();
+
+  const baselineReport = evaluateModels(games, stage5, { minPriorGames: 5 });
+  const nullRegReport = evaluateModels(games, [...stage5, ...oppModels], {
+    minPriorGames: 5,
+    teamDefenseRegistry: null,
+  });
+
+  // Stage 5 models must be bit-for-bit identical
+  for (const m of stage5) {
+    const bp = baselineReport.commonPredictionsByModel[m.id];
+    const np = nullRegReport.commonPredictionsByModel[m.id];
+    assert.equal(bp.length, np.length);
+    for (let i = 0; i < bp.length; i++) {
+      assert.equal(np[i].predictedPoints, bp[i].predictedPoints);
+    }
+  }
+
+  // All 6 opponent-defense models must report status: 'unavailable' and applied: false
+  for (const om of oppModels) {
+    const preds = nullRegReport.commonPredictionsByModel[om.id];
+    assert.ok(preds.length > 0);
+    for (const p of preds) {
+      const oppAdj = p.adjustments?.find((a) => a.id === 'opponent_defense');
+      assert.ok(oppAdj, `Missing opponent_defense adjustment on ${om.id}`);
+      assert.equal(oppAdj.applied, false);
+      assert.equal(oppAdj.status, 'unavailable');
+    }
   }
 });
 

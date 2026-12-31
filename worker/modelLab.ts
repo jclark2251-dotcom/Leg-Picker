@@ -15,7 +15,12 @@ import {
   type PredictionRecord,
 } from '../src/lib/modelPerformanceLab';
 import { createAllExpectedMinutesModels } from '../src/lib/modelLabExpectedMinutes';
-import { createAllOpponentDefenseModels } from '../src/lib/modelLabOpponentDefense';
+import {
+  buildTeamDefenseRegistryFromGames,
+  createAllOpponentDefenseModels,
+  type HistoricalTeamGameScoreInput,
+  type TeamDefenseRegistry,
+} from '../src/lib/modelLabOpponentDefense';
 import type { ParsedPlayerStatus } from '../src/lib/espnBoxscoreParser';
 import { getExpectedFirebaseProjectId, verifyFirebaseIdToken } from './firestore';
 import {
@@ -43,6 +48,7 @@ export const MODEL_LAB_DEFAULT_PAGE_SIZE = 2000;
 export const MODEL_LAB_MIN_PAGE_SIZE = 100;
 export const MODEL_LAB_MAX_PAGE_SIZE = 5000;
 export const MODEL_LAB_DEFAULT_MAX_RECORDS = 50000;
+export const MODEL_LAB_DEFAULT_MAX_TEAM_GAMES = 20000;
 export const MODEL_LAB_DEFAULT_MAX_PAGES = 100;
 export const MODEL_LAB_MAX_MIN_PRIOR_GAMES = 50;
 export const MODEL_LAB_MAX_EXCLUDED_SAMPLE = 50;
@@ -101,6 +107,39 @@ WHERE (?1 IS NULL OR s.season_year = ?1)
   AND (?4 IS NULL OR s.event_id > ?4 OR (s.event_id = ?4 AND s.player_id > ?5))
 ORDER BY s.event_id ASC, s.player_id ASC
 LIMIT ?6`;
+
+/** Parameterized read-only count of completed team games with valid final scores. */
+export const HISTORICAL_TEAM_GAMES_COUNT_SQL = `SELECT COUNT(*) AS total_rows
+FROM hist_games g
+WHERE g.completed = 1
+  AND g.home_score IS NOT NULL
+  AND g.away_score IS NOT NULL
+  AND (?1 IS NULL OR g.season_year = ?1)
+  AND (?2 IS NULL OR g.season_type = ?2)`;
+
+/**
+ * Parameterized read-only keyset-paginated SELECT of completed game-level team scores.
+ * Used to build an unbiased full-league TeamDefenseRegistry for player-filtered evaluations.
+ */
+export const HISTORICAL_TEAM_GAMES_PAGE_SQL = `SELECT
+  g.event_id,
+  g.game_date_utc,
+  g.season_year,
+  g.season_type,
+  g.home_team_id,
+  g.away_team_id,
+  g.home_score,
+  g.away_score,
+  g.completed
+FROM hist_games g
+WHERE g.completed = 1
+  AND g.home_score IS NOT NULL
+  AND g.away_score IS NOT NULL
+  AND (?1 IS NULL OR g.season_year = ?1)
+  AND (?2 IS NULL OR g.season_type = ?2)
+  AND (?3 IS NULL OR g.event_id > ?3)
+ORDER BY g.event_id ASC
+LIMIT ?4`;
 
 export interface HistoricalEvaluationFilters {
   seasonYear?: number | null;
@@ -184,6 +223,7 @@ export interface ModelLabEvaluationResponse {
     maxRecords: number;
     completeDataset: true;
   };
+  opponentDefenseSource?: 'hist_games' | 'player_games' | 'unavailable';
   liveModelAssessment: Readonly<LiveModelCompatibilityNote>;
   bySeasonType: {
     regular: SeasonTypeEvaluationReport | null;
@@ -477,6 +517,166 @@ export async function fetchHistoricalPlayerGamesReadOnly(
   };
 }
 
+export interface HistoricalTeamGamesFetchResult {
+  records: HistoricalTeamGameScoreInput[];
+  matchingRecords: number;
+  retrievedRecords: number;
+  pagesFetched: number;
+}
+
+/**
+ * Strictly read-only, bounded, keyset-paginated loader for completed team-game scores
+ * from `hist_games` so player-filtered evaluations receive full-league opponent defense.
+ */
+export async function fetchHistoricalTeamGamesReadOnly(
+  historyDb: WorkerD1Database,
+  options: {
+    seasonYear?: number | null;
+    seasonType?: HistorySeasonType | null;
+    pageSize?: number;
+    maxRecords?: number;
+    maxPages?: number;
+  } = {}
+): Promise<HistoricalTeamGamesFetchResult> {
+  const seasonYear = options.seasonYear ?? null;
+  const seasonType = options.seasonType ?? null;
+
+  const pageSize = Math.max(
+    1,
+    Math.min(
+      MODEL_LAB_MAX_PAGE_SIZE,
+      Math.trunc(options.pageSize ?? MODEL_LAB_DEFAULT_PAGE_SIZE)
+    )
+  );
+  const maxRecords = Math.max(
+    1,
+    Math.trunc(options.maxRecords ?? MODEL_LAB_DEFAULT_MAX_TEAM_GAMES)
+  );
+  const maxPages = Math.max(
+    1,
+    Math.trunc(options.maxPages ?? MODEL_LAB_DEFAULT_MAX_PAGES)
+  );
+
+  const countRow = await historyDb
+    .prepare(HISTORICAL_TEAM_GAMES_COUNT_SQL)
+    .bind(seasonYear, seasonType)
+    .first<{ total_rows?: unknown }>();
+
+  const matchingRecords = toNonNegativeCount(countRow?.total_rows);
+  if (matchingRecords > maxRecords) {
+    throw new ModelLabDataLimitError(
+      `Team-game defense query matches ${matchingRecords} completed games, exceeding the safe limit of ${maxRecords}.`,
+      'dataset_limit_exceeded',
+      {
+        matchingRecords,
+        retrievedRecords: 0,
+        maxRecords,
+      }
+    );
+  }
+
+  if (matchingRecords === 0) {
+    return {
+      records: [],
+      matchingRecords: 0,
+      retrievedRecords: 0,
+      pagesFetched: 0,
+    };
+  }
+
+  const records: HistoricalTeamGameScoreInput[] = [];
+  let pagesFetched = 0;
+  let cursorEventId: string | null = null;
+
+  while (true) {
+    if (pagesFetched >= maxPages) {
+      throw new ModelLabDataLimitError(
+        `Team-game defense pagination exceeded the safety cap of ${maxPages} pages.`,
+        'pagination_limit_exceeded',
+        {
+          matchingRecords,
+          retrievedRecords: records.length,
+          maxRecords,
+        }
+      );
+    }
+
+    const remainingBeforeOverflow = maxRecords - records.length;
+    const fetchLimit = Math.min(pageSize, remainingBeforeOverflow + 1);
+
+    const res: WorkerD1Result<Record<string, unknown>> = await historyDb
+      .prepare(HISTORICAL_TEAM_GAMES_PAGE_SQL)
+      .bind(seasonYear, seasonType, cursorEventId, fetchLimit)
+      .all<Record<string, unknown>>();
+
+    pagesFetched++;
+    const rows: Array<Record<string, unknown>> = Array.isArray(res?.results) ? res.results : [];
+    if (rows.length === 0) {
+      break;
+    }
+
+    for (const row of rows) {
+      const eventId = typeof row.event_id === 'string' ? row.event_id.trim() : '';
+      const gameDateUtc = typeof row.game_date_utc === 'string' ? row.game_date_utc.trim() : '';
+      const homeTeamId = toStrictNullableString(row.home_team_id);
+      const awayTeamId = toStrictNullableString(row.away_team_id);
+      if (!eventId || !gameDateUtc || !homeTeamId || !awayTeamId) {
+        continue;
+      }
+      records.push({
+        eventId,
+        gameDateUtc,
+        seasonYear: toStrictSeasonYear(row.season_year),
+        seasonType: toStrictSeasonType(row.season_type),
+        homeTeamId,
+        awayTeamId,
+        homeScore: toStrictNullableFiniteNumber(row.home_score),
+        awayScore: toStrictNullableFiniteNumber(row.away_score),
+        completed: toStrictNullableBool(row.completed),
+      });
+    }
+
+    if (records.length > maxRecords) {
+      throw new ModelLabDataLimitError(
+        `Team-game defense query grew past the safe limit of ${maxRecords} records during pagination.`,
+        'dataset_limit_exceeded',
+        {
+          matchingRecords,
+          retrievedRecords: records.length,
+          maxRecords,
+        }
+      );
+    }
+
+    if (rows.length < fetchLimit) {
+      break;
+    }
+
+    const lastRow = rows[rows.length - 1];
+    const nextEventId =
+      typeof lastRow.event_id === 'string' ? lastRow.event_id : String(lastRow.event_id ?? '');
+    if (!nextEventId || (cursorEventId !== null && nextEventId === cursorEventId)) {
+      throw new ModelLabDataLimitError(
+        'Team-game defense pagination cursor failed to advance.',
+        'cursor_did_not_advance',
+        {
+          matchingRecords,
+          retrievedRecords: records.length,
+          maxRecords,
+        }
+      );
+    }
+    cursorEventId = nextEventId;
+  }
+
+  return {
+    records,
+    matchingRecords,
+    retrievedRecords: records.length,
+    pagesFetched,
+  };
+}
+
 function summarizeSeasonTypeReport(
   seasonType: HistorySeasonType,
   retrievedRecords: number,
@@ -553,13 +753,47 @@ export async function evaluateHistoricalModelsFromDb(
     }
   }
 
-  const evalConfig: EvaluationConfig = {
+  // For player-filtered runs, load full-league completed game scores from hist_games so
+  // opponent defense is unbiased. If unavailable or exceeding limits, explicitly disable
+  // opponent defense (pass null) so models report status: 'unavailable' rather than
+  // computing biased partial defense from a single player's rows.
+  let overrideTeamDefenseRegistry: Readonly<TeamDefenseRegistry> | null | undefined = undefined;
+  let opponentDefenseSource: 'hist_games' | 'player_games' | 'unavailable' = 'player_games';
+  if (playerId !== null) {
+    try {
+      const teamGames = await fetchHistoricalTeamGamesReadOnly(historyDb, {
+        seasonYear,
+        seasonType: seasonTypeFilter,
+        pageSize: options.pageSize,
+        maxPages: options.maxPages,
+      });
+      if (teamGames.records.length > 0) {
+        const built = buildTeamDefenseRegistryFromGames(teamGames.records);
+        if (built.allGamesBySeasonType.size > 0) {
+          overrideTeamDefenseRegistry = built;
+          opponentDefenseSource = 'hist_games';
+        } else {
+          overrideTeamDefenseRegistry = null;
+          opponentDefenseSource = 'unavailable';
+        }
+      } else {
+        overrideTeamDefenseRegistry = null;
+        opponentDefenseSource = 'unavailable';
+      }
+    } catch {
+      overrideTeamDefenseRegistry = null;
+      opponentDefenseSource = 'unavailable';
+    }
+  }
+
+  const evalOptions = {
     minPriorGames,
     // Preserve same-season prior-game requirement (Stage 1 default).
-    minPriorGamesScope: 'season',
+    minPriorGamesScope: 'season' as const,
     smallSampleThreshold: options.smallSampleThreshold,
     groupSmallSampleThreshold: options.groupSmallSampleThreshold,
     meaningfulMaeDiffThreshold: options.meaningfulMaeDiffThreshold,
+    teamDefenseRegistry: overrideTeamDefenseRegistry,
   };
 
   const evaluationModels = createEvaluationModels();
@@ -567,8 +801,8 @@ export async function evaluateHistoricalModelsFromDb(
   const evaluateBucket = (st: HistorySeasonType): SeasonTypeEvaluationReport | null => {
     const rows = buckets[st];
     if (rows.length === 0) return null;
-    // Reuse Stage 1/2 engine directly with default lineup + eight expected-minutes experimental variants.
-    const report = evaluateModels(rows, evaluationModels, evalConfig);
+    // Reuse Stage 1/2 engine directly with default lineup + expected-minutes + opponent-defense variants.
+    const report = evaluateModels(rows, evaluationModels, evalOptions);
     return summarizeSeasonTypeReport(st, rows.length, report, includeRawPredictions);
   };
 
@@ -615,6 +849,7 @@ export async function evaluateHistoricalModelsFromDb(
       maxRecords: fetched.maxRecords,
       completeDataset: true,
     },
+    opponentDefenseSource,
     liveModelAssessment: EXISTING_LIVE_MODEL_ASSESSMENT,
     bySeasonType: {
       regular,

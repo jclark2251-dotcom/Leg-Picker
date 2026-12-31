@@ -1,6 +1,6 @@
 import type { HistoryPlayerGameLogItem } from '../types';
 import type { ParsedPlayerStatus } from './espnBoxscoreParser';
-import type { OpponentDefenseContext } from './modelLabOpponentDefense';
+import type { OpponentDefenseContext, TeamDefenseRegistry } from './modelLabOpponentDefense';
 import {
   buildOpponentDefenseContext,
   buildTeamDefenseRegistry,
@@ -152,10 +152,6 @@ export interface TargetGameFeatures {
   opponentDefenseAdj: number | null;
   missingTeammateAdj: number | null;
   expectedMinutes: number | null;
-  teamScore?: number | null;
-  oppScore?: number | null;
-  homeScore?: number | null;
-  awayScore?: number | null;
 }
 
 export interface PointsPredictionAdjustment {
@@ -400,6 +396,13 @@ export interface EvaluationOptions extends EvaluationConfig {
   scopeSeasonYears?: readonly number[];
   /** Optional explicit season types requested for the dataset scope (recorded in dataset fingerprint). */
   scopeSeasonTypes?: readonly number[];
+  /**
+   * Optional pre-built TeamDefenseRegistry (e.g., from full-league hist_games).
+   * - `undefined`: build from eligible player-game records in this evaluation.
+   * - `null`: explicitly disable opponent defense context (models report `status: 'unavailable'`).
+   * - object: use the supplied registry without mixing feeder rows into player target samples.
+   */
+  teamDefenseRegistry?: Readonly<TeamDefenseRegistry> | null;
 }
 
 export interface SkippedTargetRecord {
@@ -1610,10 +1613,6 @@ function buildTargetFeatures(game: EligiblePlayerGame): Readonly<TargetGameFeatu
     opponentDefenseAdj: game.opponentDefenseAdj,
     missingTeammateAdj: game.missingTeammateAdj,
     expectedMinutes: game.expectedMinutes,
-    teamScore: game.teamScore ?? null,
-    oppScore: game.oppScore ?? null,
-    homeScore: game.homeScore ?? null,
-    awayScore: game.awayScore ?? null,
   });
 }
 
@@ -1661,13 +1660,20 @@ export function evaluateModels(
   let targetGamesCount = 0;
   const sortedPlayerIds = Array.from(prepared.eligibleByPlayer.keys()).sort();
 
-  const allEligibleGames: EligiblePlayerGame[] = [];
-  for (const pGames of prepared.eligibleByPlayer.values()) {
-    for (let i = 0; i < pGames.length; i++) {
-      allEligibleGames.push(pGames[i]);
+  let teamDefenseRegistry: Readonly<TeamDefenseRegistry> | null;
+  if (rawConfig.teamDefenseRegistry === null) {
+    teamDefenseRegistry = null;
+  } else if (rawConfig.teamDefenseRegistry !== undefined) {
+    teamDefenseRegistry = rawConfig.teamDefenseRegistry;
+  } else {
+    const allEligibleGames: EligiblePlayerGame[] = [];
+    for (const pGames of prepared.eligibleByPlayer.values()) {
+      for (let i = 0; i < pGames.length; i++) {
+        allEligibleGames.push(pGames[i]);
+      }
     }
+    teamDefenseRegistry = buildTeamDefenseRegistry(allEligibleGames);
   }
-  const teamDefenseRegistry = buildTeamDefenseRegistry(allEligibleGames);
 
   for (const playerId of sortedPlayerIds) {
     const games = prepared.eligibleByPlayer.get(playerId) ?? [];
@@ -1709,15 +1715,17 @@ export function evaluateModels(
       evaluableGames++;
       targetGamesCount++;
 
-      const oppDefenseContext = targetGame.oppTeamId
-        ? buildOpponentDefenseContext(
-            teamDefenseRegistry,
-            targetGame.oppTeamId,
-            targetGame.timestampMs,
-            targetGame.seasonYear,
-            targetGame.isHome
-          )
-        : null;
+      const oppDefenseContext =
+        teamDefenseRegistry !== null && targetGame.oppTeamId
+          ? buildOpponentDefenseContext(
+              teamDefenseRegistry,
+              targetGame.oppTeamId,
+              targetGame.timestampMs,
+              targetGame.seasonYear,
+              targetGame.isHome,
+              targetGame.seasonType
+            )
+          : null;
 
       const frozenContext: PredictionContext = Object.freeze({
         playerId,
