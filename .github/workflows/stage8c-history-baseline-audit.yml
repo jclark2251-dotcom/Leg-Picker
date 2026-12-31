@@ -1,0 +1,90 @@
+name: Stage 8C Historical Database Baseline Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm strictly read-only audit of leg-picker-history"
+        required: true
+        type: string
+      recent_runs_limit:
+        description: "Number of recent hist_collection_runs rows to include (1-500)"
+        required: false
+        type: string
+        default: "50"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage8c-history-baseline-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Read-only Stage 8C baseline audit
+    if: ${{ github.event.inputs.confirm_target == 'HISTORY_DB' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify hard-pinned target database allowlist
+        run: |
+          set -euo pipefail
+          if [ "${HISTORY_D1_DATABASE_ID:-}" != "ce896b72-bf03-451b-ac13-0ed3149fc4be" ]; then
+            echo "REJECTED: Target database ID does not match hard-pinned leg-picker-history UUID."
+            exit 1
+          fi
+          echo "Confirmed strictly read-only audit target: leg-picker-history."
+
+      - name: Run strictly read-only Stage 8C baseline audit
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RECENT_RUNS_LIMIT: ${{ github.event.inputs.recent_runs_limit }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Missing required GitHub secrets for read-only D1 HTTP query."
+            exit 1
+          fi
+          LIMIT="${RECENT_RUNS_LIMIT:-50}"
+          case "$LIMIT" in
+            ''|*[!0-9]*)
+              echo "Invalid recent_runs_limit; must be a positive integer."
+              exit 1
+              ;;
+          esac
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/stage8c-history-baseline-audit.ts \
+            --live \
+            --database-id="$HISTORY_D1_DATABASE_ID" \
+            --recent-runs="$LIMIT" \
+            --report-json=artifacts/stage8c-history-baseline-audit.json \
+            --report-md=artifacts/stage8c-history-baseline-audit.md > /dev/null
+          if [ -f artifacts/stage8c-history-baseline-audit.md ]; then
+            cat artifacts/stage8c-history-baseline-audit.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Stage 8C baseline audit report artifact (summaries only, no raw DB export)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage8c-history-baseline-audit-report
+          path: |
+            artifacts/stage8c-history-baseline-audit.json
+            artifacts/stage8c-history-baseline-audit.md
+          if-no-files-found: warn
+          retention-days: 7
