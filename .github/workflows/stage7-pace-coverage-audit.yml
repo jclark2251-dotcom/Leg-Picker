@@ -1,0 +1,73 @@
+name: Stage 7 Pace Data and Historical Coverage Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Type HISTORY_DB to confirm read-only audit of leg-picker-history"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage7-pace-coverage-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Read-only Stage 7 audit
+    if: ${{ github.event.inputs.confirm_target == 'HISTORY_DB' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HISTORY_D1_DATABASE_ID: ce896b72-bf03-451b-ac13-0ed3149fc4be
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify target database allowlist
+        run: |
+          set -euo pipefail
+          test "$HISTORY_D1_DATABASE_ID" = "ce896b72-bf03-451b-ac13-0ed3149fc4be"
+          echo "Confirmed read-only audit target: leg-picker-history."
+
+      - name: Run read-only Stage 7 pace and coverage audit
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Missing required GitHub secrets for read-only D1 HTTP query."
+            exit 1
+          fi
+          mkdir -p artifacts
+          npx --yes tsx@4.21.0 scripts/stage7-pace-audit.ts \
+            --live \
+            --database-id="$HISTORY_D1_DATABASE_ID" \
+            --report-json=artifacts/stage7-pace-audit-report.json \
+            --report-md=artifacts/stage7-pace-audit-report.md > /dev/null
+          if [ -f artifacts/stage7-pace-audit-report.md ]; then
+            cat artifacts/stage7-pace-audit-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Stage 7 audit report artifact (aggregate summaries only)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage7-pace-coverage-audit-report
+          path: |
+            artifacts/stage7-pace-audit-report.json
+            artifacts/stage7-pace-audit-report.md
+          if-no-files-found: warn
+          retention-days: 7
