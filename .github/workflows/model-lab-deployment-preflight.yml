@@ -1,0 +1,297 @@
+name: Model Lab Worker Deployment Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-lab-deployment-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: bun
+        uses: oven-sh/setup-bun@v2
+        continue-on-error: true
+        with:
+          bun-version: latest
+
+      - name: Install locked dependencies
+        id: dependencies
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          mkdir -p artifacts
+          if bun install --frozen-lockfile > artifacts/dependency-install.log 2>&1; then
+            cat artifacts/dependency-install.log
+          else
+            cat artifacts/dependency-install.log
+            exit 1
+          fi
+
+      - name: Run read-only preflight checks
+        id: checks
+        if: ${{ always() }}
+        env:
+          DEPENDENCY_INSTALL_OUTCOME: ${{ steps.dependencies.outcome }}
+        run: |
+          mkdir -p artifacts
+          node <<'NODE'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const { spawnSync } = require('node:child_process');
+
+          const checks = [];
+          const configLog = [];
+          const addCheck = (name, run) => {
+            try {
+              checks.push({ name, status: 'passed', details: run() });
+            } catch (error) {
+              checks.push({
+                name,
+                status: 'failed',
+                details: error instanceof Error ? error.message : String(error),
+              });
+            }
+          };
+          const assert = (condition, message) => {
+            if (!condition) throw new Error(message);
+          };
+          const expectedMigrations = [
+            {
+              name: '0001_initial_schema.sql',
+              checksum: 'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b',
+            },
+            {
+              name: '0002_model_lab_experiments.sql',
+              checksum: 'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d',
+            },
+            {
+              name: '0003_model_lab_write_safety.sql',
+              checksum: 'sha256:2890b5f8931d30e8ba97a455c9c21af168abb8fe2c91d60deadc3fa7a38833e6',
+            },
+          ];
+          const read = (file) => fs.readFileSync(file, 'utf8');
+          const wranglerText = read('wrangler.jsonc');
+          let wrangler;
+
+          addCheck('worker_name', () => {
+            wrangler = JSON.parse(wranglerText);
+            assert(wrangler.name === 'leg-picker', `Expected Worker name "leg-picker"; received ${JSON.stringify(wrangler.name)}.`);
+            return `Worker name is ${wrangler.name}.`;
+          });
+
+          addCheck('live_database_binding', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            const live = wrangler.d1_databases?.find((binding) => binding.binding === 'DB');
+            assert(
+              live?.database_name === 'leg-picker-push' &&
+                live?.database_id === '99dc6e92-c0f8-457c-8422-e392b93c21d4',
+              'DB must remain bound to leg-picker-push (99dc6e92-c0f8-457c-8422-e392b93c21d4).'
+            );
+            return `DB points to ${live.database_name} (${live.database_id}).`;
+          });
+
+          addCheck('history_database_binding', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            const history = wrangler.d1_databases?.find((binding) => binding.binding === 'HISTORY_DB');
+            assert(
+              history?.database_name === 'leg-picker-history' &&
+                history?.database_id === 'ce896b72-bf03-451b-ac13-0ed3149fc4be',
+              'HISTORY_DB must remain bound to leg-picker-history (ce896b72-bf03-451b-ac13-0ed3149fc4be).'
+            );
+            return `HISTORY_DB points to ${history.database_name} (${history.database_id}).`;
+          });
+
+          const registry = read('scripts/history-migrate.ts');
+          for (const migration of expectedMigrations) {
+            addCheck(`migration_${migration.name.slice(0, 4)}_checksum`, () => {
+              const file = `history/migrations/${migration.name}`;
+              const actualChecksum = `sha256:${crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`;
+              const namePosition = registry.indexOf(`name: '${migration.name}'`);
+              assert(namePosition !== -1, `Migration registry is missing ${migration.name}.`);
+              const registryEntry = registry.slice(namePosition, namePosition + 500);
+              const registered = registryEntry.match(/expectedChecksumSha256:\s*'([^']+)'/);
+              assert(registered, `Migration registry checksum is missing for ${migration.name}.`);
+              assert(
+                registered[1] === migration.checksum,
+                `Migration registry checksum for ${migration.name} does not match the expected checksum.`
+              );
+              assert(
+                actualChecksum === migration.checksum,
+                `Migration file checksum mismatch for ${migration.name}: expected ${migration.checksum}, got ${actualChecksum}.`
+              );
+              return `${migration.name} matches its anchored registry checksum.`;
+            });
+          }
+
+          addCheck('model_lab_routes_use_history_db', () => {
+            const modelLab = read('worker/modelLab.ts');
+            const experiments = read('worker/modelLabExperiments.ts');
+            const worker = read('worker/index.ts');
+            assert(modelLab.includes('env.HISTORY_DB'), 'Evaluation routes do not reference env.HISTORY_DB.');
+            assert(experiments.includes('env.HISTORY_DB'), 'Experiment routes do not reference env.HISTORY_DB.');
+            assert(worker.includes('handleModelLabApiRequest(request, env)'), 'Worker request routing no longer dispatches Model Lab routes.');
+            assert(worker.includes('handleModelLabApiRequest'), 'Worker does not import the Model Lab route handler.');
+            return 'Model Lab handlers are routed through HISTORY_DB.';
+          });
+
+          addCheck('model_lab_routes_do_not_use_live_db', () => {
+            for (const file of ['worker/modelLab.ts', 'worker/modelLabExperiments.ts']) {
+              assert(!/\benv\.DB\b/.test(read(file)), `${file} references the live DB binding.`);
+            }
+            return 'Neither Model Lab handler references env.DB.';
+          });
+
+          addCheck('wrangler_configuration_valid', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            assert(
+              wrangler.main === 'worker/index.ts' &&
+                wrangler.compatibility_date === '2025-01-01' &&
+                wrangler.assets?.directory === './dist' &&
+                wrangler.assets?.binding === 'ASSETS',
+              'Wrangler configuration is missing required Worker entry or asset settings.'
+            );
+            return 'wrangler.jsonc parses as JSON and contains the expected Worker entry and asset configuration.';
+          });
+
+          addCheck('existing_cron_unchanged', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            assert(
+              JSON.stringify(wrangler.triggers?.crons) === JSON.stringify(['*/2 * * * *']),
+              'The existing cron binding must remain */2 * * * *.'
+            );
+            return 'The existing */2 * * * * cron is unchanged.';
+          });
+
+          addCheck('existing_durable_object_binding_unchanged', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            const bindings = wrangler.durable_objects?.bindings;
+            assert(
+              JSON.stringify(bindings) ===
+                JSON.stringify([{ name: 'PUSH_TEST_SCHEDULER', class_name: 'PushTestScheduler' }]),
+              'The existing PUSH_TEST_SCHEDULER Durable Object binding changed.'
+            );
+            return 'PUSH_TEST_SCHEDULER remains bound to PushTestScheduler.';
+          });
+
+          addCheck('existing_durable_object_migration_unchanged', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            assert(
+              JSON.stringify(wrangler.migrations) ===
+                JSON.stringify([{ tag: 'v1', new_sqlite_classes: ['PushTestScheduler'] }]),
+              'The existing Durable Object migration configuration changed.'
+            );
+            return 'The v1 PushTestScheduler Durable Object migration is unchanged.';
+          });
+
+          addCheck('history_daily_write_cap_not_configured', () => {
+            wrangler ??= JSON.parse(wranglerText);
+            const configuredVars = [];
+            const visit = (value, path = 'wrangler.jsonc') => {
+              if (!value || typeof value !== 'object') return;
+              if (value.vars && typeof value.vars === 'object' && Object.hasOwn(value.vars, 'HISTORY_DAILY_WRITE_CAP')) {
+                configuredVars.push(`${path}.vars.HISTORY_DAILY_WRITE_CAP`);
+              }
+              for (const [key, child] of Object.entries(value)) visit(child, `${path}.${key}`);
+            };
+            visit(wrangler);
+            assert(configuredVars.length === 0, `HISTORY_DAILY_WRITE_CAP is configured at ${configuredVars.join(', ')}.`);
+            return 'HISTORY_DAILY_WRITE_CAP is absent from all committed Wrangler vars.';
+          });
+
+          addCheck('manual_only_read_only_no_remote_mutation', () => {
+            const workflow = read('.github/workflows/model-lab-deployment-preflight.yml');
+            const triggerBlock = workflow.split('\npermissions:')[0];
+            assert(
+              /^on:\n  workflow_dispatch:\s*$/m.test(triggerBlock),
+              'Workflow must have workflow_dispatch as its only trigger.'
+            );
+            assert(
+              workflow.includes('\npermissions:\n  contents: read\n'),
+              'Workflow must use contents: read as its only GitHub permission.'
+            );
+            assert(!/\$\{\{\s*secrets\./i.test(workflow), 'Workflow must not reference GitHub secrets.');
+            assert(
+              !/\bwrangler\s+(?:deploy|d1\s+execute)\b/i.test(workflow),
+              'Workflow must not invoke Wrangler deploy or D1 execute commands.'
+            );
+            assert(!/\bHISTORY_DAILY_WRITE_CAP\s*[:=]/.test(workflow), 'Workflow must not set HISTORY_DAILY_WRITE_CAP.');
+            return 'Manual dispatch only; read-only GitHub permissions; no secrets or remote mutation commands.';
+          });
+
+          for (const result of checks) {
+            configLog.push(`${result.status.toUpperCase()} ${result.name}: ${result.details}`);
+          }
+          fs.writeFileSync('artifacts/wrangler-config-validation.log', `${configLog.join('\n')}\n`);
+
+          const runPackageCheck = (name, command, logPath) => {
+            if (process.env.DEPENDENCY_INSTALL_OUTCOME !== 'success') {
+              checks.push({
+                name,
+                status: 'failed',
+                details: 'Skipped because frozen-lockfile dependency installation did not succeed.',
+              });
+              fs.writeFileSync(logPath, 'Check not run: dependency installation failed.\n');
+              return;
+            }
+
+            const result = spawnSync('bun', ['run', command], {
+              encoding: 'utf8',
+              maxBuffer: 32 * 1024 * 1024,
+            });
+            const log = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+            fs.writeFileSync(logPath, log || '(no output)\n');
+            checks.push({
+              name,
+              status: result.status === 0 ? 'passed' : 'failed',
+              details:
+                result.status === 0
+                  ? `bun run ${command} completed successfully.`
+                  : `bun run ${command} failed${result.error ? `: ${result.error.message}` : ` with exit code ${result.status}`}.`,
+            });
+          };
+
+          checks.push({
+            name: 'dependency_install',
+            status: process.env.DEPENDENCY_INSTALL_OUTCOME === 'success' ? 'passed' : 'failed',
+            details:
+              process.env.DEPENDENCY_INSTALL_OUTCOME === 'success'
+                ? 'bun install --frozen-lockfile completed successfully.'
+                : 'bun install --frozen-lockfile did not complete successfully.',
+          });
+          runPackageCheck('typescript_lint', 'lint', 'artifacts/typescript-lint.log');
+          runPackageCheck('production_build', 'build', 'artifacts/production-build.log');
+
+          const passed = checks.filter((check) => check.status === 'passed').length;
+          const report = {
+            workflow: 'model-lab-deployment-preflight',
+            generatedAt: new Date().toISOString(),
+            overallStatus: checks.every((check) => check.status === 'passed') ? 'passed' : 'failed',
+            summary: { passed, failed: checks.length - passed, total: checks.length },
+            checks,
+          };
+          fs.writeFileSync('artifacts/preflight-report.json', `${JSON.stringify(report, null, 2)}\n`);
+          console.log(JSON.stringify(report, null, 2));
+          if (report.overallStatus !== 'passed') process.exitCode = 1;
+          NODE
+
+      - name: Upload preflight report and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-lab-deployment-preflight
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
