@@ -1,0 +1,285 @@
+name: Model Lab Deployment Safety Review
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-lab-deployment-safety-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: bun
+        uses: oven-sh/setup-bun@v2
+        continue-on-error: true
+        with:
+          bun-version: latest
+
+      - name: Install locked dependencies
+        id: dependencies
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          mkdir -p artifacts
+          if bun install --frozen-lockfile > artifacts/dependency-install.log 2>&1; then
+            cat artifacts/dependency-install.log
+          else
+            cat artifacts/dependency-install.log
+            exit 1
+          fi
+
+      - name: Run static safety review, lint, and production build
+        id: review
+        if: ${{ always() }}
+        env:
+          DEPENDENCY_INSTALL_OUTCOME: ${{ steps.dependencies.outcome }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          mkdir -p artifacts
+          node <<'NODE'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const { spawnSync } = require('node:child_process');
+
+          const checks = [];
+          const read = (file) => fs.readFileSync(file, 'utf8');
+          const assert = (condition, message) => {
+            if (!condition) throw new Error(message);
+          };
+          const addCheck = (name, run) => {
+            try {
+              const result = run();
+              checks.push({
+                name,
+                status: result.status ?? 'PASS',
+                details: result.details ?? result,
+              });
+            } catch (error) {
+              checks.push({
+                name,
+                status: 'FAIL',
+                details: error instanceof Error ? error.message : String(error),
+              });
+            }
+          };
+
+          const expectedMigrations = [
+            {
+              name: '0001_initial_schema.sql',
+              checksum: 'sha256:8d49626a0fafaad6b958c4f5879fb612c158aa265a79ade70d9ead1479545f7b',
+              prerequisite: null,
+            },
+            {
+              name: '0002_model_lab_experiments.sql',
+              checksum: 'sha256:799f890b37e080c0175ce9578a675c4f04390201b302821a99512c75020d942d',
+              prerequisite: '0001_initial_schema.sql',
+            },
+            {
+              name: '0003_model_lab_write_safety.sql',
+              checksum: 'sha256:2890b5f8931d30e8ba97a455c9c21af168abb8fe2c91d60deadc3fa7a38833e6',
+              prerequisite: '0002_model_lab_experiments.sql',
+            },
+          ];
+          const modelLab = read('worker/modelLab.ts');
+          const experiments = read('worker/modelLabExperiments.ts');
+          const worker = read('worker/index.ts');
+          const registry = read('scripts/history-migrate.ts');
+          const wranglerText = read('wrangler.jsonc');
+          const wrangler = JSON.parse(wranglerText);
+
+          addCheck('review_ref', () => {
+            assert(
+              process.env.REF_NAME === process.env.DEFAULT_BRANCH,
+              `Review was dispatched for "${process.env.REF_NAME}", not default branch "${process.env.DEFAULT_BRANCH}".`
+            );
+            return `Review ref is the repository default branch (${process.env.DEFAULT_BRANCH}).`;
+          });
+
+          addCheck('manual_trigger_read_only_permissions_and_no_remote_mutation', () => {
+            const workflow = read('.github/workflows/model-lab-deployment-safety-review.yml');
+            const triggerBlock = workflow.split('\npermissions:')[0];
+            assert(/^on:\n  workflow_dispatch:\s*$/m.test(triggerBlock), 'Only workflow_dispatch may trigger this workflow.');
+            assert(
+              workflow.includes('\npermissions:\n  contents: read\n'),
+              'GitHub permissions must be limited to contents: read.'
+            );
+            assert(!/\$\{\{\s*secrets\./i.test(workflow), 'Workflow must not reference GitHub secrets.');
+            const shellCommands = workflow.split("          node <<'NODE'")[0];
+            assert(!/(?:^|\n)\s*wrangler\s+(?:deploy|d1\s+execute)\b/im.test(shellCommands), 'Workflow contains a Wrangler deployment or remote D1 command.');
+            assert(!/(?:^|\n)\s*(?:curl|wget)\s/im.test(shellCommands), 'Workflow contains a network-fetch command.');
+            assert(!/\bHISTORY_DAILY_WRITE_CAP\s*[:=]/.test(workflow), 'Workflow must not set HISTORY_DAILY_WRITE_CAP.');
+            return 'workflow_dispatch only, contents: read, and no Cloudflare API, Wrangler, remote D1, secret, or cap-setting commands.';
+          });
+
+          addCheck('bun_frozen_install_lint_and_production_build', () => {
+            const results = [];
+            const installSucceeded = process.env.DEPENDENCY_INSTALL_OUTCOME === 'success';
+            if (!installSucceeded) {
+              for (const [name, log] of [
+                ['lint', 'artifacts/lint.log'],
+                ['production_build', 'artifacts/production-build.log'],
+              ]) {
+                fs.writeFileSync(log, 'Not run because bun install --frozen-lockfile did not succeed.\n');
+                results.push({ name, status: 'FAIL', details: 'Skipped: frozen-lockfile dependency installation failed.' });
+              }
+            } else {
+              for (const [name, command, log] of [
+                ['lint', 'lint', 'artifacts/lint.log'],
+                ['production_build', 'build', 'artifacts/production-build.log'],
+              ]) {
+                const result = spawnSync('bun', ['run', command], {
+                  encoding: 'utf8',
+                  maxBuffer: 32 * 1024 * 1024,
+                });
+                fs.writeFileSync(log, `${result.stdout ?? ''}${result.stderr ?? ''}` || '(no output)\n');
+                results.push({
+                  name,
+                  status: result.status === 0 ? 'PASS' : 'FAIL',
+                  details: result.status === 0
+                    ? `bun run ${command} completed successfully.`
+                    : `bun run ${command} failed${result.error ? `: ${result.error.message}` : ` with exit code ${result.status}`}.`,
+                });
+              }
+            }
+            checks.push(...results);
+            return 'Lint and production build results are reported individually.';
+          });
+
+          addCheck('model_lab_routes_authentication_and_authorization', () => {
+            assert(worker.includes('handleModelLabApiRequest(request, env)'), 'Worker does not dispatch Model Lab requests.');
+            assert(modelLab.includes("verifyFirebaseIdToken"), 'Model Lab routes do not verify Firebase ID tokens.');
+            assert(modelLab.includes('if (!emailVerified)'), 'Model Lab routes do not require a verified email.');
+            assert(experiments.includes('isAdminEmail(auth.email, env.ADMIN_EMAILS, auth.emailVerified)'), 'Experiment writes do not enforce admin email authorization.');
+            assert(modelLab.includes("pathname === '/api/model-lab/evaluation'"), 'Evaluation route is missing.');
+            assert(experiments.includes("pathname === '/api/model-lab/models'"), 'Models route is missing.');
+            assert(experiments.includes("pathname === '/api/model-lab/experiments'"), 'Experiments collection route is missing.');
+            assert(experiments.includes("pathname === '/api/model-lab/predictions'"), 'Predictions route is missing.');
+            assert(experiments.includes("pathname.startsWith('/api/model-lab/experiments/')"), 'Experiment item route is missing.');
+            assert(modelLab.includes("return ['GET']") && modelLab.includes("return ['GET', 'POST']") && modelLab.includes("return ['GET', 'PATCH']"), 'Model Lab method allowlists changed or are incomplete.');
+            return 'Firebase token and verified-email checks cover Model Lab routes; POST/PATCH require isAdminEmail. Methods: GET /evaluation, /models, /experiments, /experiments/:id, /predictions; POST /experiments; PATCH /experiments/:id.';
+          });
+
+          addCheck('model_lab_database_binding_is_history_only', () => {
+            assert(modelLab.includes('env.HISTORY_DB'), 'Evaluation handler does not use HISTORY_DB.');
+            assert(experiments.includes('env.HISTORY_DB'), 'Experiment handlers do not use HISTORY_DB.');
+            for (const [name, source] of [['worker/modelLab.ts', modelLab], ['worker/modelLabExperiments.ts', experiments]]) {
+              assert(!/\benv\.DB\b/.test(source), `${name} references the live DB binding.`);
+            }
+            const history = wrangler.d1_databases?.find((binding) => binding.binding === 'HISTORY_DB');
+            assert(
+              history?.database_name === 'leg-picker-history' &&
+                history?.database_id === 'ce896b72-bf03-451b-ac13-0ed3149fc4be',
+              'HISTORY_DB is not bound to the expected history database.'
+            );
+            return 'Both Model Lab handlers use HISTORY_DB; neither references env.DB; binding targets leg-picker-history.';
+          });
+
+          addCheck('migration_checksums_and_tracking_assumptions', () => {
+            for (const migration of expectedMigrations) {
+              const file = `history/migrations/${migration.name}`;
+              const actual = `sha256:${crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`;
+              assert(actual === migration.checksum, `Checksum mismatch for ${migration.name}: ${actual}.`);
+              const start = registry.indexOf(`name: '${migration.name}'`);
+              assert(start !== -1, `Migration registry is missing ${migration.name}.`);
+              const entry = registry.slice(start, start + 700);
+              assert(entry.includes(`'${migration.checksum}'`), `Migration registry checksum mismatch for ${migration.name}.`);
+              if (migration.prerequisite) {
+                assert(entry.includes(`'${migration.prerequisite}'`), `Migration prerequisite is missing for ${migration.name}.`);
+              }
+            }
+            assert(registry.includes("CREATE TABLE IF NOT EXISTS hist_schema_migrations"), 'Migration tracking table definition is missing.');
+            assert(registry.includes("status IN ('applied', 'baseline_verified')"), 'Migration tracking statuses changed.');
+            assert(registry.includes("'partially_applied'"), 'Partial migration state is not represented.');
+            assert(registry.includes("'checksum_mismatch'"), 'Checksum mismatch state is not represented.');
+            return 'All three file hashes match their immutable registry entries; 0002/0003 prerequisites and tracking states (applied/baseline_verified, partial application, checksum mismatch) are checked statically.';
+          });
+
+          addCheck('writes_fail_closed_with_unset_history_daily_write_cap', () => {
+            const visit = (value, path = 'wrangler.jsonc', found = []) => {
+              if (!value || typeof value !== 'object') return found;
+              if (value.vars && typeof value.vars === 'object' && Object.hasOwn(value.vars, 'HISTORY_DAILY_WRITE_CAP')) {
+                found.push(`${path}.vars.HISTORY_DAILY_WRITE_CAP`);
+              }
+              for (const [key, child] of Object.entries(value)) visit(child, `${path}.${key}`, found);
+              return found;
+            };
+            assert(visit(wrangler).length === 0, 'HISTORY_DAILY_WRITE_CAP is present in committed Wrangler vars.');
+            assert(experiments.includes('const raw = env.HISTORY_DAILY_WRITE_CAP'), 'Write-cap configuration is not read from the environment.');
+            assert(experiments.includes('if (dailyWriteCap === null)'), 'Write-budget check does not reject an unset/invalid cap.');
+            assert(experiments.includes("reason: 'unconfigured'"), 'Unset cap is not recorded as unconfigured.');
+            assert(experiments.includes('write_budget_unconfigured'), 'Write handlers do not report unconfigured budget failures.');
+            return {
+              status: 'REVIEW REQUIRED',
+              details: 'Committed Wrangler vars omit the cap and handler logic fails closed when it is unset. Static review cannot inspect Cloudflare runtime variables or secrets; verify the deployed value separately before any deployment (this workflow does not query Cloudflare).',
+            };
+          });
+
+          addCheck('model_lab_api_deployment_risks', () => {
+            assert(experiments.includes('HISTORY_DAILY_WRITE_CAP'), 'Could not identify write-budget behavior.');
+            return {
+              status: 'REVIEW REQUIRED',
+              details: 'Static risks for operator review: routes become reachable through the Worker API; Firebase project configuration and verified-email token validation must be correct; ADMIN_EMAILS must be restricted; POST/PATCH are fail-closed only while the runtime cap remains unset, and setting it enables writes to mlab_* tables. Data-limit responses (422), missing history binding/schema (503/500), and auth/method responses should be checked during a separately approved deployment. No live endpoint was called.',
+            };
+          });
+
+          addCheck('production_cron_durable_objects_and_worker_invariants', () => {
+            assert(wrangler.main === 'worker/index.ts', 'Worker entry point changed.');
+            assert(JSON.stringify(wrangler.triggers?.crons) === JSON.stringify(['*/2 * * * *']), 'Existing cron configuration changed.');
+            assert(
+              JSON.stringify(wrangler.durable_objects?.bindings) ===
+                JSON.stringify([{ name: 'PUSH_TEST_SCHEDULER', class_name: 'PushTestScheduler' }]),
+              'Existing Durable Object bindings changed.'
+            );
+            assert(
+              JSON.stringify(wrangler.migrations) ===
+                JSON.stringify([{ tag: 'v1', new_sqlite_classes: ['PushTestScheduler'] }]),
+              'Existing Durable Object migrations changed.'
+            );
+            assert(worker.includes('async scheduled('), 'Existing scheduled handler is missing.');
+            assert(worker.includes("url.pathname === '/schedule' && request.method === 'POST'"), 'Existing scheduler route is missing.');
+            assert(worker.includes("url.pathname === '/api/model-lab' || url.pathname.startsWith('/api/model-lab/')"), 'Model Lab routing changed.');
+            return 'The existing cron, PUSH_TEST_SCHEDULER binding/migration, Worker entry point, scheduled handler, and scheduler route match expected invariants. This is a static configuration/source check, not a historical attribution comparison.';
+          });
+
+          const passed = checks.filter((check) => check.status === 'PASS').length;
+          const failed = checks.filter((check) => check.status === 'FAIL').length;
+          const reviewRequired = checks.filter((check) => check.status === 'REVIEW REQUIRED').length;
+          const report = {
+            workflow: 'model-lab-deployment-safety-review',
+            generatedAt: new Date().toISOString(),
+            ref: process.env.REF_NAME,
+            scope: 'Static/read-only repository inspection; no Cloudflare API, deployment, or remote D1 access.',
+            overallStatus: failed > 0 ? 'FAIL' : reviewRequired > 0 ? 'REVIEW REQUIRED' : 'PASS',
+            summary: { pass: passed, fail: failed, reviewRequired, total: checks.length },
+            checks,
+          };
+          fs.writeFileSync('artifacts/model-lab-safety-review.json', `${JSON.stringify(report, null, 2)}\n`);
+          fs.writeFileSync(
+            'artifacts/static-review.log',
+            `${checks.map((check) => `${check.status} ${check.name}: ${check.details}`).join('\n')}\n`
+          );
+          console.log(JSON.stringify(report, null, 2));
+          if (failed > 0) process.exitCode = 1;
+          NODE
+
+      - name: Upload safety review report and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-lab-deployment-safety-review
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
