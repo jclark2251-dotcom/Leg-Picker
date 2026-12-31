@@ -1,5 +1,10 @@
 import type { HistoryPlayerGameLogItem } from '../types';
 import type { ParsedPlayerStatus } from './espnBoxscoreParser';
+import type { OpponentDefenseContext } from './modelLabOpponentDefense';
+import {
+  buildOpponentDefenseContext,
+  buildTeamDefenseRegistry,
+} from './modelLabOpponentDefense';
 
 /**
  * Standalone Model Performance Lab evaluation engine (Stage 2).
@@ -80,6 +85,10 @@ export interface HistoricalPlayerGameInput
   opponentDefenseAdj?: number | null;
   missingTeammateAdj?: number | null;
   expectedMinutes?: number | null;
+  teamScore?: number | null;
+  oppScore?: number | null;
+  homeScore?: number | null;
+  awayScore?: number | null;
 }
 
 export interface EligiblePlayerGame {
@@ -101,6 +110,10 @@ export interface EligiblePlayerGame {
   opponentDefenseAdj: number | null;
   missingTeammateAdj: number | null;
   expectedMinutes: number | null;
+  teamScore?: number | null;
+  oppScore?: number | null;
+  homeScore?: number | null;
+  awayScore?: number | null;
 }
 
 export interface ExcludedGameRecord {
@@ -139,6 +152,10 @@ export interface TargetGameFeatures {
   opponentDefenseAdj: number | null;
   missingTeammateAdj: number | null;
   expectedMinutes: number | null;
+  teamScore?: number | null;
+  oppScore?: number | null;
+  homeScore?: number | null;
+  awayScore?: number | null;
 }
 
 export interface PointsPredictionAdjustment {
@@ -175,6 +192,8 @@ export interface PredictionContext {
   priorGames: readonly EligiblePlayerGame[];
   /** Strictly prior eligible games in the same seasonYear, ordered oldest -> newest. */
   seasonPriorGames: readonly EligiblePlayerGame[];
+  /** Optional opponent defense context for the target matchup. */
+  opponentDefense?: Readonly<OpponentDefenseContext> | null;
 }
 
 export interface PointsPredictionModel {
@@ -965,6 +984,10 @@ function validateSingleRecord(
       opponentDefenseAdj: isValidOptionalFiniteNumber(input.opponentDefenseAdj),
       missingTeammateAdj: isValidOptionalFiniteNumber(input.missingTeammateAdj),
       expectedMinutes: isValidOptionalFiniteNumber(input.expectedMinutes),
+      teamScore: isValidOptionalFiniteNumber(input.teamScore),
+      oppScore: isValidOptionalFiniteNumber(input.oppScore),
+      homeScore: isValidOptionalFiniteNumber(input.homeScore),
+      awayScore: isValidOptionalFiniteNumber(input.awayScore),
     }),
   };
 }
@@ -1587,6 +1610,10 @@ function buildTargetFeatures(game: EligiblePlayerGame): Readonly<TargetGameFeatu
     opponentDefenseAdj: game.opponentDefenseAdj,
     missingTeammateAdj: game.missingTeammateAdj,
     expectedMinutes: game.expectedMinutes,
+    teamScore: game.teamScore ?? null,
+    oppScore: game.oppScore ?? null,
+    homeScore: game.homeScore ?? null,
+    awayScore: game.awayScore ?? null,
   });
 }
 
@@ -1634,6 +1661,14 @@ export function evaluateModels(
   let targetGamesCount = 0;
   const sortedPlayerIds = Array.from(prepared.eligibleByPlayer.keys()).sort();
 
+  const allEligibleGames: EligiblePlayerGame[] = [];
+  for (const pGames of prepared.eligibleByPlayer.values()) {
+    for (let i = 0; i < pGames.length; i++) {
+      allEligibleGames.push(pGames[i]);
+    }
+  }
+  const teamDefenseRegistry = buildTeamDefenseRegistry(allEligibleGames);
+
   for (const playerId of sortedPlayerIds) {
     const games = prepared.eligibleByPlayer.get(playerId) ?? [];
     const priorGames: EligiblePlayerGame[] = [];
@@ -1674,12 +1709,23 @@ export function evaluateModels(
       evaluableGames++;
       targetGamesCount++;
 
+      const oppDefenseContext = targetGame.oppTeamId
+        ? buildOpponentDefenseContext(
+            teamDefenseRegistry,
+            targetGame.oppTeamId,
+            targetGame.timestampMs,
+            targetGame.seasonYear,
+            targetGame.isHome
+          )
+        : null;
+
       const frozenContext: PredictionContext = Object.freeze({
         playerId,
         playerName: targetGame.playerName,
         targetGame: buildTargetFeatures(targetGame),
         priorGames: Object.freeze([...priorGames]),
         seasonPriorGames: Object.freeze([...seasonPriorGames]),
+        opponentDefense: oppDefenseContext,
       });
 
       const key = targetKeyOf(playerId, targetGame.eventId);

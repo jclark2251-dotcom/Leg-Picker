@@ -2362,7 +2362,7 @@ async function fetchOddsApiJson<T>(
   };
 }
 
-async function fetchOddsServer(
+export async function fetchOddsServer(
   home: string,
   away: string,
   requestedMarkets: AllowedOddsMarket[],

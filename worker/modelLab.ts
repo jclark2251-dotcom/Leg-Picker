@@ -15,6 +15,7 @@ import {
   type PredictionRecord,
 } from '../src/lib/modelPerformanceLab';
 import { createAllExpectedMinutesModels } from '../src/lib/modelLabExpectedMinutes';
+import { createAllOpponentDefenseModels } from '../src/lib/modelLabOpponentDefense';
 import type { ParsedPlayerStatus } from '../src/lib/espnBoxscoreParser';
 import { getExpectedFirebaseProjectId, verifyFirebaseIdToken } from './firestore';
 import {
@@ -88,7 +89,9 @@ export const HISTORICAL_PLAYER_GAMES_PAGE_SQL = `SELECT
   s.stats_complete,
   s.values_complete,
   s.min,
-  s.pts
+  s.pts,
+  g.home_score,
+  g.away_score
 FROM hist_player_game_stats s
 LEFT JOIN hist_games g ON g.event_id = s.event_id
 LEFT JOIN hist_players p ON p.player_id = s.player_id
@@ -315,6 +318,8 @@ export function mapHistoricalRowToInput(
     valuesComplete: toStrictNullableBool(row.values_complete),
     min: toStrictNullableFiniteNumber(row.min),
     pts: toStrictNullableFiniteNumber(row.pts),
+    homeScore: toStrictNullableFiniteNumber(row.home_score),
+    awayScore: toStrictNullableFiniteNumber(row.away_score),
   };
 }
 
@@ -502,9 +507,14 @@ function summarizeSeasonTypeReport(
  * Returns the full read-only evaluation lineup:
  * - Existing immutable baseline models (Season Average v1.0.0, Weighted Average v1.0.0, Claude Experimental v1.0.0)
  * - Eight isolated expected-minutes experimental model variants
+ * - Six isolated opponent-defense experimental model variants
  */
 export function createEvaluationModels(): PointsPredictionModel[] {
-  return [...createDefaultModels(), ...createAllExpectedMinutesModels()];
+  return [
+    ...createDefaultModels(),
+    ...createAllExpectedMinutesModels(),
+    ...createAllOpponentDefenseModels(),
+  ];
 }
 
 /**

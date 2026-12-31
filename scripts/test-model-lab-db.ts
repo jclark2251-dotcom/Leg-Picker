@@ -18,6 +18,7 @@ import {
 } from '../worker/modelLab';
 import { evaluateModels } from '../src/lib/modelPerformanceLab';
 import { EXPECTED_MINUTES_MODEL_IDS } from '../src/lib/modelLabExpectedMinutes';
+import { OPPONENT_DEFENSE_MODEL_IDS } from '../src/lib/modelLabOpponentDefense';
 
 interface NodeSqliteStatement {
   all(...params: unknown[]): Array<Record<string, unknown>>;
@@ -840,7 +841,7 @@ async function main(): Promise<void> {
       assert.equal(okBody.dataVolume.completeDataset, true);
       assert.equal(okBody.bySeasonType.regular?.commonPredictionsByModel, undefined);
       const regModels = okBody.bySeasonType.regular!.models;
-      assert.equal(regModels.length, 11);
+      assert.equal(regModels.length, 17);
       assert.equal(okBody.bySeasonType.regular!.summary.autoPromotedModelId, null);
 
       const expectedModelIds = [
@@ -848,6 +849,7 @@ async function main(): Promise<void> {
         'weighted_average',
         'claude_experimental',
         ...EXPECTED_MINUTES_MODEL_IDS,
+        ...OPPONENT_DEFENSE_MODEL_IDS,
       ];
       for (const expectedId of expectedModelIds) {
         const found = regModels.find((m) => m.modelId === expectedId);

@@ -65,7 +65,8 @@ jobs:
             'scripts/test-stats-lab-overview.ts',
             'scripts/test-stats-lab-players.ts',
             'scripts/test-stats-lab-games.ts',
-            'scripts/test-odds-key-rotation.ts'
+            'scripts/test-odds-key-rotation.ts',
+            'scripts/test-model-lab-opponent-defense.ts'
           ];
 
           const results = [];
@@ -90,8 +91,8 @@ jobs:
           }
 
           // Run TypeScript lint
-          console.log('Running TypeScript lint (tsc --noEmit)...');
-          const lintRes = spawnSync('npm', ['run', 'lint'], {
+          console.log('Running TypeScript lint (bun run lint)...');
+          const lintRes = spawnSync('bun', ['run', 'lint'], {
             encoding: 'utf8',
             maxBuffer: 32 * 1024 * 1024,
           });
@@ -100,8 +101,8 @@ jobs:
           results.push({ name: 'typescript_lint', status: lintPassed ? 'passed' : 'failed', exitCode: lintRes.status });
 
           // Run Production build
-          console.log('Running production build (vite build)...');
-          const buildRes = spawnSync('npm', ['run', 'build'], {
+          console.log('Running production build (bun run build)...');
+          const buildRes = spawnSync('bun', ['run', 'build'], {
             encoding: 'utf8',
             maxBuffer: 32 * 1024 * 1024,
           });
